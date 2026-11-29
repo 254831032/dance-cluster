@@ -96,21 +96,23 @@ _ensure_locks: dict = {}
 _ensure_locks_guard = threading.Lock()
 
 
-def _ensure_cache(row) -> bool:
+def _ensure_cache(row, need_pose: bool = True) -> bool:
     """预览前确保该视频的中间文件存在；缺失则从源视频按需重建。
 
     带 per-video 锁，避免并发预览触发重复提取。源视频缺失时返回 False。
+    need_pose=False 时只保证 clip.mp4 + audio，不要求 pose.npz，也不触发骨架提取
+    （用于只加载 clip/audio 的预览，避免误跑 MediaPipe 慢提取）。
     """
     vid = int(row["id"])
     with _ensure_locks_guard:
         lock = _ensure_locks.setdefault(vid, threading.Lock())
     with lock:
         cdir = Path(row["cache_dir"])
-        needed = (cdir / "clip.mp4", cdir / "pose.npz", cdir / "audio.m4a")
+        needed = (cdir / "clip.mp4", cdir / "pose.npz", cdir / "audio.m4a") if need_pose else (cdir / "clip.mp4", cdir / "audio.m4a")
         if all(p.exists() for p in needed):
             return True
         try:
-            pipeline.ensure_video_cache(row, _cfg())
+            pipeline.ensure_video_cache(row, _cfg(), with_pose=need_pose)
         except Exception:
             return False
     return True
@@ -1215,7 +1217,7 @@ def clip_stream(video_id):
         store.close()
     if not row:
         return ("", 404)
-    if not _ensure_cache(row):
+    if not _ensure_cache(row, need_pose=False):
         return ("", 404)
     return _stream(Path(row["cache_dir"]) / "clip.mp4")
 
@@ -1229,7 +1231,7 @@ def audio_stream(video_id):
         store.close()
     if not row:
         return ("", 404)
-    if not _ensure_cache(row):
+    if not _ensure_cache(row, need_pose=False):
         return ("", 404)
     cdir = Path(row["cache_dir"])
     m4a = cdir / "audio.m4a"

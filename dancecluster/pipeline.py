@@ -216,10 +216,11 @@ def index_video(
     return rec
 
 
-def ensure_video_cache(row: dict, cfg: AppConfig) -> Path:
+def ensure_video_cache(row: dict, cfg: AppConfig, with_pose: bool = True) -> Path:
     """按需补建某个视频的中间文件（clip / pose / audio），供预览与骨架渲染用。
 
     不写数据库特征、不改变分组结果，只补磁盘文件；缺失才重建，存在则跳过。
+    with_pose=False 时跳过骨架提取（仅预览 clip/audio 用，避免误触发 MediaPipe 慢提取）。
     源视频不存在时抛 FileNotFoundError。
     """
     src = Path(row["path"])
@@ -246,30 +247,31 @@ def ensure_video_cache(row: dict, cfg: AppConfig) -> Path:
         except Exception:
             pass
 
-    pose_npz = cdir / "pose.npz"
-    if not pose_npz.exists():
-        # 显式创建 landmarker 并后台关闭，避免 extract_pose 内部 close() 阻塞 ~60s 遥测
-        lm = pose.create_landmarker(
-            cfg.pose.model_file(),
-            num_poses=cfg.pose.num_poses,
-            min_detection_confidence=cfg.pose.min_detection_confidence,
-            min_presence_confidence=cfg.pose.min_presence_confidence,
-            min_tracking_confidence=cfg.pose.min_tracking_confidence,
-        )
-        try:
-            seq = pose.extract_pose(
-                str(clip), cfg.pose.model_file(),
+    if with_pose:
+        pose_npz = cdir / "pose.npz"
+        if not pose_npz.exists():
+            # 显式创建 landmarker 并后台关闭，避免 extract_pose 内部 close() 阻塞 ~60s 遥测
+            lm = pose.create_landmarker(
+                cfg.pose.model_file(),
                 num_poses=cfg.pose.num_poses,
-                analysis_fps=max(cfg.pose.target_fps, 10.0),
                 min_detection_confidence=cfg.pose.min_detection_confidence,
                 min_presence_confidence=cfg.pose.min_presence_confidence,
                 min_tracking_confidence=cfg.pose.min_tracking_confidence,
-                smooth_window=cfg.pose.smooth_window,
-                landmarker=lm,
             )
-            seq.save(pose_npz)
-        finally:
-            _close_async(lm)
+            try:
+                seq = pose.extract_pose(
+                    str(clip), cfg.pose.model_file(),
+                    num_poses=cfg.pose.num_poses,
+                    analysis_fps=max(cfg.pose.target_fps, 10.0),
+                    min_detection_confidence=cfg.pose.min_detection_confidence,
+                    min_presence_confidence=cfg.pose.min_presence_confidence,
+                    min_tracking_confidence=cfg.pose.min_tracking_confidence,
+                    smooth_window=cfg.pose.smooth_window,
+                    landmarker=lm,
+                )
+                seq.save(pose_npz)
+            finally:
+                _close_async(lm)
     return cdir
 
 
