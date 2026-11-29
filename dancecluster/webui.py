@@ -1538,6 +1538,28 @@ def open_folder():
     return jsonify({"ok": False, "error": "目录不存在"}), 404
 
 
+@app.post("/api/videos/reveal")
+def videos_reveal():
+    """在资源管理器中定位某个视频的源文件（跳转到所在文件夹并选中）。"""
+    import subprocess
+
+    body = request.get_json(force=True, silent=True) or {}
+    video_id = int(body.get("video_id", 0))
+    row = _get_row(video_id)
+    if row is None:
+        return jsonify({"ok": False, "error": "视频不存在"}), 404
+    path = row["path"]
+    if not path or not Path(path).exists():
+        return jsonify({"ok": False, "error": "源文件不存在"}), 404
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", str(path)])
+    elif os.name == "nt":
+        subprocess.Popen(["explorer", "/select,", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(Path(path).parent)])
+    return jsonify({"ok": True})
+
+
 @app.post("/api/quit")
 def quit_app():
     import os as _os
@@ -1608,7 +1630,8 @@ INDEX_HTML = r"""<!doctype html>
   input[type=text] { background:#0c0f15; border:1px solid var(--line); color:var(--text); border-radius:8px; padding:8px 10px; font-size:13px; }
   input[type=text]:focus { outline:1px solid var(--accent); }
   input[type=checkbox] { accent-color: var(--accent); cursor:pointer; }
-  .chip { display:inline-flex; align-items:center; gap:7px; background:#1c222d; border:1px solid var(--line); border-radius:8px; padding:5px 10px; font-size:13px; margin:0 8px 8px 0; cursor:pointer; user-select:none; }
+  .chip { display:inline-flex; align-items:center; gap:7px; background:#1c222d; border:1px solid var(--line); border-radius:8px; padding:5px 10px; font-size:13px; margin:0 8px 8px 0; cursor:pointer; }
+  * { -webkit-user-select: text; user-select: text; }
   .chip.on { border-color:var(--accent); color:#fff; }
   .chip input[type=checkbox] { pointer-events:none; }
   .bar { height:8px; background:#0c0f15; border-radius:99px; overflow:hidden; margin:12px 0 6px; }
@@ -2025,6 +2048,7 @@ INDEX_HTML = r"""<!doctype html>
     </div>
     <div class="row detail-actions">
       <button id="detail-preview">预览</button>
+      <button id="detail-reveal" class="ghost">打开文件夹</button>
       <button id="detail-reextract" class="ghost">重新提取</button>
       <button id="detail-delete" class="ghost" style="color:var(--bad)">删除</button>
     </div>
@@ -3090,6 +3114,11 @@ document.getElementById("detail-preview").addEventListener("click", () => {
     openPreview(st.detailId, null, true);
   }
 });
+document.getElementById("detail-reveal").addEventListener("click", async () => {
+  if (st.detailId == null) return;
+  const r = await post("/api/videos/reveal", { video_id: st.detailId });
+  if (!r.ok) alert(r.error || "打开失败");
+});
 document.getElementById("detail-reextract").addEventListener("click", async () => {
   if (st.detailId == null) return;
   if (st.running) { alert("识别进行中，请先取消再重新提取"); return; }
@@ -3692,10 +3721,10 @@ async function loadGroups(type) {
     const rep = g.members[0];
     if (rep) {
       const pv = document.createElement("div"); pv.className = "group-preview";
-      pv.title = "点击预览：" + rep.name;
+      pv.title = "点击查看详情：" + rep.name;
       pv.innerHTML = `<img src="/api/thumb/${rep.id}" loading="lazy">
         <div class="hover-btns"><button data-kind="orig">原片</button><button data-kind="skel">骨架</button><button data-kind="clip">片段</button></div>`;
-      pv.addEventListener("click", () => openPreview(rep.id, rep.name));
+      pv.addEventListener("click", () => showDetail(rep.id));
       pv.querySelector(".hover-btns").addEventListener("click", e => {
         e.stopPropagation();
         const btn = e.target.closest("button");
@@ -3718,6 +3747,10 @@ async function loadGroups(type) {
         if (!btn) return;
         if (btn.dataset.kind === "skel") { openPreview(m.id, m.name, true); return; }
         playOne(m.id, btn.dataset.kind, m.name);
+      });
+      mm.addEventListener("click", e => {
+        if (e.target.closest("button")) return;
+        showDetail(m.id);
       });
       observeThumb(mm.querySelector("video.thumb-media"));
       mem.appendChild(mm);
