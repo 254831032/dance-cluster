@@ -36,11 +36,14 @@ def load_audio(path: str, sr: int = DEFAULT_SR) -> np.ndarray:
 
 
 def chroma(y: np.ndarray, sr: int = DEFAULT_SR, hop_length: int = 1024) -> np.ndarray:
-    """(12, T) 的 CQT chroma，按帧做 L2 归一化。"""
+    """(24, T) 的 CQT chroma（四分之一音分辨率），按帧做 L2 归一化。
+
+    用 24-bin 替代 12-bin：分辨率高一倍，能区分「同调式但和声略有不同」的歌，
+    减少 chroma 兜底误并。变调时 1 个半音 = 2 个 bin。
+    """
     import librosa
 
-    # chroma_stft 比 chroma_cqt 快约 50 倍；音乐主判据是指纹，chroma 只做变调兜底
-    c = librosa.feature.chroma_stft(y=y, sr=sr, hop_length=hop_length)
+    c = librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=hop_length, n_chroma=24, bins_per_octave=24)
     c = np.asarray(c, dtype=np.float32)
     norms = np.linalg.norm(c, axis=0, keepdims=True)
     return c / np.maximum(norms, EPS)
@@ -80,8 +83,8 @@ def similarity(
 ) -> float:
     """两段 chroma 的最佳归一化互相关（0~1）。
 
-    ca/cb: (12, T)，帧已 L2 归一化。
-    在 12 个调性旋转 × 时间滞后 [-max_lag, max_lag] 上取最大。
+    ca/cb: (24, T)，帧已 L2 归一化。
+    在 12 个半音调性旋转（每次 2 个 bin）× 时间滞后 [-max_lag, max_lag] 上取最大。
     """
     ta, tb = ca.shape[1], cb.shape[1]
     if ta < 2 or tb < 2:
@@ -93,11 +96,11 @@ def similarity(
     ea = np.concatenate([[0.0], np.cumsum(_frame_energy(ca))])
     eb = np.concatenate([[0.0], np.cumsum(_frame_energy(cb))])
 
-    shifts = range(12) if transposition_invariant else (0,)
+    shifts = range(0, 24, 2) if transposition_invariant else (0,)
     best = 0.0
     for s in shifts:
-        # 把 b 的 12 个 bin 循环移位 s，等价于「变调后再比」
-        fb_shift = fb[np.roll(np.arange(12), s)]
+        # 把 b 的 24 个 bin 循环移位 s（1 半音 = 2 bin），等价于「变调后再比」
+        fb_shift = fb[np.roll(np.arange(24), s)]
         corr = np.fft.irfft((fa * np.conj(fb_shift)).sum(axis=0), n=n)
 
         for lag in range(-max_lag, max_lag + 1):
@@ -211,7 +214,7 @@ def _fold_tempo(t: float) -> float:
     return t
 
 
-def _tempo_conflict(ta: float, tb: float, tol: float = 0.08) -> bool:
+def _tempo_conflict(ta: float, tb: float, tol: float = 0.03) -> bool:
     fa, fb = _fold_tempo(ta), _fold_tempo(tb)
     if fa <= 0 or fb <= 0:
         return False
@@ -220,9 +223,9 @@ def _tempo_conflict(ta: float, tb: float, tol: float = 0.08) -> bool:
 
 def music_similarity(fa: dict, fb: dict) -> float:
     """音频是否同一首的综合判定（0~1）。从视频开头对齐，不搜索中间片段：
-    1) tempo 差太大 → 0（不同/变速版）
+    1) tempo 差太大 → 0（不同/变速版，容差 3%）
     2) 指纹 BER <= 0.20 → 同一首（返回指纹相似度，从开头对齐）
-    3) chroma 变调不变相似度 >= 0.92 → 同一首（兜底，覆盖变调）
+    3) chroma 变调不变相似度 >= 0.94 → 同一首（兜底，覆盖变调/不同渲染）
     否则 0。"""
 
     if _tempo_conflict(float(fa.get("tempo") or 0), float(fb.get("tempo") or 0)):
@@ -240,4 +243,4 @@ def music_similarity(fa: dict, fb: dict) -> float:
         max_lag=int(fa.get("max_lag", 15)),
         transposition_invariant=True,
     )
-    return cs if cs >= 0.92 else 0.0
+    return cs if cs >= 0.94 else 0.0
