@@ -288,13 +288,17 @@ def extract_gif(
     return out
 
 def to_aac(src: str | Path, dst: str | Path, bitrate: str = "96k") -> Path:
-    """把音频压成 AAC（预览用），比 WAV 小约 5 倍。"""
+    """把音频压成 AAC（预览用），比 WAV 小约 5 倍。
+
+    超时 30s：某 ffmpeg 版本（如 gyan.dev 9.1 essentials）的原生 AAC 编码器
+    在个别音频上会卡死，正常转换 <1s，30s 足够；卡死则快速失败、不拖垮整批识别。
+    """
     dst = Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     _run([
         ffmpeg(), "-y", "-hide_banner", "-loglevel", "error",
         "-i", str(src), "-vn", "-c:a", "aac", "-b:a", bitrate, str(dst),
-    ])
+    ], timeout=30)
     return dst
 
 
