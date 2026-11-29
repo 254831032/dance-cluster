@@ -1700,6 +1700,9 @@ INDEX_HTML = r"""<!doctype html>
   .msel-panel.open { display:block; }
   .msel-panel label { display:flex; gap:7px; align-items:center; padding:4px 8px; cursor:pointer; font-size:13px; border-radius:6px; }
   .msel-panel label:hover { background:#1c222d; }
+  .mv-item { padding:6px 8px; border-radius:6px; cursor:pointer; font-size:13px; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .mv-item:hover { background:#1c222d; }
+  .mv-item.on { background:#2a3346; }
   #script-select-modal { gap:16px; }
   #script-select-modal .modal-box { margin:0; }
   .ss-preview-panel { width:380px; max-width:30vw; flex-shrink:0; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px; box-shadow:0 12px 40px rgba(0,0,0,.5); max-height:90vh; overflow:auto; display:flex; flex-direction:column; }
@@ -2043,7 +2046,10 @@ INDEX_HTML = r"""<!doctype html>
     </div>
     <div class="row detail-actions" style="margin-top:6px">
       <label class="muted">移动音乐组</label>
-      <select id="detail-move-group" style="flex:1;background:#1c222d;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 8px"></select>
+      <div class="msel" style="flex:1">
+        <input id="detail-move-search" placeholder="搜索分组名，留空=新建分组" style="width:100%;box-sizing:border-box;background:#1c222d;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 8px">
+        <div id="detail-move-list" class="msel-panel" style="width:100%"></div>
+      </div>
       <button id="detail-move-btn" class="ghost small">移入此组</button>
     </div>
     <div class="row detail-actions">
@@ -3080,26 +3086,58 @@ function closeDetail() {
   $("#detail-modal").style.display = "none";
 }
 document.getElementById("detail-close").addEventListener("click", closeDetail);
+let moveGroups = [];      // [[key, name], ...]
+let moveSelected = null;  // 目标组 key；null = 新建分组
 function populateMoveGroup(currentKey) {
-  const sel = $("#detail-move-group");
-  if (!sel) return;
-  sel.innerHTML = "";
-  groupOptions().m.forEach(([key, name]) => {
-    const o = document.createElement("option");
-    o.value = key; o.textContent = name;
-    if (currentKey === key) o.selected = true;
-    sel.appendChild(o);
-  });
-  const newO = document.createElement("option");
-  newO.value = ""; newO.textContent = "＋ 新建分组";
-  sel.appendChild(newO);
+  moveGroups = groupOptions().m;
+  moveSelected = currentKey != null ? currentKey : null;
+  const inp = $("#detail-move-search");
+  if (!inp) return;
+  const cur = moveGroups.find(([k]) => k === moveSelected);
+  inp.value = cur ? cur[1] : "";
+  renderMoveList("");
 }
+function renderMoveList(q) {
+  const list = $("#detail-move-list");
+  if (!list) return;
+  list.innerHTML = "";
+  const ql = (q || "").trim().toLowerCase();
+  const items = moveGroups.filter(([k, name]) =>
+    !ql || String(name).toLowerCase().includes(ql) || String(k).includes(ql)
+  );
+  const newItem = document.createElement("div");
+  newItem.className = "mv-item" + (moveSelected == null ? " on" : "");
+  newItem.textContent = "＋ 新建分组";
+  newItem.addEventListener("click", () => {
+    moveSelected = null;
+    $("#detail-move-search").value = "";
+    renderMoveList("");
+    list.classList.remove("open");
+  });
+  list.appendChild(newItem);
+  items.forEach(([k, name]) => {
+    const it = document.createElement("div");
+    it.className = "mv-item" + (moveSelected === k ? " on" : "");
+    it.textContent = name;
+    it.addEventListener("click", () => {
+      moveSelected = k;
+      $("#detail-move-search").value = name;
+      list.classList.remove("open");
+    });
+    list.appendChild(it);
+  });
+  list.classList.add("open");
+}
+$("#detail-move-search").addEventListener("input", e => renderMoveList(e.target.value));
+$("#detail-move-search").addEventListener("focus", () => renderMoveList($("#detail-move-search").value));
+$("#detail-move-search").addEventListener("click", e => {
+  e.stopPropagation();
+  renderMoveList(e.target.value);
+});
 document.getElementById("detail-move-btn").addEventListener("click", async () => {
   if (st.detailId == null) return;
   if (st.running) { alert("识别进行中，请先取消再移动"); return; }
-  const val = $("#detail-move-group").value;
-  const target = val === "" ? null : parseInt(val);
-  const r = await post("/api/videos/move_group", { video_id: st.detailId, group_type: "music", target_group: target });
+  const r = await post("/api/videos/move_group", { video_id: st.detailId, group_type: "music", target_group: moveSelected });
   if (!r.ok) { alert(r.error || "移动失败"); return; }
   closeDetail();
   refreshLibrary();
