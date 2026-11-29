@@ -1013,6 +1013,28 @@ def groups_rename():
         store.close()
 
 
+@app.post("/api/videos/move_group")
+def videos_move_group():
+    """手动把某个视频移入指定分组（target_group=None 表示新建分组）。"""
+    body = request.get_json(force=True, silent=True) or {}
+    video_id = int(body.get("video_id", 0))
+    gtype = str(body.get("group_type", "music"))
+    target = body.get("target_group")
+    if not video_id:
+        return jsonify({"ok": False, "error": "缺少视频 id"}), 400
+    if gtype not in ("music", "dance"):
+        return jsonify({"ok": False, "error": "分组类型错误"}), 400
+    store = _store()
+    try:
+        target = int(target) if target is not None else None
+        res = store.move_video_group(video_id, gtype, target)
+        return jsonify({"ok": True, **res})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    finally:
+        store.close()
+
+
 @app.get("/api/thumb_gif/<int:video_id>")
 def thumb_gif(video_id):
     out = _generate_thumb_sync(video_id, "gif")
@@ -1995,6 +2017,11 @@ INDEX_HTML = r"""<!doctype html>
         <button id="script-validate-btn" class="ghost small">校验脚本</button>
         <button id="script-export-btn" class="ghost small">导出脚本</button>
       </div>
+    </div>
+    <div class="row detail-actions" style="margin-top:6px">
+      <label class="muted">移动音乐组</label>
+      <select id="detail-move-group" style="flex:1;background:#1c222d;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 8px"></select>
+      <button id="detail-move-btn" class="ghost small">移入此组</button>
     </div>
     <div class="row detail-actions">
       <button id="detail-preview">预览</button>
@@ -3020,6 +3047,7 @@ async function showDetail(id) {
     <div class="di-row"><span>脚本</span><b>${d.funscript_count ? d.funscript_count + " 轴" : "无"}</b></div>
     ${fsLines}`;
   loadScriptStatus(id);
+  populateMoveGroup(d.music_group);
   $("#detail-modal").style.display = "flex";
 }
 function closeDetail() {
@@ -3028,6 +3056,31 @@ function closeDetail() {
   $("#detail-modal").style.display = "none";
 }
 document.getElementById("detail-close").addEventListener("click", closeDetail);
+function populateMoveGroup(currentKey) {
+  const sel = $("#detail-move-group");
+  if (!sel) return;
+  sel.innerHTML = "";
+  groupOptions().m.forEach(([key, name]) => {
+    const o = document.createElement("option");
+    o.value = key; o.textContent = name;
+    if (currentKey === key) o.selected = true;
+    sel.appendChild(o);
+  });
+  const newO = document.createElement("option");
+  newO.value = ""; newO.textContent = "＋ 新建分组";
+  sel.appendChild(newO);
+}
+document.getElementById("detail-move-btn").addEventListener("click", async () => {
+  if (st.detailId == null) return;
+  if (st.running) { alert("识别进行中，请先取消再移动"); return; }
+  const val = $("#detail-move-group").value;
+  const target = val === "" ? null : parseInt(val);
+  const r = await post("/api/videos/move_group", { video_id: st.detailId, group_type: "music", target_group: target });
+  if (!r.ok) { alert(r.error || "移动失败"); return; }
+  closeDetail();
+  refreshLibrary();
+  if (document.getElementById("view-music").classList.contains("active")) loadGroups("music");
+});
 document.getElementById("detail-modal").addEventListener("click", e => {
   if (e.target.id === "detail-modal") closeDetail();
 });

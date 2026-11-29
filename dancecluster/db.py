@@ -490,6 +490,38 @@ class Store:
         )
         self.conn.commit()
 
+    def move_video_group(self, video_id: int, group_type: str, target_key: int | None) -> dict:
+        """手动把视频移入指定分组。target_key=None 表示新建分组。
+
+        返回 {'old_key', 'new_key'}。源分组被移空时清理其组名记录。
+        """
+        col = "music_group" if group_type == "music" else "dance_group"
+        row = self.conn.execute(f"SELECT {col} FROM videos WHERE id = ?", (video_id,)).fetchone()
+        if row is None:
+            raise ValueError("视频不存在")
+        old_key = row[0]
+        if target_key is None:
+            m = self.conn.execute(f"SELECT COALESCE(MAX({col}), 0) FROM videos").fetchone()[0]
+            target_key = int(m or 0) + 1
+        target_key = int(target_key)
+        self.conn.execute(
+            f"UPDATE videos SET {col} = ?, updated_at = ? WHERE id = ?",
+            (target_key, _now(), video_id),
+        )
+        # 源分组被移空 → 删除其组名记录，避免留下空组
+        if old_key is not None and int(old_key) != target_key:
+            cnt = self.conn.execute(
+                f"SELECT COUNT(*) FROM videos WHERE {col} = ?", (int(old_key),)
+            ).fetchone()[0]
+            if cnt == 0:
+                self.conn.execute(
+                    "DELETE FROM groups WHERE group_type = ? AND group_key = ?",
+                    (group_type, int(old_key)),
+                )
+        # 目标组名补齐（已存在则保留原名；新建则用移入视频的文件名）
+        self.ensure_groups(group_type, [target_key])
+        return {"old_key": old_key, "new_key": target_key}
+
     def groups_overview(self, group_type: str) -> list[dict]:
         """返回 [{key, name, members:[{id,name,status}]}]，name 未命名时用默认。"""
         col = "music_group" if group_type == "music" else "dance_group"
