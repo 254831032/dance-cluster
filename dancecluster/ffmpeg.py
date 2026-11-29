@@ -178,7 +178,7 @@ def cut_clip(
         ]
         if need_scale:
             base += ["-vf", f"scale=-2:{max_height}"]
-        tail = ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
+        tail = ["-c:a", "libfdk_aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
         # 先试硬件解码（GPU）+ NVENC；失败自动回退
         try:
             if _nvenc_available():
@@ -297,7 +297,7 @@ def to_aac(src: str | Path, dst: str | Path, bitrate: str = "96k") -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
     _run([
         ffmpeg(), "-y", "-hide_banner", "-loglevel", "error",
-        "-i", str(src), "-vn", "-c:a", "aac", "-b:a", bitrate, str(dst),
+        "-i", str(src), "-vn", "-c:a", "libfdk_aac", "-b:a", bitrate, str(dst),
     ], timeout=30)
     return dst
 
