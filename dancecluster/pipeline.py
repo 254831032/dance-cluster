@@ -655,6 +655,7 @@ def group(records: list[Record], cfg: AppConfig) -> Result:
             except Exception:
                 pass
         store.ensure_groups("music", set(int(x) for x in music_labels))
+        store.prune_groups("music")
         return Result(
             records=records,
             music_sim=music_sim,
@@ -819,6 +820,7 @@ def submit_dance_group(ids: list[int], cfg: AppConfig, progress=None) -> dict:
             except Exception:
                 pass
         store.ensure_groups("dance", set(int(a[1]) for a in assignments if a[1] is not None))
+        store.prune_groups("dance")
         grouped = sum(1 for a in assigned if a is not None)
         return {"ok": True, "total": len(sub_rows), "grouped": grouped,
                 "matched": sum(1 for i in range(len(assigned)) if assigned[i] is not None and i not in unmatched)}

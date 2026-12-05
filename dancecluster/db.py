@@ -513,6 +513,17 @@ class Store:
         )
         self.conn.commit()
 
+    def prune_groups(self, group_type: str) -> int:
+        """删除该类型下没有成员的组名记录（重新分组后清理空组），返回删除数。"""
+        col = "music_group" if group_type == "music" else "dance_group"
+        cur = self.conn.execute(
+            f"DELETE FROM groups WHERE group_type = ? AND group_key NOT IN "
+            f"(SELECT DISTINCT {col} FROM videos WHERE {col} IS NOT NULL)",
+            (group_type,),
+        )
+        self.conn.commit()
+        return cur.rowcount
+
     def move_video_group(self, video_id: int, group_type: str, target_key: int | None) -> dict:
         """手动把视频移入指定分组。target_key=None 表示新建分组。
 
@@ -531,7 +542,8 @@ class Store:
             f"UPDATE videos SET {col} = ?, updated_at = ? WHERE id = ?",
             (target_key, _now(), video_id),
         )
-        # 源分组被移空 → 删除其组名记录，避免留下空组
+        # 源分组被移空 → 删除其组名记录，避免留下空组；否则刷新其名（首成员可能变了）
+        refresh = [target_key]
         if old_key is not None and int(old_key) != target_key:
             cnt = self.conn.execute(
                 f"SELECT COUNT(*) FROM videos WHERE {col} = ?", (int(old_key),)
@@ -541,8 +553,10 @@ class Store:
                     "DELETE FROM groups WHERE group_type = ? AND group_key = ?",
                     (group_type, int(old_key)),
                 )
-        # 目标组名补齐（已存在则保留原名；新建则用移入视频的文件名）
-        self.ensure_groups(group_type, [target_key])
+            else:
+                refresh.append(int(old_key))
+        # 目标组 / 源组名补齐刷新（已存在则保留原名；新建则用移入视频的文件名）
+        self.ensure_groups(group_type, refresh)
         return {"old_key": old_key, "new_key": target_key}
 
     def groups_overview(self, group_type: str) -> list[dict]:
