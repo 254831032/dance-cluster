@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS groups (
     group_type TEXT    NOT NULL,
     group_key  INTEGER NOT NULL,
     name       TEXT,
+    renamed    INTEGER DEFAULT 0,
     UNIQUE(group_type, group_key)
 );
 
@@ -172,6 +173,13 @@ class Store:
                     self.conn.execute(f"ALTER TABLE videos ADD COLUMN {col} {ddl}")
                 except sqlite3.OperationalError:
                     pass
+        # 迁移：groups 表补 renamed 列（手动改名的组不随重新分组被覆盖）
+        try:
+            gcols = {r[1] for r in self.conn.execute("PRAGMA table_info(groups)")}
+            if "renamed" not in gcols:
+                self.conn.execute("ALTER TABLE groups ADD COLUMN renamed INTEGER DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
         # 老库回填：已有音频+音乐组 → 音乐完成；已有动作组 → 动作完成 + dance_grouped=1
         try:
             self.conn.execute(
@@ -468,12 +476,27 @@ class Store:
         return f"{'音乐' if group_type == 'music' else '动作'}组 {key}"
 
     def ensure_groups(self, group_type: str, keys) -> None:
-        """聚类后补建组名（默认用组内一个视频的文件名）。"""
+        """聚类后补建/刷新组名（默认用组内一个视频的文件名）。
+
+        已有组若未被用户手动改名（renamed=0），按当前首成员刷新名字；
+        避免重新分组后组号对应的人变了、组名还是旧的（串名）。
+        """
         for key in keys:
-            self.conn.execute(
-                "INSERT OR IGNORE INTO groups (group_type, group_key, name) VALUES (?, ?, ?)",
-                (group_type, int(key), self._member_stem(group_type, int(key))),
-            )
+            key = int(key)
+            row = self.conn.execute(
+                "SELECT renamed FROM groups WHERE group_type = ? AND group_key = ?",
+                (group_type, key),
+            ).fetchone()
+            if row is None:
+                self.conn.execute(
+                    "INSERT INTO groups (group_type, group_key, name) VALUES (?, ?, ?)",
+                    (group_type, key, self._member_stem(group_type, key)),
+                )
+            elif not row["renamed"]:
+                self.conn.execute(
+                    "UPDATE groups SET name = ? WHERE group_type = ? AND group_key = ?",
+                    (self._member_stem(group_type, key), group_type, key),
+                )
         self.conn.commit()
 
     def group_names(self, group_type: str) -> dict[int, str]:
@@ -485,7 +508,7 @@ class Store:
     def rename_group(self, group_type: str, key: int, name: str) -> None:
         name = (name or "").strip()
         self.conn.execute(
-            "UPDATE groups SET name = ? WHERE group_type = ? AND group_key = ?",
+            "UPDATE groups SET name = ?, renamed = 1 WHERE group_type = ? AND group_key = ?",
             (name, group_type, int(key)),
         )
         self.conn.commit()
