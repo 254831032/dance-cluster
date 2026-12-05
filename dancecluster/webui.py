@@ -393,14 +393,19 @@ def _run_task(task_id: int, kind: str, payload: dict) -> None:
         _finish("failed", "出错", error=tb)
 
 
-def _counts(store) -> dict:
-    rows = store.all_videos()
-    return {
-        "total": len(rows),
-        "done": sum(1 for r in rows if r["status"] in ("ok", "no_pose")),
-        "pending": sum(1 for r in rows if r["status"] in ("pending", "extracting")),
-        "error": sum(1 for r in rows if r["status"] == "error"),
-    }
+def _counts() -> dict:
+    """统计各状态视频数。自己开关连接，避免调用方漏关导致连接泄漏。"""
+    store = _store()
+    try:
+        rows = store.all_videos()
+        return {
+            "total": len(rows),
+            "done": sum(1 for r in rows if r["status"] in ("ok", "no_pose")),
+            "pending": sum(1 for r in rows if r["status"] in ("pending", "extracting")),
+            "error": sum(1 for r in rows if r["status"] == "error"),
+        }
+    finally:
+        store.close()
 
 
 def _run_music_task(task_id: int, payload: dict, progress, log) -> None:
@@ -426,13 +431,13 @@ def _run_music_task(task_id: int, payload: dict, progress, log) -> None:
             log("扫描视频文件…")
             pipeline.register_videos(paths, cfg, progress=progress)
 
-    before = _counts(_store())
+    before = _counts()
     log(f"开始提取（待处理 {before['pending']} 个，已完成 {before['done']} 个将跳过）…")
     records = pipeline.process_pending(cfg, progress=progress, only_ids=payload.get("ids"), with_pose=False)
     log("提取完成，正在分组…")
     pipeline.group(records, cfg)
     pre_generate_thumbs([r.id for r in records])
-    after = _counts(_store())
+    after = _counts()
 
     # 详情：本任务范围内的每视频状态
     store = _store()
