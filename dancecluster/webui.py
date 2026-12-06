@@ -270,18 +270,21 @@ def _is_running() -> bool:
         return False
 
 
-def _snapshot() -> dict:
-    """从 DB 读当前运行任务 + 最近任务列表（任务持久化，不再驻留内存）。"""
-    try:
-        store = _store()
-    except RuntimeError:
-        return {"running": False, "progress": 0, "total": 0, "stage": "",
-                "name": "", "log": [], "error": "", "tasks": []}
+def _snapshot(store=None) -> dict:
+    """从 DB 读当前运行任务 + 最近任务列表。store 可复用（SSE 长连接时传入，避免反复开关连接）。"""
+    owns = store is None
+    if store is None:
+        try:
+            store = _store()
+        except RuntimeError:
+            return {"running": False, "progress": 0, "total": 0, "stage": "",
+                    "name": "", "log": [], "error": "", "tasks": []}
     try:
         running = store.task_by_state("running")
         tasks = store.list_tasks(limit=50)
     finally:
-        store.close()
+        if owns:
+            store.close()
     cur = running[0] if running else None
     last = tasks[0] if tasks else None
     src = cur or last
@@ -1606,16 +1609,24 @@ def events():
     """SSE：实时推送状态/进度/日志变化，替代前端 700ms 轮询。"""
     def gen():
         last_sig = None
-        while True:
-            snap = _snapshot()
-            sig = (
-                snap["running"], snap["progress"], snap["total"],
-                snap["stage"], snap["name"], snap["error"], len(snap["log"]),
-            )
-            if sig != last_sig:
-                last_sig = sig
-                yield f"data: {json.dumps(snap, ensure_ascii=False)}\n\n"
-            time.sleep(0.15)
+        try:
+            store = _store()
+        except RuntimeError:
+            store = None
+        try:
+            while True:
+                snap = _snapshot(store)
+                sig = (
+                    snap["running"], snap["progress"], snap["total"],
+                    snap["stage"], snap["name"], snap["error"], len(snap["log"]),
+                )
+                if sig != last_sig:
+                    last_sig = sig
+                    yield f"data: {json.dumps(snap, ensure_ascii=False)}\n\n"
+                time.sleep(0.5)
+        finally:
+            if store is not None:
+                store.close()
     return Response(gen(), mimetype="text/event-stream", headers={
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
@@ -3734,7 +3745,12 @@ function renderGroupFilters() {
   updateMselLabel("msel-music-btn", st.fMusic);
   updateMselLabel("msel-dance-btn", st.fDance);
 }
-document.getElementById("search").addEventListener("input", e => { st.search = e.target.value.trim(); renderVideos(); });
+let _searchTimer = null;
+document.getElementById("search").addEventListener("input", e => {
+  st.search = e.target.value.trim();
+  clearTimeout(_searchTimer);
+  _searchTimer = setTimeout(() => renderVideos(), 200);
+});
 document.getElementById("status-filter").addEventListener("change", e => { st.fStatus = e.target.value; renderVideos(); });
 document.getElementById("fs-filter").addEventListener("change", e => { st.fsLevel = e.target.value; renderVideos(); });
 document.getElementById("btn-reset-filter").addEventListener("click", () => {
