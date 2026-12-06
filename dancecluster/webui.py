@@ -3513,8 +3513,8 @@ async function openCompare(srcId) {
   $("#compare-modal").style.display = "flex";
   $("#compare-name").textContent = "对比：当前视频 vs 源视频";
   const v1 = $("#cmp-v1"), v2 = $("#cmp-v2");
-  v1.src = "/api/clip/" + targetId;
-  v2.src = "/api/clip/" + srcId;
+  v1.src = "/api/video/" + targetId;
+  v2.src = "/api/video/" + srcId;
   const d = await api("/api/funscript/" + srcId);
   cmpAxes = (d.axes || []).filter(a => a.actions && a.actions.length);
   await initCmpEmu();
