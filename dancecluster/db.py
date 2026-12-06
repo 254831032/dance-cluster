@@ -143,14 +143,22 @@ def loads_npz(blob: bytes | None) -> dict:
         return {k: f[k] for k in f.files}
 
 
+_schema_ready = False
+
+
 class Store:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.path), timeout=10.0)
         self.conn.row_factory = sqlite3.Row
-        # 先设忙等待，再切 WAL（顺序反了会在并发时直接 database is locked）
+        # 先设忙等待（连接级，每次都设）
         self.conn.execute("PRAGMA busy_timeout=8000")
+        # 建表 + 迁移只在进程内首次打开时做一次，避免每次连接都重复写盘
+        global _schema_ready
+        if _schema_ready:
+            return
+        _schema_ready = True
         try:
             self.conn.execute("PRAGMA journal_mode=WAL")
         except sqlite3.OperationalError:

@@ -693,14 +693,14 @@ def import_videos():
 # ---------- 视频详情 ----------
 @app.get("/api/video_detail/<int:video_id>")
 def video_detail(video_id):
-    row = _get_row(video_id)
-    if row is None:
-        return jsonify({"ok": False, "error": "视频不存在"}), 404
     try:
         store = _store()
     except RuntimeError:
         return jsonify({"ok": False, "error": "请先设置缓存目录"}), 400
     try:
+        row = store.get_by_id(video_id)
+        if row is None:
+            return jsonify({"ok": False, "error": "视频不存在"}), 404
         music_names = store.group_names("music")
         dance_names = store.group_names("dance")
         cats = store.list_categories()
