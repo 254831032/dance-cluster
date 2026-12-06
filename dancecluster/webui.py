@@ -1315,6 +1315,84 @@ def videos_reextract():
         store.close()
 
 
+def _moov_offset(path: Path) -> int:
+    """返回 mp4 moov atom 的偏移；-1 找不到，-2 是 64 位 box 无法判断。"""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            pos = 0
+            while pos < size:
+                f.seek(pos)
+                h = f.read(8)
+                if len(h) < 8:
+                    break
+                sz = int.from_bytes(h[:4], "big")
+                typ = h[4:8].decode("latin1", "ignore")
+                if typ == "moov":
+                    return pos
+                if sz < 8:
+                    break
+                if sz == 1:
+                    return -2
+                pos += sz
+        return -1
+    except OSError:
+        return -1
+
+
+@app.post("/api/videos/faststart")
+def videos_faststart():
+    """把选中视频原地优化为 faststart（moov 移到文件头），播放器秒开。
+
+    无损（只重封装、不重编码，画质不变）；已是 faststart 的自动跳过。
+    """
+    body = request.get_json(force=True, silent=True) or {}
+    ids = [int(x) for x in body.get("ids", [])]
+    if not ids:
+        return jsonify({"ok": False, "error": "未选择视频"}), 400
+    results = []
+    store = _store()
+    try:
+        for vid in ids:
+            row = store.get_by_id(vid)
+            if not row:
+                results.append({"id": vid, "status": "missing"})
+                continue
+            src = Path(row["path"])
+            try:
+                if not src.exists():
+                    results.append({"id": vid, "status": "missing"})
+                    continue
+                size = src.stat().st_size
+                off = _moov_offset(src)
+                if off >= 0 and off < size * 0.5:
+                    results.append({"id": vid, "status": "already"})
+                    continue
+                if off < 0:
+                    results.append({"id": vid, "status": "unknown"})
+                    continue
+                tmp = src.with_name(src.stem + "_faststart" + src.suffix)
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                    ffmpeg.faststart(src, tmp)
+                    if _moov_offset(tmp) > tmp.stat().st_size * 0.5:
+                        raise RuntimeError("faststart 未生效")
+                    tmp.replace(src)
+                    results.append({"id": vid, "status": "ok"})
+                finally:
+                    if tmp.exists():
+                        try:
+                            tmp.unlink()
+                        except OSError:
+                            pass
+            except Exception as exc:
+                results.append({"id": vid, "status": "error", "error": str(exc)})
+        return jsonify({"ok": True, "results": results})
+    finally:
+        store.close()
+
+
 @app.post("/api/videos/assign")
 def videos_assign():
     body = request.get_json(force=True, silent=True) or {}
@@ -1889,6 +1967,7 @@ INDEX_HTML = r"""<!doctype html>
           <button id="btn-assign" class="ghost small">归入分类</button>
           <button id="btn-preview" class="ghost small">预览</button>
           <button id="btn-scan-fs" class="ghost small">扫描脚本</button>
+          <button id="btn-faststart" class="ghost small">优化原片</button>
           <button id="btn-dance-group" class="ghost small">提交动作分组</button>
           <button id="btn-reextract" class="ghost small">重新提取</button>
           <button id="btn-delete" class="ghost small" style="color:var(--bad)">删除</button>
@@ -2391,6 +2470,28 @@ document.getElementById("btn-delete").addEventListener("click", async () => {
   if (r.ok) {
     if (r.recycled && r.recycled.length) alert(`已删除，并把 ${r.recycled.length} 个关联脚本移入「待回收」文件夹`);
     st.sel.clear(); refreshLibrary();
+  }
+});
+document.getElementById("btn-faststart").addEventListener("click", async () => {
+  if (!st.sel.size) { alert("请先勾选视频"); return; }
+  if (st.running) { alert("识别进行中，请先取消再优化"); return; }
+  const n = st.sel.size;
+  if (!confirm2(`把选中的 ${n} 个视频优化为 faststart（播放器秒开）？`,
+                "无损、只重封装不重编码，1GB 视频约 10~40 秒；优化期间别播放这些视频。确定执行？")) return;
+  const ids = [...st.sel];
+  const btn = $("#btn-faststart");
+  btn.disabled = true; const old = btn.textContent; btn.textContent = "优化中…";
+  try {
+    const r = await post("/api/videos/faststart", {ids});
+    if (!r.ok) { alert(r.error || "失败"); return; }
+    const okCnt = r.results.filter(x => x.status === "ok").length;
+    const already = r.results.filter(x => x.status === "already").length;
+    const errs = r.results.filter(x => x.status === "error");
+    let msg = `完成：优化 ${okCnt} 个，已是 faststart ${already} 个`;
+    if (errs.length) msg += `，失败 ${errs.length} 个（` + errs.map(e => "#" + e.id).join("、") + "）";
+    alert(msg);
+  } finally {
+    btn.disabled = false; btn.textContent = old;
   }
 });
 document.getElementById("btn-assign").addEventListener("click", async () => {

@@ -118,6 +118,20 @@ def _run(cmd: list[str], timeout: int = 600) -> subprocess.CompletedProcess:
     return proc
 
 
+def faststart(src: str | Path, dst: str | Path) -> None:
+    """把视频重封装并加 faststart（moov 移到文件头），无损、不重编码。
+
+    用于让浏览器/播放器打开视频时无需先读文件尾的元数据，从而秒开。
+    """
+    _run(
+        [
+            ffmpeg(), "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(src), "-map", "0", "-c", "copy", "-movflags", "+faststart", str(dst),
+        ],
+        timeout=1800,
+    )
+
+
 def probe(video: str | Path) -> dict:
     """返回 duration / width / height / fps / has_audio。"""
     proc = _run(
