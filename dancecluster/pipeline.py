@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -70,8 +71,17 @@ def db_path(cfg: AppConfig) -> Path:
     return Path(cfg.cache_dir) / "dancecluster.db"
 
 
-def _cache_dir(cfg: AppConfig, name: str) -> Path:
-    d = Path(cfg.cache_dir) / _safe(name)
+def _cache_dir(cfg: AppConfig, path: str | Path) -> Path:
+    """按「完整路径」派生唯一缓存目录。
+
+    关键修复：不能用文件名(path.stem)做目录名——不同文件夹的同名文件会共用一个缓存，
+    clip/pose/audio 特征互相污染，导致分组看起来「有关联错误」。
+    现在用完整路径的哈希 + 文件名，保证不同路径一定落到不同目录。
+    """
+    p = Path(path)
+    canon = os.path.normcase(str(p.resolve()))
+    key = hashlib.sha1(canon.encode("utf-8")).hexdigest()[:10]
+    d = Path(cfg.cache_dir) / f"{_safe(p.stem)}__{key}"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -105,7 +115,7 @@ def index_video(
     ts_offset_ms: float = 0.0,
     with_pose: bool = True,
 ) -> Record:
-    cdir = _cache_dir(cfg, path.stem)
+    cdir = _cache_dir(cfg, path)
     info = ffmpeg.probe(path)
     vid = store.upsert_video(
         path=str(path), name=path.name, duration=info["duration"],
@@ -382,7 +392,7 @@ def _probe_and_register(new_paths: list, cfg: AppConfig, store: Store, progress=
                 path=str(p), name=p.name, duration=info["duration"],
                 width=info["width"], height=info["height"], fps=info["fps"],
                 has_audio=int(bool(info["has_audio"])),
-                cache_dir=str(_cache_dir(cfg, p.stem)), status="pending",
+                cache_dir=str(_cache_dir(cfg, p)), status="pending",
                 **fs,
             )
             _ensure_own_active(store, vid, int(fs["funscript_count"]) > 0)
