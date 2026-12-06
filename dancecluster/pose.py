@@ -461,7 +461,7 @@ def render_preview_video(pose_path, audio_path, out_mp4, fps=6, width=320, aspec
             "-framerate", str(fps), "-i", str(tmpdir / "f%04d.png"),
             "-i", str(audio_path),
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
-            "-c:a", "libfdk_aac", "-b:a", "96k", "-shortest", str(out_mp4),
+            "-c:a", "aac", "-b:a", "96k", "-shortest", str(out_mp4),
         ]
         subprocess.run(cmd, check=True, capture_output=True, creationflags=_NO_WINDOW)
         return out_mp4
