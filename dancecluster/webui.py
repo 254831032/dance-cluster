@@ -3186,11 +3186,16 @@ setInterval(() => {
 
 // ---- 源文件详情 ----
 async function showDetail(id) {
-  const d = await api("/api/video_detail/" + id);
-  if (!d.ok) { alert(d.error || "获取详情失败"); return; }
   st.detailId = id;
+  // 立即弹窗（加载态），数据回来后再填充
+  $("#detail-name").textContent = "加载中…";
+  $("#detail-video").removeAttribute("src");
+  $("#detail-info").innerHTML = '<div class="dim">加载中…</div>';
+  $("#detail-modal").style.display = "flex";
+  const d = await api("/api/video_detail/" + id);
+  if (!d.ok) { alert(d.error || "获取详情失败"); closeDetail(); return; }
   $("#detail-name").textContent = d.name;
-  $("#detail-video").src = "/api/video/" + id;
+  $("#detail-video").src = "/api/preview_video/" + id;
   const fsLines = (d.funscript_axes || []).map(a =>
     `<div class="di-row"><span>${esc(a.axis)}</span><b>${a.count} 动作 · ${(a.duration_ms/1000).toFixed(1)}s · 速度 ${a.speed}</b></div>`
   ).join("");
@@ -3209,7 +3214,6 @@ async function showDetail(id) {
     ${fsLines}`;
   loadScriptStatus(id);
   populateMoveGroup(d.music_group);
-  $("#detail-modal").style.display = "flex";
 }
 function closeDetail() {
   const v = $("#detail-video");
