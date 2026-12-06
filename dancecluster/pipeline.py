@@ -513,13 +513,14 @@ def process_pending(cfg: AppConfig, progress=None, only_ids: list | None = None,
         lm = None
         ts = 0.0
         try:
-            lm = pose.create_landmarker(
-                cfg.pose.model_file(),
-                num_poses=cfg.pose.num_poses,
-                min_detection_confidence=cfg.pose.min_detection_confidence,
-                min_presence_confidence=cfg.pose.min_presence_confidence,
-                min_tracking_confidence=cfg.pose.min_tracking_confidence,
-            )
+            if with_pose:
+                lm = pose.create_landmarker(
+                    cfg.pose.model_file(),
+                    num_poses=cfg.pose.num_poses,
+                    min_detection_confidence=cfg.pose.min_detection_confidence,
+                    min_presence_confidence=cfg.pose.min_presence_confidence,
+                    min_tracking_confidence=cfg.pose.min_tracking_confidence,
+                )
             for row in chunk:
                 if stop.is_set():
                     break
