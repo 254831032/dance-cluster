@@ -3195,7 +3195,7 @@ async function showDetail(id) {
   const d = await api("/api/video_detail/" + id);
   if (!d.ok) { alert(d.error || "获取详情失败"); closeDetail(); return; }
   $("#detail-name").textContent = d.name;
-  $("#detail-video").src = "/api/preview_video/" + id;
+  $("#detail-video").src = "/api/video/" + id;
   const fsLines = (d.funscript_axes || []).map(a =>
     `<div class="di-row"><span>${esc(a.axis)}</span><b>${a.count} 动作 · ${(a.duration_ms/1000).toFixed(1)}s · 速度 ${a.speed}</b></div>`
   ).join("");
