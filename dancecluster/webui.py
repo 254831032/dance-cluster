@@ -1227,6 +1227,29 @@ def clip_stream(video_id):
     return _stream(Path(row["cache_dir"]) / "clip.mp4")
 
 
+_preview_sem = threading.Semaphore(2)
+
+
+@app.get("/api/preview_video/<int:video_id>")
+def preview_video_stream(video_id):
+    store = _store()
+    try:
+        row = store.get_by_id(video_id)
+    finally:
+        store.close()
+    if not row:
+        return ("", 404)
+    p = Path(row["cache_dir"]) / "preview.mp4"
+    if not p.exists():
+        with _preview_sem:
+            if not p.exists():
+                try:
+                    ffmpeg.extract_preview_video(row["path"], p, duration=_cfg().clip.duration)
+                except Exception:
+                    return ("", 404)
+    return _stream(p)
+
+
 @app.get("/api/audio/<int:video_id>")
 def audio_stream(video_id):
     store = _store()
@@ -3811,7 +3834,7 @@ function gridCard(v) {
   d.dataset.id = v.id;
   const checked = st.sel.has(v.id) ? "checked":"";
   const media = st.anim
-    ? `<video class="thumb-media" loop muted playsinline preload="none" poster="/api/thumb/${v.id}" data-src="/api/thumb_mp4/${v.id}"></video>`
+    ? `<video class="thumb-media" loop muted playsinline preload="none" poster="/api/thumb/${v.id}" data-src="/api/preview_video/${v.id}"></video>`
     : `<img class="thumb-media" src="/api/thumb/${v.id}" loading="lazy">`;
   d.innerHTML = `<input type="checkbox" class="ck" ${checked}>
     <div class="thumb-wrap">
@@ -3884,7 +3907,7 @@ async function loadGroups(type) {
     g.members.forEach(m=>{
       const mm=document.createElement("div"); mm.className="member";
       const mmedia = st.anim
-        ? `<video class="thumb-media" loop muted playsinline preload="none" poster="/api/thumb/${m.id}" data-src="/api/thumb_mp4/${m.id}"></video>`
+        ? `<video class="thumb-media" loop muted playsinline preload="none" poster="/api/thumb/${m.id}" data-src="/api/preview_video/${m.id}"></video>`
         : `<img class="thumb-media" src="/api/thumb/${m.id}" loading="lazy">`;
       mm.innerHTML=`<div class="thumb-wrap">${mmedia}<div class="hover-btns"><button data-kind="orig">原片</button><button data-kind="skel">骨架</button><button data-kind="clip">片段</button></div></div><div class="mname ${m.status==="no_pose"?"np":""}">${esc(m.name)}</div><div style="margin-top:3px">${funscriptBadge(m)}</div>`;
       mm.querySelector(".hover-btns").addEventListener("click", e => {

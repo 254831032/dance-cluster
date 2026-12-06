@@ -192,7 +192,7 @@ def cut_clip(
         ]
         if need_scale:
             base += ["-vf", f"scale=-2:{max_height}"]
-        tail = ["-c:a", "libfdk_aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
+        tail = ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
         # 先试硬件解码（GPU）+ NVENC；失败自动回退
         try:
             if _nvenc_available():
@@ -311,7 +311,7 @@ def to_aac(src: str | Path, dst: str | Path, bitrate: str = "96k") -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
     _run([
         ffmpeg(), "-y", "-hide_banner", "-loglevel", "error",
-        "-i", str(src), "-vn", "-c:a", "libfdk_aac", "-b:a", bitrate, str(dst),
+        "-i", str(src), "-vn", "-c:a", "aac", "-b:a", bitrate, str(dst),
     ], timeout=30)
     return dst
 
@@ -337,4 +337,39 @@ def extract_mp4_thumb(
         "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out),
     ]
     _run(cmd)
+    return out
+
+
+def extract_preview_video(
+    video: str | Path,
+    out: str | Path,
+    duration: float = 15.0,
+    fps: int = 30,
+    max_height: int = 480,
+) -> Path:
+    """生成静音预览片段（卡片网格快速预览用）。
+
+    低分辨率 / 30fps / 无音频 / faststart，一次搞定，供网格卡片视口内懒播放。
+    NVENC 硬编优先，失败回退 x264。
+    """
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    vf = f"fps={int(fps)},scale=-2:{int(max_height)}"
+    hw = _hwaccel()
+    base = [
+        ffmpeg(), "-y", "-hide_banner", "-loglevel", "error",
+        *hw, "-threads", _MAX_THREADS,
+        "-ss", "0", "-i", str(video), "-t", f"{duration:.3f}",
+        "-vf", vf, "-an", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+    ]
+    try:
+        if _nvenc_available():
+            _run(base + ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "28", "-b:v", "0", str(out)])
+        else:
+            _run(base + ["-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-threads", _MAX_THREADS, str(out)])
+        return out
+    except RuntimeError:
+        pass
+    base_sw = [x for x in base if x not in set(hw)]
+    _run(base_sw + ["-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-threads", _MAX_THREADS, str(out)])
     return out

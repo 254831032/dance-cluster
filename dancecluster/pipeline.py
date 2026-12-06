@@ -129,6 +129,14 @@ def index_video(
         if with_pose and not clip.exists():
             ffmpeg.cut_clip(path, clip, cfg.clip.start, cfg.clip.duration, cfg.clip.reencode, max_height=cfg.clip.max_height)
 
+        # 1.5) 静音预览片段（网格卡片快速预览用，导入时一次性生成）
+        preview = cdir / "preview.mp4"
+        if not preview.exists():
+            try:
+                ffmpeg.extract_preview_video(path, preview, duration=cfg.clip.duration)
+            except Exception:
+                pass
+
         # 2) 音频（从原视频抽，长度独立于骨架片段）。无音轨则跳过。
         if info["has_audio"]:
             wav = cdir / "audio.wav"
