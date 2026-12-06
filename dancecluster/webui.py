@@ -3272,13 +3272,13 @@ function renderMoveList(q) {
     });
     list.appendChild(it);
   });
-  list.classList.add("open");
 }
-$("#detail-move-search").addEventListener("input", e => renderMoveList(e.target.value));
-$("#detail-move-search").addEventListener("focus", () => renderMoveList($("#detail-move-search").value));
+$("#detail-move-search").addEventListener("input", e => { renderMoveList(e.target.value); $("#detail-move-list").classList.add("open"); });
+$("#detail-move-search").addEventListener("focus", () => { renderMoveList($("#detail-move-search").value); $("#detail-move-list").classList.add("open"); });
 $("#detail-move-search").addEventListener("click", e => {
   e.stopPropagation();
   renderMoveList(e.target.value);
+  $("#detail-move-list").classList.add("open");
 });
 document.getElementById("detail-move-btn").addEventListener("click", async () => {
   if (st.detailId == null) return;
