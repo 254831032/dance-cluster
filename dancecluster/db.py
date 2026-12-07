@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS videos (
     dance_grouped   INTEGER DEFAULT 0,
     music_state     INTEGER DEFAULT 0,
     dance_state     INTEGER DEFAULT 0,
+    is_sample       INTEGER DEFAULT 0,
     updated_at    TEXT
 );
 
@@ -158,7 +159,6 @@ class Store:
         global _schema_ready
         if _schema_ready:
             return
-        _schema_ready = True
         try:
             self.conn.execute("PRAGMA journal_mode=WAL")
         except sqlite3.OperationalError:
@@ -175,6 +175,7 @@ class Store:
             ("dance_grouped", "INTEGER DEFAULT 0"),
             ("music_state", "INTEGER DEFAULT 0"),
             ("dance_state", "INTEGER DEFAULT 0"),
+            ("is_sample", "INTEGER DEFAULT 0"),
         ):
             if col not in cols:
                 try:
@@ -203,6 +204,7 @@ class Store:
         except sqlite3.OperationalError:
             pass
         self.conn.commit()
+        _schema_ready = True
 
     # ---------- 任务 ----------
     def create_task(self, kind: str) -> int:
@@ -345,6 +347,10 @@ class Store:
 
     def set_dance_state(self, video_id: int, state: int) -> None:
         self.conn.execute("UPDATE videos SET dance_state = ? WHERE id = ?", (int(state), int(video_id)))
+        self.conn.commit()
+
+    def set_sample(self, video_id: int, is_sample: bool) -> None:
+        self.conn.execute("UPDATE videos SET is_sample = ? WHERE id = ?", (int(bool(is_sample)), int(video_id)))
         self.conn.commit()
 
     def set_music_groups(self, assignments: list[tuple[int, int]]) -> None:

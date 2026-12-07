@@ -608,6 +608,7 @@ def library():
                 "dance_grouped": int(r["dance_grouped"] or 0),
                 "music_state": int(r["music_state"] or 0),
                 "dance_state": int(r["dance_state"] or 0),
+                "is_sample": int(r["is_sample"] or 0),
             }
             for r in store.all_videos()
         ]
@@ -742,6 +743,7 @@ def video_detail(video_id):
         "status": row["status"],
         "music_state": int(row["music_state"] or 0),
         "dance_state": int(row["dance_state"] or 0),
+        "is_sample": int(row["is_sample"] or 0),
         "tempo": round(float(row["tempo"] or 0), 1),
         "confidence": round(float(row["confidence"]), 3) if row["confidence"] is not None else None,
         "present_ratio": round(float(row["present_ratio"] or 0), 3),
@@ -1326,6 +1328,23 @@ def videos_delete():
     return jsonify({"ok": True, "recycled": recycled})
 
 
+@app.post("/api/videos/set_sample")
+def videos_set_sample():
+    """把视频加入/移出样本库。body: {ids: [..], sample: true/false}。"""
+    body = request.get_json(force=True, silent=True) or {}
+    ids = [int(x) for x in body.get("ids", [])]
+    if not ids:
+        return jsonify({"ok": False, "error": "未选择视频"}), 400
+    sample = bool(body.get("sample", True))
+    store = _store()
+    try:
+        for vid in ids:
+            store.set_sample(vid, sample)
+    finally:
+        store.close()
+    return jsonify({"ok": True, "sample": sample, "count": len(ids)})
+
+
 @app.post("/api/videos/reextract")
 def videos_reextract():
     body = request.get_json(force=True, silent=True) or {}
@@ -1783,6 +1802,7 @@ INDEX_HTML = r"""<!doctype html>
   .badge.fs-multi { color:var(--ok); border:1px solid #2a4a3a; }
   #pv-fs-canvas { width:100%; height:120px; background:#0c0f15; border-radius:8px; display:block; }
   .badge.done { color:var(--ok); }
+  .badge.sample { color:#7aa2ff; border:1px solid #2c4166; }
   .badge.extracting { color:var(--warn); }
   .thumb-sm { width:64px; height:36px; object-fit:cover; border-radius:4px; vertical-align:middle; background:#0a0d12; }
   .group { border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-bottom:12px; background:var(--panel); }
@@ -1911,7 +1931,7 @@ INDEX_HTML = r"""<!doctype html>
     <nav>
       <button class="nav active" data-view="library"><span class="n">▤</span>原文件</button>
       <button class="nav" data-view="music"><span class="n">♪</span>音频分组</button>
-      <button class="nav" data-view="dance"><span class="n">✣</span>动作分组</button>
+      <button class="nav" data-view="sample"><span class="n">🧬</span>样本库</button>
       <button class="nav" data-view="tasks"><span class="n">📋</span>任务</button>
       <button class="nav" data-view="test"><span class="n">🧪</span>测试</button>
     </nav>
@@ -1973,7 +1993,6 @@ INDEX_HTML = r"""<!doctype html>
         <div class="row" style="margin-top:10px">
           <input type="text" id="search" placeholder="搜索文件名…" style="flex:1;max-width:220px">
           <div class="msel"><button id="msel-music-btn" class="ghost small" data-label="音乐分组">音乐分组 ▾</button><div id="msel-music" class="msel-panel"></div></div>
-          <div class="msel"><button id="msel-dance-btn" class="ghost small" data-label="动作分组">动作分组 ▾</button><div id="msel-dance" class="msel-panel"></div></div>
           <select id="status-filter" style="background:#1c222d;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 8px">
             <option value="all">全部状态</option>
             <option value="pending">待识别</option>
@@ -1988,6 +2007,11 @@ INDEX_HTML = r"""<!doctype html>
             <option value="single">单轴</option>
             <option value="multi">多轴</option>
           </select>
+          <select id="sample-filter" style="background:#1c222d;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 8px">
+            <option value="all">全部</option>
+            <option value="no">非样本</option>
+            <option value="yes">样本</option>
+          </select>
           <button id="btn-reset-filter" class="ghost small">重置</button>
         </div>
         <div id="cat-bar" style="margin-top:8px"></div>
@@ -2001,8 +2025,9 @@ INDEX_HTML = r"""<!doctype html>
           <button id="btn-assign" class="ghost small">归入分类</button>
           <button id="btn-preview" class="ghost small">预览</button>
           <button id="btn-scan-fs" class="ghost small">扫描脚本</button>
+          <button id="btn-add-sample" class="ghost small">加入样本</button>
+          <button id="btn-rm-sample" class="ghost small">移除样本</button>
           <button id="btn-faststart" class="ghost small">优化原片</button>
-          <button id="btn-dance-group" class="ghost small">提交动作分组</button>
           <button id="btn-reextract" class="ghost small">重新提取</button>
           <button id="btn-delete" class="ghost small" style="color:var(--bad)">删除</button>
         </div>
@@ -2019,10 +2044,10 @@ INDEX_HTML = r"""<!doctype html>
     </div>
 
     <!-- 动作分组 -->
-    <div class="view" id="view-dance">
-      <h2>动作分组</h2>
-      <p class="sub">在每组音乐内按舞蹈动作再分。组名可点击改名。</p>
-      <div id="dance-groups"></div>
+    <div class="view" id="view-sample">
+      <h2>样本库</h2>
+      <p class="sub">标记为样本的视频，用于后续训练「视频生成脚本」模型。</p>
+      <div id="sample-list"></div>
     </div>
 
     <!-- 任务 -->
@@ -2224,7 +2249,7 @@ INDEX_HTML = r"""<!doctype html>
 <div id="tooltip"></div>
 <script>
 const $ = s => document.querySelector(s);
-const st = { configured:false, view:"list", thumbSize:"m", anim:true, filterCat:null, timer:null, videos:[], cats:[], sel:new Set(), selFolders:new Set(), search:"", fMusic:new Set(), fDance:new Set(), fStatus:"all", fsLevel:"all", fsAxes:[], fsMaxAt:1, cacheDir:"", detailId:null, running:false };
+const st = { configured:false, view:"list", thumbSize:"m", anim:true, filterCat:null, timer:null, videos:[], cats:[], sel:new Set(), selFolders:new Set(), search:"", fMusic:new Set(), fDance:new Set(), fStatus:"all", fsLevel:"all", fSample:"all", fsAxes:[], fsMaxAt:1, cacheDir:"", detailId:null, running:false };
 
 async function api(path, opts) { const r = await fetch(path, opts); return r.json(); }
 async function post(path, body) { return api(path, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body||{})}); }
@@ -2271,14 +2296,14 @@ document.getElementById("anim-btn").addEventListener("click", () => {
   $("#anim-btn").textContent = "缩略图：" + (st.anim ? "动图" : "静态");
   if (document.getElementById("view-library").classList.contains("active")) renderVideos();
   if (document.getElementById("view-music").classList.contains("active")) loadGroups("music");
-  if (document.getElementById("view-dance").classList.contains("active")) loadGroups("dance");
+  if (document.getElementById("view-sample").classList.contains("active")) loadSamples();
 });
 async function switchView(name) {
   document.querySelectorAll(".nav").forEach(b => b.classList.toggle("active", b.dataset.view === name));
   document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
   document.getElementById("view-"+name).classList.add("active");
   if (name==="music") loadGroups("music");
-  if (name==="dance") loadGroups("dance");
+  if (name==="sample") loadSamples();
   if (name==="library") refreshLibrary();
   if (name==="settings") refreshConfig();
   if (name==="tasks") loadTasks();
@@ -2482,6 +2507,29 @@ function syncSizeBtns() {
   ["s","m","l"].forEach(z => $("#size-"+z).classList.toggle("on", st.thumbSize===z));
 }
 
+async function setSample(ids, sample) {
+  if (!ids.length) { alert("请先勾选视频"); return; }
+  const r = await post("/api/videos/set_sample", { ids, sample });
+  if (!r.ok) { alert(r.error || "操作失败"); return; }
+  refreshLibrary();
+  if (document.getElementById("view-sample").classList.contains("active")) loadSamples();
+}
+document.getElementById("btn-add-sample").addEventListener("click", () => setSample([...st.sel], true));
+document.getElementById("btn-rm-sample").addEventListener("click", () => setSample([...st.sel], false));
+
+async function loadSamples() {
+  const el = document.getElementById("sample-list");
+  if (!el) return;
+  const d = await api("/api/library");
+  const samples = (d.videos || []).filter(v => v.is_sample);
+  if (!samples.length) { el.innerHTML = '<div class="empty">暂无样本。去「原文件」勾选视频后点「加入样本」。</div>'; return; }
+  el.innerHTML = samples.map(v => `<div class="ss-item"><video class="ss-thumb" src="/api/thumb_mp4/${v.id}" poster="/api/thumb/${v.id}" loop muted playsinline autoplay preload="auto" onerror="this.style.visibility='hidden'"></video><div class="ss-info"><div class="ss-name">${esc(v.name)}</div><div class="muted" style="font-size:11px">${v.funscript_count || 0} 轴 · 音乐组 ${v.music_name || "-"}</div></div><div class="ss-actions"><button class="ghost small" data-rm="${v.id}">移除样本</button></div></div>`).join("");
+  el.querySelectorAll("[data-rm]").forEach(b => b.addEventListener("click", async () => {
+    await setSample([+b.dataset.rm], false);
+    loadSamples();
+  }));
+}
+
 document.getElementById("btn-reextract").addEventListener("click", async () => {
   if (!st.sel.size) { alert("请先勾选视频"); return; }
   if (st.running) { alert("识别进行中，请先取消再重新提取"); return; }
@@ -2541,14 +2589,6 @@ document.getElementById("btn-scan-fs").addEventListener("click", async () => {
   if (!r.ok) { alert(r.error || "扫描失败"); return; }
   alert(`扫描 ${r.scanned} 个视频\n有脚本 ${r.with_script} 个（单轴 ${r.single}、多轴 ${r.multi}）\n无脚本 ${r.none} 个`);
   refreshLibrary();
-});
-document.getElementById("btn-dance-group").addEventListener("click", async () => {
-  const ids = [...st.sel];
-  if (!ids.length) { alert("请先勾选视频"); return; }
-  const r = await post("/api/dance/submit", { ids });
-  if (!r.ok) { alert(r.error || "提交失败"); return; }
-  alert("已提交动作分组，后台处理中…");
-  poll();
 });
 document.getElementById("btn-preview").addEventListener("click", () => {
   if (st.sel.size !== 1) { alert("请先选中一个视频（单选）进行预览"); return; }
@@ -3741,9 +3781,7 @@ function renderMsel(panelId, btnId, options, selected) {
 function renderGroupFilters() {
   const { m, d } = groupOptions();
   renderMsel("msel-music", "msel-music-btn", m, st.fMusic);
-  renderMsel("msel-dance", "msel-dance-btn", d, st.fDance);
   updateMselLabel("msel-music-btn", st.fMusic);
-  updateMselLabel("msel-dance-btn", st.fDance);
 }
 let _searchTimer = null;
 document.getElementById("search").addEventListener("input", e => {
@@ -3753,23 +3791,18 @@ document.getElementById("search").addEventListener("input", e => {
 });
 document.getElementById("status-filter").addEventListener("change", e => { st.fStatus = e.target.value; renderVideos(); });
 document.getElementById("fs-filter").addEventListener("change", e => { st.fsLevel = e.target.value; renderVideos(); });
+document.getElementById("sample-filter").addEventListener("change", e => { st.fSample = e.target.value; renderVideos(); });
 document.getElementById("btn-reset-filter").addEventListener("click", () => {
   st.search = ""; $("#search").value = "";
   st.fMusic.clear(); st.fDance.clear(); st.filterCat = null;
   st.fStatus = "all"; $("#status-filter").value = "all";
   st.fsLevel = "all"; $("#fs-filter").value = "all";
+  st.fSample = "all"; $("#sample-filter").value = "all";
   renderCatBar(); renderGroupFilters(); renderVideos();
 });
 document.getElementById("msel-music-btn").addEventListener("click", e => {
   e.stopPropagation();
   const p = document.getElementById("msel-music");
-  document.getElementById("msel-dance").classList.remove("open");
-  p.classList.toggle("open");
-});
-document.getElementById("msel-dance-btn").addEventListener("click", e => {
-  e.stopPropagation();
-  const p = document.getElementById("msel-dance");
-  document.getElementById("msel-music").classList.remove("open");
   p.classList.toggle("open");
 });
 document.addEventListener("click", () => { document.querySelectorAll(".msel-panel").forEach(p => p.classList.remove("open")); });
@@ -3781,7 +3814,8 @@ function filteredVideos() {
     list = list.filter(v => st.fStatus === "done" ? v.status === "ok" : v.status === st.fStatus);
   }
   if (st.fMusic.size) list = list.filter(v => v.music_group != null && st.fMusic.has(v.music_group));
-  if (st.fDance.size) list = list.filter(v => v.dance_group != null && st.fDance.has(v.dance_group));
+  if (st.fSample === "yes") list = list.filter(v => v.is_sample);
+  else if (st.fSample === "no") list = list.filter(v => !v.is_sample);
   if (st.fsLevel !== "all") {
     list = list.filter(v => {
       const n = v.funscript_count || 0;
@@ -3825,7 +3859,7 @@ function listTable(list) {
       <td>${v.music_name||"-"}</td>
       <td>${v.dance_grouped ? (v.dance_name||"已分组") : (["ok","no_pose"].includes(v.status) ? '<span class="muted">未分组</span>' : "-")}</td>
       <td>${funscriptBadge(v)}</td>
-      <td>${stateBadge("音乐", v.music_state)} ${stateBadge("动作", v.dance_state)}</td>`;
+      <td>${stateBadge("音乐", v.music_state)} ${stateBadge("动作", v.dance_state)}${v.is_sample ? ' <span class="badge sample">样本</span>' : ""}</td>`;
     tr.addEventListener("click", e => {
       if (e.target.dataset.cb === "") {
         toggleSel(v.id);
@@ -3862,7 +3896,7 @@ function gridCard(v) {
       <div class="hover-btns"><button data-kind="orig">原片</button><button data-kind="skel">骨架</button><button data-kind="clip">片段</button></div>
     </div>
     <div class="meta"><div class="name">${esc(v.name)}</div>
-    <div class="badges">${stateBadge("音乐", v.music_state)}${stateBadge("动作", v.dance_state)}${funscriptBadge(v)}</div>${(v.music_name||v.dance_name)?`<div class="grp-badges">${v.music_name?`<span class="badge grp" data-tip="音乐:${esc(v.music_name)}">音乐:${esc(v.music_name)}</span>`:""}${v.dance_name?`<span class="badge grp" data-tip="动作:${esc(v.dance_name)}">动作:${esc(v.dance_name)}</span>`:""}</div>`:""}</div>`;
+    <div class="badges">${stateBadge("音乐", v.music_state)}${stateBadge("动作", v.dance_state)}${funscriptBadge(v)}${v.is_sample ? '<span class="badge sample">样本</span>' : ""}</div>${(v.music_name||v.dance_name)?`<div class="grp-badges">${v.music_name?`<span class="badge grp" data-tip="音乐:${esc(v.music_name)}">音乐:${esc(v.music_name)}</span>`:""}${v.dance_name?`<span class="badge grp" data-tip="动作:${esc(v.dance_name)}">动作:${esc(v.dance_name)}</span>`:""}</div>`:""}</div>`;
   d.querySelector(".hover-btns").addEventListener("click", e => {
     e.stopPropagation();
     const btn = e.target.closest("button");

@@ -1,0 +1,19 @@
+# 统一换行符：仓库内存储 LF，Windows checkout 时按类型转换
+* text=auto
+
+# Python / 文本类强制 LF
+*.py   text eol=lf
+*.md   text eol=lf
+*.txt  text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.js   text eol=lf
+*.css  text eol=lf
+*.html text eol=lf
+*.spec text eol=lf
+*.sh   text eol=lf
+
+# Windows 批处理必须 CRLF（否则 .bat 在 Windows 上会报错）
+*.bat text eol=crlf
+*.cmd text eol=crlf
