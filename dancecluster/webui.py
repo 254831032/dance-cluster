@@ -609,7 +609,7 @@ def library():
                 "music_state": int(r["music_state"] or 0),
                 "dance_state": int(r["dance_state"] or 0),
             }
-            for r in store.all_videos()
+            for r in store.list_videos_meta()
         ]
         return jsonify({
             "folders": folders,

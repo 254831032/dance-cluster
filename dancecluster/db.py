@@ -375,6 +375,31 @@ class Store:
         rows = self.conn.execute("SELECT * FROM videos ORDER BY name").fetchall()
         return [dict(r) for r in rows]
 
+    # 列表/统计只需要这些列；audio_npz / motion_npz 是特征 BLOB（全表约 95MB），列表查询必须排除
+    _META_COLS = (
+        "id", "path", "name", "duration", "width", "height", "fps", "has_audio",
+        "status", "error", "cache_dir", "present_ratio", "tempo",
+        "music_group", "dance_group", "confidence", "feature_version",
+        "funscript_count", "funscript_axes", "dance_grouped", "music_state",
+        "dance_state", "updated_at",
+    )
+
+    def list_videos_meta(self) -> list[dict]:
+        """只取元数据列（排除 audio_npz/motion_npz 特征 BLOB）。
+
+        用于列表/统计/待处理筛选等只读场景，避免每次把 ~95MB 特征读进内存
+        （/api/library 从 ~400ms 降到几十毫秒）。
+        """
+        cols = ", ".join(self._META_COLS)
+        rows = self.conn.execute(f"SELECT {cols} FROM videos ORDER BY name").fetchall()
+        return [dict(r) for r in rows]
+
+    def get_meta_by_id(self, video_id: int) -> dict | None:
+        """按 id 取元数据（不含 BLOB），用于详情/流式等只需元信息的地方。"""
+        cols = ", ".join(self._META_COLS)
+        row = self.conn.execute(f"SELECT {cols} FROM videos WHERE id = ?", (video_id,)).fetchone()
+        return dict(row) if row else None
+
     def audio_features(self, row: dict) -> dict:
         return loads_npz(row.get("audio_npz"))
 
