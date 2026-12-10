@@ -2238,6 +2238,8 @@ const _thumbObs = new IntersectionObserver((entries) => {
       v.play().catch(() => {});
     } else {
       v.pause();
+      // 滚出视口就卸载 src 释放解码缓冲，避免越滚越占内存（滚回来自动重载，preview.mp4 很小）
+      if (v.getAttribute("src")) { v.removeAttribute("src"); v.load(); }
     }
   }
 }, { rootMargin: "300px" });
@@ -2567,9 +2569,9 @@ async function openPreview(id, name, mode) {
   });
   $("#preview-modal").style.display = "flex";
   if (isSkel) {
-    $("#pv-video").removeAttribute("src");
-    $("#pv-clip").removeAttribute("src");
-    $("#pv-audio").removeAttribute("src");
+    $("#pv-video").removeAttribute("src"); $("#pv-video").load();
+    $("#pv-clip").removeAttribute("src"); $("#pv-clip").load();
+    $("#pv-audio").removeAttribute("src"); $("#pv-audio").load();
     $("#pv-fs-wrap").style.display = "none";
   } else {
     $("#pv-video").src = "/api/video/" + id;
@@ -2586,12 +2588,13 @@ const PLAY_LABEL = { orig: "原片", skel: "骨架视频", clip: "片段视频" 
 function playOne(id, kind, name) {
   const base = PLAY_SRC[kind] || PLAY_SRC.orig;
   $("#play-name").textContent = (PLAY_LABEL[kind] || "") + " · " + (name || ("#" + id));
+  _releaseVid($("#play-video"));
   $("#play-video").src = base + id;
   $("#play-modal").style.display = "flex";
 }
 function closePlay() {
   const v = $("#play-video");
-  try { v.pause(); } catch (e) {}
+  try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {}
   $("#play-modal").style.display = "none";
 }
 document.getElementById("play-close").addEventListener("click", closePlay);
@@ -3200,7 +3203,7 @@ async function showDetail(id) {
   st.detailId = id;
   // 立即弹窗（加载态），数据回来后再填充
   $("#detail-name").textContent = "加载中…";
-  $("#detail-video").removeAttribute("src");
+  _releaseVid($("#detail-video"));
   $("#detail-info").innerHTML = '<div class="dim">加载中…</div>';
   $("#detail-modal").style.display = "flex";
   const d = await api("/api/video_detail/" + id);
@@ -3228,7 +3231,7 @@ async function showDetail(id) {
 }
 function closeDetail() {
   const v = $("#detail-video");
-  try { v.pause(); } catch (e) {}
+  try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {}
   $("#detail-modal").style.display = "none";
 }
 document.getElementById("detail-close").addEventListener("click", closeDetail);
@@ -3366,17 +3369,15 @@ function drawFunscriptCurve(t) {
 $("#pv-video").addEventListener("timeupdate", e => {
   if (st.fsAxes && st.fsAxes.length) drawFunscriptCurve(e.target.currentTime * 1000);
 });
-document.getElementById("preview-close").addEventListener("click", () => {
+function _releaseVid(v) { if (!v) return; try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {} }
+function closePreview() {
   $("#preview-modal").style.display = "none";
   stopSkel();
-  $("#pv-video").pause(); $("#pv-clip").pause(); $("#pv-audio").pause();
-});
+  _releaseVid($("#pv-video")); _releaseVid($("#pv-clip")); _releaseVid($("#pv-audio"));
+}
+document.getElementById("preview-close").addEventListener("click", closePreview);
 document.getElementById("preview-modal").addEventListener("click", e => {
-  if (e.target.id === "preview-modal") {
-    $("#preview-modal").style.display = "none";
-    stopSkel();
-  $("#pv-video").pause(); $("#pv-clip").pause(); $("#pv-audio").pause();
-  }
+  if (e.target.id === "preview-modal") closePreview();
 });
 document.getElementById("check-all").addEventListener("change", e => {
   const list = filteredVideos();
@@ -3452,7 +3453,7 @@ function renderScriptList() {
     const isActive = d.active_source != null && p.id === d.active_source;
     return `
     <div class="ss-item${isActive ? " active" : ""}">
-      <video class="ss-thumb" src="/api/thumb_mp4/${p.id}" poster="/api/thumb/${p.id}" loop muted playsinline autoplay preload="auto" onerror="this.style.visibility='hidden'"></video>
+      <video class="ss-thumb" data-src="/api/thumb_mp4/${p.id}" poster="/api/thumb/${p.id}" loop muted playsinline preload="none" onerror="this.style.visibility='hidden'"></video>
       <div class="ss-info">
         <div class="ss-name">${isActive ? '<span class="badge done">当前</span> ' : ""}${esc(p.name)}</div>
         <div class="muted" style="font-size:11px">${p.funscript_count} 轴 · ${(p.funscript_axes||[]).map(esc).join("/")}</div>
@@ -3465,6 +3466,7 @@ function renderScriptList() {
   }).join("");
   el.querySelectorAll("[data-act]").forEach(b => b.addEventListener("click", () => activateScript(+b.dataset.act)));
   el.querySelectorAll("[data-cmp]").forEach(b => b.addEventListener("click", () => openCompare(+b.dataset.cmp)));
+  el.querySelectorAll(".ss-thumb").forEach(v => observeThumb(v));
 }
 
 async function activateScript(srcId) {
