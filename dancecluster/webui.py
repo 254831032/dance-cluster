@@ -2683,8 +2683,7 @@ function skelLoop() {
 
 function stopSkel() {
   if (skel.raf) { cancelAnimationFrame(skel.raf); skel.raf = null; }
-  const v = $("#skel-video");
-  if (v) { try { v.pause(); } catch (e) {} }
+  _releaseVid($("#skel-video"));
 }
 
 
@@ -2724,7 +2723,7 @@ async function testLoad(id) {
   TEST.playing = false;
   document.getElementById("test-play").textContent = "▶ 播放";
   const v = document.getElementById("t2d-video");
-  if (v) { v.src = "/api/clip/" + id; v.load(); }
+  if (v) { _releaseVid(v); v.src = "/api/clip/" + id; }
   TEST.signals = testComputeSignals();
   emuReset();
   testDrawFrame(0);
@@ -3515,6 +3514,7 @@ async function openCompare(srcId) {
   $("#compare-modal").style.display = "flex";
   $("#compare-name").textContent = "对比：当前视频 vs 源视频";
   const v1 = $("#cmp-v1"), v2 = $("#cmp-v2");
+  _releaseVid(v1); _releaseVid(v2);
   v1.src = "/api/video/" + targetId;
   v2.src = "/api/video/" + srcId;
   const d = await api("/api/funscript/" + srcId);
@@ -3645,8 +3645,7 @@ function drawCmpAxes(vals) {
 }
 
 function closeCompare() {
-  const v1 = $("#cmp-v1"), v2 = $("#cmp-v2");
-  try { v1.pause(); v2.pause(); } catch (e) {}
+  _releaseVid($("#cmp-v1")); _releaseVid($("#cmp-v2"));
   $("#compare-modal").style.display = "none";
 }
 
