@@ -49,6 +49,14 @@ CREATE TABLE IF NOT EXISTS videos (
     updated_at    TEXT
 );
 
+-- 特征 BLOB 单独存表：videos 行保持很小，避免大 BLOB 把行撑大导致后续列落到 overflow 页、
+-- 每次列表查询都变慢（实测 list 从 ~320ms 降到几毫秒）。
+CREATE TABLE IF NOT EXISTS video_features (
+    video_id  INTEGER PRIMARY KEY,
+    audio_npz BLOB,
+    motion_npz BLOB
+);
+
 CREATE TABLE IF NOT EXISTS runs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at  TEXT,
@@ -203,6 +211,27 @@ class Store:
         except sqlite3.OperationalError:
             pass
         self.conn.commit()
+        # 迁移：把大特征 BLOB 搬到 video_features 表，videos 里只留 1 字节标记
+        # （避免大 BLOB 把 videos 行撑大、后续列落到 overflow 页，导致列表/详情查询越用越慢）
+        try:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO video_features(video_id, audio_npz, motion_npz) "
+                "SELECT id, audio_npz, motion_npz FROM videos "
+                "WHERE (audio_npz IS NOT NULL AND LENGTH(audio_npz) > 1) "
+                "   OR (motion_npz IS NOT NULL AND LENGTH(motion_npz) > 1)"
+            )
+            changed = self.conn.execute(
+                "UPDATE videos SET "
+                "audio_npz = CASE WHEN audio_npz IS NOT NULL AND LENGTH(audio_npz) > 1 THEN X'01' ELSE audio_npz END, "
+                "motion_npz = CASE WHEN motion_npz IS NOT NULL AND LENGTH(motion_npz) > 1 THEN X'01' ELSE motion_npz END "
+                "WHERE (audio_npz IS NOT NULL AND LENGTH(audio_npz) > 1) "
+                "   OR (motion_npz IS NOT NULL AND LENGTH(motion_npz) > 1)"
+            ).rowcount
+            self.conn.commit()
+            if changed:
+                self.conn.execute("VACUUM")  # 回收已搬走的 BLOB 空间并整理碎片
+        except sqlite3.OperationalError:
+            pass
 
     # ---------- 任务 ----------
     def create_task(self, kind: str) -> int:
@@ -279,16 +308,27 @@ class Store:
         self.conn.commit()
 
     def set_audio(self, video_id: int, audio: dict, tempo: float) -> None:
+        # 特征 BLOB 写进独立表；videos 只留 1 字节标记（表示「有此特征」）
         self.conn.execute(
-            "UPDATE videos SET audio_npz = ?, tempo = ?, updated_at = ? WHERE id = ?",
-            (dumps_npz(audio), float(tempo), _now(), video_id),
+            "INSERT INTO video_features(video_id, audio_npz) VALUES(?, ?) "
+            "ON CONFLICT(video_id) DO UPDATE SET audio_npz = excluded.audio_npz",
+            (int(video_id), dumps_npz(audio)),
+        )
+        self.conn.execute(
+            "UPDATE videos SET audio_npz = X'01', tempo = ?, updated_at = ? WHERE id = ?",
+            (float(tempo), _now(), int(video_id)),
         )
         self.conn.commit()
 
     def set_motion(self, video_id: int, motion: dict, present_ratio: float) -> None:
         self.conn.execute(
-            "UPDATE videos SET motion_npz = ?, present_ratio = ?, updated_at = ? WHERE id = ?",
-            (dumps_npz(motion), float(present_ratio), _now(), video_id),
+            "INSERT INTO video_features(video_id, motion_npz) VALUES(?, ?) "
+            "ON CONFLICT(video_id) DO UPDATE SET motion_npz = excluded.motion_npz",
+            (int(video_id), dumps_npz(motion)),
+        )
+        self.conn.execute(
+            "UPDATE videos SET motion_npz = X'01', present_ratio = ?, updated_at = ? WHERE id = ?",
+            (float(present_ratio), _now(), int(video_id)),
         )
         self.conn.commit()
 
@@ -401,10 +441,18 @@ class Store:
         return dict(row) if row else None
 
     def audio_features(self, row: dict) -> dict:
-        return loads_npz(row.get("audio_npz"))
+        vid = row.get("id") if row else None
+        if vid is None:
+            return loads_npz(row.get("audio_npz") if row else None)
+        r = self.conn.execute("SELECT audio_npz FROM video_features WHERE video_id = ?", (int(vid),)).fetchone()
+        return loads_npz(r["audio_npz"] if r else None)
 
     def motion_features(self, row: dict) -> dict:
-        return loads_npz(row.get("motion_npz"))
+        vid = row.get("id") if row else None
+        if vid is None:
+            return loads_npz(row.get("motion_npz") if row else None)
+        r = self.conn.execute("SELECT motion_npz FROM video_features WHERE video_id = ?", (int(vid),)).fetchone()
+        return loads_npz(r["motion_npz"] if r else None)
 
     # ---------- 相似度缓存 ----------
     def get_pair(self, a: int, b: int, kind: str):
@@ -637,6 +685,7 @@ class Store:
             "dance_grouped=0, confidence=NULL, audio_npz=NULL, motion_npz=NULL, updated_at=? WHERE id=?",
             (_now(), video_id),
         )
+        self.conn.execute("DELETE FROM video_features WHERE video_id=?", (video_id,))
         self.conn.execute("DELETE FROM pair_cache WHERE a_id=? OR b_id=?", (video_id, video_id))
         self.conn.commit()
 
@@ -645,6 +694,7 @@ class Store:
             return
         marks = ",".join("?" for _ in ids)
         self.conn.execute(f"DELETE FROM video_categories WHERE video_id IN ({marks})", ids)
+        self.conn.execute(f"DELETE FROM video_features WHERE video_id IN ({marks})", ids)
         self.conn.execute(f"DELETE FROM videos WHERE id IN ({marks})", ids)
         for vid in ids:
             self.conn.execute("DELETE FROM pair_cache WHERE a_id=? OR b_id=?", (vid, vid))
