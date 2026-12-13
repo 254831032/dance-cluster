@@ -1581,6 +1581,76 @@ def pick_files():
     return jsonify({"ok": True, "paths": [str(x) for x in paths]})
 
 
+@app.post("/api/funscript/save")
+def funscript_save():
+    """用系统「另存为」对话框保存 funscript 文本（前端导出用，可自定义文件名与位置）。"""
+    body = request.get_json(force=True, silent=True) or {}
+    text = body.get("text")
+    filename = str(body.get("filename") or "output.funscript").strip() or "output.funscript"
+    directory = str(body.get("directory") or "").strip()
+    if text is None:
+        return jsonify({"ok": False, "error": "没有数据"}), 400
+    win = _ui.get("window")
+    if not win:
+        return jsonify({"ok": False, "error": "浏览器模式不支持系统保存框"}), 400
+    try:
+        import webview
+
+        kind = getattr(webview, "FileDialog", None)
+        dialog = kind.SAVE if kind is not None else getattr(webview, "SAVE_DIALOG", None)
+        kwargs = {"save_filename": filename}
+        if directory and Path(directory).is_dir():
+            kwargs["directory"] = directory
+        result = win.create_file_dialog(dialog, **kwargs)
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"打开保存框失败：{exc}"}), 500
+    if not result:
+        return jsonify({"ok": False, "error": "已取消"}), 400
+    path = result[0] if isinstance(result, (list, tuple)) else result
+    try:
+        p = Path(str(path))
+        if p.suffix.lower() not in (".funscript", ".json"):
+            p = p.with_suffix(".funscript")
+        p.write_text(str(text), encoding="utf-8")
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"写入失败：{exc}"}), 500
+    return jsonify({"ok": True, "path": str(p)})
+
+
+@app.post("/api/funscript/save_folder")
+def funscript_save_folder():
+    """多文件导出：选一个目录，把多个 funscript 写进去（保持原文件名、不加时间后缀）。"""
+    body = request.get_json(force=True, silent=True) or {}
+    files = body.get("files") or []
+    if not files:
+        return jsonify({"ok": False, "error": "没有数据"}), 400
+    win = _ui.get("window")
+    if not win:
+        return jsonify({"ok": False, "error": "浏览器模式不支持系统保存框"}), 400
+    try:
+        import webview
+
+        kind = getattr(webview, "FileDialog", None)
+        dialog = kind.FOLDER if kind is not None else webview.FOLDER_DIALOG
+        result = win.create_file_dialog(dialog)
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"打开选择框失败：{exc}"}), 500
+    if not result:
+        return jsonify({"ok": False, "error": "已取消"}), 400
+    folder = Path(str(result[0] if isinstance(result, (list, tuple)) else result))
+    saved = []
+    try:
+        for f in files:
+            name = str(f.get("filename") or "output.funscript").strip() or "output.funscript"
+            if not name.lower().endswith((".funscript", ".json")):
+                name += ".funscript"
+            (folder / name).write_text(str(f.get("text") or ""), encoding="utf-8")
+            saved.append(name)
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"写入失败：{exc}"}), 500
+    return jsonify({"ok": True, "folder": str(folder), "files": saved})
+
+
 @app.get("/api/mode")
 def mode():
     return jsonify({"desktop": bool(_ui["desktop"])})

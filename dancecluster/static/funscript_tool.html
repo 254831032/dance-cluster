@@ -389,6 +389,10 @@
           <option value="keep">保留负值</option>
         </select>
       </div>
+      <div class="field">
+        <label for="exportName">导出文件名（可改，留空则用原文件名）</label>
+        <input type="text" id="exportName" placeholder="例如 a.roll.funscript" />
+      </div>
       <div style="display:flex; gap:8px;">
         <button type="button" class="warn" id="alignToPlayheadBtn" disabled>对齐当前播放时间</button>
         <button type="button" class="accent" id="downloadBtn" disabled>导出 .funscript</button>
@@ -1789,21 +1793,55 @@
     URL.revokeObjectURL(url);
   }
 
+  function _cleanName(name, fallback) {
+    let n = String(name || "").trim();
+    if (!n) n = fallback || "output.funscript";
+    if (!/\.(funscript|json)$/i.test(n)) n += ".funscript";
+    return n;
+  }
+  function _baseName(p) {
+    const s = String(p || "").replace(/\\/g, "/").split("/").pop() || "";
+    return s;
+  }
+  async function _saveViaServer(text, filename) {
+    try {
+      const r = await fetch("/api/funscript/save", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, filename })
+      });
+      const d = await r.json();
+      if (!d.ok) { if ((d.error || "") !== "已取消") alert(d.error || "保存失败"); return; }
+      alert("已保存：\n" + d.path);
+    } catch (e) { alert("保存失败：" + e.message); }
+  }
+  async function _saveFolderViaServer(files) {
+    try {
+      const r = await fetch("/api/funscript/save_folder", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ files })
+      });
+      const d = await r.json();
+      if (!d.ok) { if ((d.error || "") !== "已取消") alert(d.error || "保存失败"); return; }
+      alert("已保存 " + d.files.length + " 个文件到：\n" + d.folder);
+    } catch (e) { alert("保存失败：" + e.message); }
+  }
   downloadBtn.addEventListener("click", () => {
-    const offset = Math.round(Number(offsetInput.value) || 0);
+    const nameEl = document.getElementById("exportName");
+    const custom = (nameEl && nameEl.value.trim()) || "";
     if (fileMode === "embedded" && processedData) {
       const extIdx = originalFilename.lastIndexOf(".");
       const stem = extIdx > 0 ? originalFilename.slice(0, extIdx) : originalFilename;
       const ext = extIdx > 0 ? originalFilename.slice(extIdx) : ".funscript";
-      triggerDownload(processedData, `${stem}_edited_${offset}ms${ext}`);
+      const fileName = _cleanName(custom, stem + ext);
+      _saveViaServer(JSON.stringify(processedData), fileName);
     } else if (fileMode === "multi") {
-      tracks.forEach((tr, idx) => {
-        if (!tr.processedObj) return;
-        const extIdx = tr.fileName.lastIndexOf(".");
-        const stem = extIdx > 0 ? tr.fileName.slice(0, extIdx) : tr.fileName;
-        const ext = extIdx > 0 ? tr.fileName.slice(extIdx) : ".funscript";
-        setTimeout(() => triggerDownload(tr.processedObj, `${stem}_edited_${offset}ms${ext}`), idx * 120);
-      });
+      const files = tracks.filter(tr => tr.processedObj).map(tr => ({
+        filename: _cleanName(custom && tracks.length === 1 ? custom : _baseName(tr.fileName)),
+        text: JSON.stringify(tr.processedObj)
+      }));
+      if (!files.length) { alert("没有可导出的轨道"); return; }
+      if (files.length === 1) _saveViaServer(files[0].text, files[0].filename);
+      else _saveFolderViaServer(files);
     }
   });
 
@@ -1820,6 +1858,12 @@
         .map(a => ({ id: a.axis || "main", actions: a.actions || [] }))
         .filter(a => a.actions.length);
       if (!axes.length) return;
+      // 导出文件名默认用原始脚本名（带轴后缀，如 a.roll.funscript）
+      const nameEl = document.getElementById("exportName");
+      if (nameEl && !nameEl.value) {
+        const orig = (d.axes || []).find(a => a.path);
+        nameEl.value = orig ? _baseName(orig.path) : `video_${vid}.funscript`;
+      }
       const file = new File([JSON.stringify({ axes })], `video_${vid}.funscript`, { type: "application/json" });
       const dt = new DataTransfer();
       dt.items.add(file);
