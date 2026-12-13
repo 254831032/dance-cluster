@@ -67,9 +67,7 @@ def main() -> int:
     print(f"DanceCluster 桌面模式：{url}", flush=True)
 
     threading.Thread(
-        target=lambda: webui.app.run(
-            host="127.0.0.1", port=port, threaded=True, use_reloader=False
-        ),
+        target=lambda: webui.serve("127.0.0.1", port),
         daemon=True,
     ).start()
 

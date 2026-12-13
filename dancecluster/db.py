@@ -440,6 +440,47 @@ class Store:
         row = self.conn.execute(f"SELECT {cols} FROM videos WHERE id = ?", (video_id,)).fetchone()
         return dict(row) if row else None
 
+    def get_meta_by_ids(self, video_ids: list[int]) -> dict[int, dict]:
+        """批量按 id 取元数据（不含 BLOB），消除 N+1 查询。"""
+        ids = sorted({int(x) for x in video_ids})
+        if not ids:
+            return {}
+        cols = ", ".join(self._META_COLS)
+        out: dict[int, dict] = {}
+        # 分批防 SQLite 参数上限
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            marks = ",".join("?" for _ in chunk)
+            rows = self.conn.execute(f"SELECT {cols} FROM videos WHERE id IN ({marks})", chunk).fetchall()
+            for r in rows:
+                out[int(r["id"])] = dict(r)
+        return out
+
+    def video_counts(self) -> dict:
+        row = self.conn.execute(
+            "SELECT COUNT(*) total, "
+            "SUM(CASE WHEN status IN ('ok','no_pose') THEN 1 ELSE 0 END) done, "
+            "SUM(CASE WHEN status IN ('pending','extracting') THEN 1 ELSE 0 END) pending, "
+            "SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) error "
+            "FROM videos"
+        ).fetchone()
+        return {
+            "total": int(row["total"] or 0),
+            "done": int(row["done"] or 0),
+            "pending": int(row["pending"] or 0),
+            "error": int(row["error"] or 0),
+        }
+
+    def has_pending_or_error(self) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM videos WHERE status IN ('pending', 'error') LIMIT 1"
+        ).fetchone()
+        return row is not None
+
+    def all_video_ids(self) -> list[int]:
+        rows = self.conn.execute("SELECT id FROM videos ORDER BY name").fetchall()
+        return [int(r["id"]) for r in rows]
+
     def audio_features(self, row: dict) -> dict:
         vid = row.get("id") if row else None
         if vid is None:
@@ -706,6 +747,12 @@ class Store:
         for r in rows:
             out.setdefault(int(r["video_id"]), []).append(int(r["category_id"]))
         return out
+
+    def video_categories_for(self, video_id: int) -> list[int]:
+        rows = self.conn.execute(
+            "SELECT category_id FROM video_categories WHERE video_id = ?", (int(video_id),)
+        ).fetchall()
+        return [int(r["category_id"]) for r in rows]
 
     def set_video_categories(self, video_id: int, category_ids: list[int]) -> None:
         self.conn.execute("DELETE FROM video_categories WHERE video_id = ?", (video_id,))

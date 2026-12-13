@@ -69,20 +69,41 @@ def acquire_instance_lock() -> bool:
     return True
 
 
+_settings_cache: dict = {"key": None, "data": {}}
+
+
 def load_settings() -> dict:
     p = settings_path()
-    if p.exists():
-        try:
-            return json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-    return {}
+    try:
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size)
+    except OSError:
+        _settings_cache["key"] = None
+        _settings_cache["data"] = {}
+        return {}
+    if _settings_cache["key"] == key:
+        return dict(_settings_cache["data"])
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        return {}
+    _settings_cache["key"] = key
+    _settings_cache["data"] = dict(data)
+    return data
 
 
 def save_settings(data: dict) -> Path:
     p = settings_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        st = p.stat()
+        _settings_cache["key"] = (str(p), st.st_mtime_ns, st.st_size)
+        _settings_cache["data"] = dict(data)
+    except OSError:
+        _settings_cache["key"] = None
     return p
 
 

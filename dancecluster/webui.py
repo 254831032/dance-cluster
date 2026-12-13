@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import os
@@ -35,6 +36,69 @@ app = Flask(__name__)
 _lock = threading.Lock()
 _ui = {"desktop": False, "window": None}
 _app_state: dict = {"cache_dir": ""}
+_video_path_cache: dict[int, tuple[str, str]] = {}
+_video_path_cache_guard = threading.Lock()
+
+
+def _invalidate_video_cache(ids=None) -> None:
+    with _video_path_cache_guard:
+        if ids is None:
+            _video_path_cache.clear()
+        else:
+            for vid in ids:
+                _video_path_cache.pop(int(vid), None)
+
+
+def _get_video_paths(video_id: int) -> tuple[str, str] | None:
+    """热路径缓存：video_id -> (path, cache_dir)，避免每个视频流/动图 Range 请求都反复开关 SQLite。"""
+    vid = int(video_id)
+    with _video_path_cache_guard:
+        cached = _video_path_cache.get(vid)
+    if cached is not None:
+        return cached
+    row = _get_row(vid)
+    if row is None:
+        return None
+    pair = (str(row["path"] or ""), str(row["cache_dir"] or ""))
+    with _video_path_cache_guard:
+        if len(_video_path_cache) > 8192:
+            _video_path_cache.clear()
+        _video_path_cache[vid] = pair
+    return pair
+
+
+@app.after_request
+def _compress_json_response(resp: Response):
+    """对较大的 JSON 响应启用 gzip 压缩（跳过流式/SSE/已编码响应），缩小 /api/library 与 /api/groups 体积。"""
+    try:
+        if (
+            resp.direct_passthrough
+            or resp.status_code < 200
+            or resp.status_code >= 300
+            or "Content-Encoding" in resp.headers
+            or "gzip" not in (request.headers.get("Accept-Encoding") or "").lower()
+        ):
+            return resp
+        ctype = resp.content_type or ""
+        if "application/json" not in ctype:
+            return resp
+        data = resp.get_data()
+        if len(data) < 2048:
+            return resp
+        compressed = gzip.compress(data, compresslevel=5)
+        if len(compressed) >= len(data):
+            return resp
+        resp.set_data(compressed)
+        resp.headers["Content-Encoding"] = "gzip"
+        resp.headers["Content-Length"] = str(len(compressed))
+        vary = resp.headers.get("Vary")
+        if not vary:
+            resp.headers["Vary"] = "Accept-Encoding"
+        elif "accept-encoding" not in vary.lower():
+            resp.headers["Vary"] = f"{vary}, Accept-Encoding"
+    except Exception:
+        pass
+    return resp
 
 
 class _Cancelled(Exception):
@@ -143,7 +207,7 @@ def _get_row(video_id: int):
     except RuntimeError:
         return None
     try:
-        return store.get_by_id(video_id)
+        return store.get_meta_by_id(video_id)
     finally:
         store.close()
 
@@ -397,16 +461,10 @@ def _run_task(task_id: int, kind: str, payload: dict) -> None:
 
 
 def _counts() -> dict:
-    """统计各状态视频数。自己开关连接，避免调用方漏关导致连接泄漏。"""
+    """统计各状态视频数（单条 SQL 聚合，避免全表扫描）。"""
     store = _store()
     try:
-        rows = store.all_videos()
-        return {
-            "total": len(rows),
-            "done": sum(1 for r in rows if r["status"] in ("ok", "no_pose")),
-            "pending": sum(1 for r in rows if r["status"] in ("pending", "extracting")),
-            "error": sum(1 for r in rows if r["status"] == "error"),
-        }
+        return store.video_counts()
     finally:
         store.close()
 
@@ -494,8 +552,8 @@ def dance_submit():
         return jsonify({"ok": False, "error": "请选择视频"}), 400
     store = _store()
     try:
-        rows = [store.get_by_id(i) for i in ids]
-        bad = [r for r in rows if not r or r["status"] not in ("ok", "no_pose")]
+        meta_map = store.get_meta_by_ids(ids)
+        bad = [i for i in ids if (i not in meta_map) or meta_map[i]["status"] not in ("ok", "no_pose")]
     finally:
         store.close()
     if bad:
@@ -518,7 +576,7 @@ def vendor_file(name):
         return ("", 404)
     if not p.is_file():
         return ("", 404)
-    return send_file(p)
+    return send_file(p, max_age=86400 * 7)
 
 
 @app.get("/")
@@ -568,6 +626,7 @@ def set_config():
         s["model"] = m
     config.save_settings(s)
     _app_state["cache_dir"] = resolved
+    _invalidate_video_cache()
     # 立刻初始化数据库，让后续操作有表可用
     try:
         Store(pipeline.db_path(_cfg())).close()
@@ -668,7 +727,7 @@ def run():
         # 无选择 = 只处理待提取（pending/error）；已完成的不重提
         store = _store()
         try:
-            has_pending = any(r["status"] in ("pending", "error") for r in store.all_videos())
+            has_pending = store.has_pending_or_error()
         finally:
             store.close()
         if not has_pending:
@@ -701,13 +760,13 @@ def video_detail(video_id):
     except RuntimeError:
         return jsonify({"ok": False, "error": "请先设置缓存目录"}), 400
     try:
-        row = store.get_by_id(video_id)
+        row = store.get_meta_by_id(video_id)
         if row is None:
             return jsonify({"ok": False, "error": "视频不存在"}), 404
         music_names = store.group_names("music")
         dance_names = store.group_names("dance")
         cats = store.list_categories()
-        my_cat_ids = set(store.video_categories().get(int(video_id), []))
+        my_cat_ids = set(store.video_categories_for(int(video_id)))
         my_cats = [c["id"] for c in cats if c["id"] in my_cat_ids]
     finally:
         store.close()
@@ -764,7 +823,7 @@ def funscripts_scan():
         except RuntimeError:
             return jsonify({"ok": False, "error": "请先设置缓存目录"}), 400
         try:
-            ids = [int(r["id"]) for r in store.all_videos()]
+            ids = store.all_video_ids()
         finally:
             store.close()
     stats = pipeline.scan_funscripts(ids, _cfg())
@@ -813,6 +872,37 @@ def funscript_detail(video_id):
     return jsonify({"ok": True, "count": len(axes), "axes": axes})
 
 
+@app.get("/api/funscript/<int:video_id>/files")
+def funscript_raw_files(video_id):
+    """返回视频关联的原始 funscript 文件内容列表（供脚本编辑器原样加载）。"""
+    row = _get_row(video_id)
+    if row is None:
+        return jsonify({"ok": False, "error": "视频不存在"}), 404
+    files = []
+    try:
+        for axis, path in funscript.find_for(row["path"]):
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            files.append({
+                "axis": axis,
+                "filename": path.name,
+                "path": str(path),
+                "text": text,
+            })
+    except Exception:
+        pass
+    p = Path(row["path"])
+    return jsonify({
+        "ok": True,
+        "video_name": row["name"],
+        "video_stem": p.stem,
+        "video_dir": str(p.parent),
+        "files": files,
+    })
+
+
 # ---------- 脚本管理 ----------
 @app.get("/api/scripts/<int:video_id>")
 def scripts_status(video_id):
@@ -823,9 +913,11 @@ def scripts_status(video_id):
     try:
         linked = store.linked_sources(video_id)
         src_ids = store.source_videos()
+        need_ids = set(src_ids) | {int(s["source_video_id"]) for s in linked}
+        meta_map = store.get_meta_by_ids(list(need_ids))
         pool = []
         for svid in src_ids:
-            srow = store.get_by_id(svid)
+            srow = meta_map.get(int(svid))
             if not srow:
                 continue
             pool.append({
@@ -842,7 +934,7 @@ def scripts_status(video_id):
     active = next((s["source_video_id"] for s in linked if s["active"]), None)
     linked_out = []
     for s in linked:
-        srow = _get_row(s["source_video_id"])
+        srow = meta_map.get(int(s["source_video_id"]))
         linked_out.append({
             "source_video_id": s["source_video_id"],
             "active": s["active"],
@@ -914,7 +1006,7 @@ def scripts_import_source():
 def scripts_rescan():
     store = _store()
     try:
-        rows = store.all_videos()
+        rows = store.list_videos_meta()
     finally:
         store.close()
     stats = {"scanned": 0, "backed_up": 0}
@@ -1050,7 +1142,7 @@ def thumb_gif(video_id):
     out = _generate_thumb_sync(video_id, "gif")
     if out is None:
         return ("", 404)
-    return send_file(out, mimetype="image/gif")
+    return send_file(out, mimetype="image/gif", max_age=3600)
 
 
 @app.get("/api/pose/<int:video_id>")
@@ -1154,7 +1246,7 @@ def thumb_mp4(video_id):
     out = _generate_thumb_sync(video_id, "thumb_mp4")
     if out is None:
         return ("", 404)
-    return send_file(out, conditional=True, mimetype="video/mp4")
+    return send_file(out, conditional=True, mimetype="video/mp4", max_age=3600)
 
 
 @app.get("/api/preview/<int:video_id>")
@@ -1200,34 +1292,32 @@ def skeleton_frame(video_id):
 
 
 # ---------- 预览流式 ----------
-def _stream(path: Path):
+def _stream(path: Path, max_age: int | None = None):
     if not path.exists():
         return ("", 404)
+    if max_age is not None:
+        return send_file(path, conditional=True, max_age=max_age)
     return send_file(path, conditional=True)
 
 
 @app.get("/api/video/<int:video_id>")
 def video_stream(video_id):
-    store = _store()
-    try:
-        row = store.get_by_id(video_id)
-    finally:
-        store.close()
-    return _stream(Path(row["path"])) if row else ("", 404)
+    pair = _get_video_paths(video_id)
+    return _stream(Path(pair[0])) if pair and pair[0] else ("", 404)
 
 
 @app.get("/api/clip/<int:video_id>")
 def clip_stream(video_id):
-    store = _store()
-    try:
-        row = store.get_by_id(video_id)
-    finally:
-        store.close()
-    if not row:
+    pair = _get_video_paths(video_id)
+    if not pair:
         return ("", 404)
-    if not _ensure_cache(row, need_pose=False):
+    clip_p = Path(pair[1]) / "clip.mp4" if pair[1] else None
+    if clip_p and clip_p.exists():
+        return _stream(clip_p, max_age=3600)
+    row = _get_row(video_id)
+    if not row or not _ensure_cache(row, need_pose=False):
         return ("", 404)
-    return _stream(Path(row["cache_dir"]) / "clip.mp4")
+    return _stream(Path(row["cache_dir"]) / "clip.mp4", max_age=3600)
 
 
 _preview_sem = threading.Semaphore(2)
@@ -1235,45 +1325,111 @@ _preview_sem = threading.Semaphore(2)
 
 @app.get("/api/preview_video/<int:video_id>")
 def preview_video_stream(video_id):
-    store = _store()
-    try:
-        row = store.get_by_id(video_id)
-    finally:
-        store.close()
-    if not row:
+    pair = _get_video_paths(video_id)
+    if not pair or not pair[1]:
         return ("", 404)
-    p = Path(row["cache_dir"]) / "preview.mp4"
+    src, cache_dir = pair
+    p = Path(cache_dir) / "preview.mp4"
     if not p.exists():
-        with _preview_sem:
+        with _thumb_lock((int(video_id), "preview_mp4")):
             if not p.exists():
-                try:
-                    ffmpeg.extract_preview_video(row["path"], p, duration=_cfg().clip.duration)
-                except Exception:
-                    return ("", 404)
-    return _stream(p)
+                with _preview_sem:
+                    if not p.exists():
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        ok = _atomic_generate(
+                            lambda tmp: ffmpeg.extract_preview_video(src, tmp, duration=_cfg().clip.duration),
+                            p,
+                        )
+                        if not ok:
+                            return ("", 404)
+    return _stream(p, max_age=3600)
 
 
 @app.get("/api/audio/<int:video_id>")
 def audio_stream(video_id):
-    store = _store()
-    try:
-        row = store.get_by_id(video_id)
-    finally:
-        store.close()
-    if not row:
+    pair = _get_video_paths(video_id)
+    if not pair:
         return ("", 404)
-    if not _ensure_cache(row, need_pose=False):
+    if pair[1]:
+        cdir = Path(pair[1])
+        m4a = cdir / "audio.m4a"
+        if m4a.exists():
+            return _stream(m4a, max_age=3600)
+        wav = cdir / "audio.wav"
+        if wav.exists():
+            return _stream(wav, max_age=3600)
+    row = _get_row(video_id)
+    if not row or not _ensure_cache(row, need_pose=False):
         return ("", 404)
     cdir = Path(row["cache_dir"])
     m4a = cdir / "audio.m4a"
     if m4a.exists():
-        return _stream(m4a)
-    return _stream(cdir / "audio.wav")
+        return _stream(m4a, max_age=3600)
+    return _stream(cdir / "audio.wav", max_age=3600)
+
+
+def _extract_audio_peaks_u8(src_media: Path, out: Path, step_ms: int = 20) -> None:
+    """用 ffmpeg 解码为 8kHz 单声道 PCM 并按 20ms 计算归一化 RMS 波峰，存为极小 Uint8 缓存文件。"""
+    import subprocess
+    import numpy as np
+
+    sr = 8000
+    chunk = max(1, int(sr * step_ms / 1000))
+    proc = subprocess.run(
+        [
+            ffmpeg.ffmpeg(), "-hide_banner", "-loglevel", "error",
+            "-i", str(src_media), "-vn", "-ac", "1", "-ar", str(sr),
+            "-f", "s16le", "pipe:1",
+        ],
+        capture_output=True,
+        timeout=120,
+        creationflags=ffmpeg._NO_WINDOW,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        raise RuntimeError("音频波峰提取失败")
+    pcm = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+    n = pcm.size
+    if n == 0:
+        raise RuntimeError("空音频")
+    pad = (-n) % chunk
+    if pad:
+        pcm = np.pad(pcm, (0, pad))
+    frames = pcm.reshape(-1, chunk)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    mx = float(rms.max()) if rms.size else 0.0
+    if mx > 1e-6:
+        rms = rms / mx
+    u8 = np.clip(np.round(rms * 255.0), 0, 255).astype(np.uint8)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(u8.tobytes())
+
+
+@app.get("/api/audio_peaks/<int:video_id>")
+def audio_peaks_stream(video_id):
+    """返回 20ms 步长的归一化音频波峰（Uint8 原始字节，5 分钟仅 ~15KB），免去前端全量解码。"""
+    pair = _get_video_paths(video_id)
+    if not pair or not pair[1]:
+        return ("", 404)
+    src, cache_dir = pair
+    cdir = Path(cache_dir)
+    out = cdir / "audio_peaks_20ms.u8"
+    if not out.exists():
+        with _thumb_lock((int(video_id), "audio_peaks")):
+            if not out.exists():
+                # 优先用原视频全长音频（完整对齐整个视频时长），缺失再退回缓存音频
+                media_in = Path(src) if src and Path(src).exists() else (cdir / "audio.m4a")
+                if not media_in.exists():
+                    media_in = cdir / "audio.wav"
+                if not media_in.exists():
+                    return ("", 404)
+                if not _atomic_generate(lambda tmp: _extract_audio_peaks_u8(media_in, tmp, 20), out):
+                    return ("", 404)
+    return send_file(out, mimetype="application/octet-stream", max_age=86400)
 
 
 @app.get("/tool/funscript")
 def funscript_tool_page():
-    """独立的 Funscript 分轨框选扩展 & 3D 校准工具页（iframe 嵌入主界面）。"""
+    """独立的 Funscript 脚本编辑器（iframe 嵌入主界面）。"""
     p = Path(__file__).resolve().parent / "static" / "funscript_tool.html"
     if not p.exists():
         return ("工具页缺失", 404)
@@ -1286,7 +1442,7 @@ def thumb(video_id):
     out = _generate_thumb_sync(video_id, "thumb")
     if out is None:
         return ("", 404)
-    return send_file(out, mimetype="image/jpeg")
+    return send_file(out, mimetype="image/jpeg", max_age=86400)
 
 
 # ---------- 视频操作（删除 / 重新提取 / 归类） ----------
@@ -1300,12 +1456,14 @@ def videos_delete():
 
     store = _store()
     try:
-        rows = [store.get_by_id(i) for i in ids]
-        cache_dirs = [r["cache_dir"] for r in rows if r]
-        paths = [r["path"] for r in rows if r]
+        meta_map = store.get_meta_by_ids(ids)
+        rows = [meta_map[i] for i in ids if i in meta_map]
+        cache_dirs = [r["cache_dir"] for r in rows]
+        paths = [r["path"] for r in rows]
         store.delete_videos(ids)
     finally:
         store.close()
+    _invalidate_video_cache(ids)
     # 脚本处理：非源视频的同级脚本移到 待回收/<文件名>/；源备份保留不动
     recycled: list[str] = []
     for video_path in paths:
@@ -1332,6 +1490,12 @@ def videos_delete():
                 f.unlink(missing_ok=True)
             except Exception:
                 pass
+        try:
+            hdir = scripts.history_dir_for(base, i)
+            if hdir.is_dir():
+                shutil.rmtree(hdir, ignore_errors=True)
+        except Exception:
+            pass
     return jsonify({"ok": True, "recycled": recycled})
 
 
@@ -1345,6 +1509,7 @@ def videos_reextract():
     try:
         for vid in ids:
             store.reset_video(vid)
+        _invalidate_video_cache(ids)
         return jsonify({"ok": True, "count": len(ids)})
     finally:
         store.close()
@@ -1539,6 +1704,7 @@ def clear_all():
         pipeline.clear_all(cfg)
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
+    _invalidate_video_cache()
     return jsonify({"ok": True})
 
 
@@ -1586,7 +1752,9 @@ def funscript_save():
     """用系统「另存为」对话框保存 funscript 文本（前端导出用，可自定义文件名与位置）。"""
     body = request.get_json(force=True, silent=True) or {}
     text = body.get("text")
-    filename = str(body.get("filename") or "output.funscript").strip() or "output.funscript"
+    filename = str(body.get("filename") or "output").strip() or "output"
+    if not filename.lower().endswith(".funscript"):
+        filename += ".funscript"
     directory = str(body.get("directory") or "").strip()
     if text is None:
         return jsonify({"ok": False, "error": "没有数据"}), 400
@@ -1598,7 +1766,7 @@ def funscript_save():
 
         kind = getattr(webview, "FileDialog", None)
         dialog = kind.SAVE if kind is not None else getattr(webview, "SAVE_DIALOG", None)
-        kwargs = {"save_filename": filename}
+        kwargs = {"save_filename": filename, "file_types": ("Funscript (*.funscript)", "All files (*.*)")}
         if directory and Path(directory).is_dir():
             kwargs["directory"] = directory
         result = win.create_file_dialog(dialog, **kwargs)
@@ -1609,8 +1777,8 @@ def funscript_save():
     path = result[0] if isinstance(result, (list, tuple)) else result
     try:
         p = Path(str(path))
-        if p.suffix.lower() not in (".funscript", ".json"):
-            p = p.with_suffix(".funscript")
+        if not p.name.lower().endswith(".funscript"):
+            p = p.with_name(p.name + ".funscript")
         p.write_text(str(text), encoding="utf-8")
     except Exception as exc:
         return jsonify({"ok": False, "error": f"写入失败：{exc}"}), 500
@@ -1622,6 +1790,7 @@ def funscript_save_folder():
     """多文件导出：选一个目录，把多个 funscript 写进去（保持原文件名、不加时间后缀）。"""
     body = request.get_json(force=True, silent=True) or {}
     files = body.get("files") or []
+    directory = str(body.get("directory") or "").strip()
     if not files:
         return jsonify({"ok": False, "error": "没有数据"}), 400
     win = _ui.get("window")
@@ -1632,7 +1801,10 @@ def funscript_save_folder():
 
         kind = getattr(webview, "FileDialog", None)
         dialog = kind.FOLDER if kind is not None else webview.FOLDER_DIALOG
-        result = win.create_file_dialog(dialog)
+        kwargs = {}
+        if directory and Path(directory).is_dir():
+            kwargs["directory"] = directory
+        result = win.create_file_dialog(dialog, **kwargs)
     except Exception as exc:
         return jsonify({"ok": False, "error": f"打开选择框失败：{exc}"}), 500
     if not result:
@@ -1641,14 +1813,108 @@ def funscript_save_folder():
     saved = []
     try:
         for f in files:
-            name = str(f.get("filename") or "output.funscript").strip() or "output.funscript"
-            if not name.lower().endswith((".funscript", ".json")):
+            name = str(f.get("filename") or "output").strip() or "output"
+            if not name.lower().endswith(".funscript"):
                 name += ".funscript"
             (folder / name).write_text(str(f.get("text") or ""), encoding="utf-8")
             saved.append(name)
     except Exception as exc:
         return jsonify({"ok": False, "error": f"写入失败：{exc}"}), 500
     return jsonify({"ok": True, "folder": str(folder), "files": saved})
+
+
+def _sync_video_funscript_db(video_id: int, video_path: str | Path) -> dict:
+    """写回/回滚后重扫磁盘脚本并同步回数据库。"""
+    info = funscript.scan(Path(video_path))
+    store = _store()
+    try:
+        store.set_funscript(int(video_id), info["count"], info["axes"])
+        if info["count"] > 0 and not store.linked_sources(int(video_id)):
+            store.set_active_script(int(video_id), int(video_id))
+    finally:
+        store.close()
+    return info
+
+
+@app.post("/api/funscript/<int:video_id>/writeback")
+def funscript_writeback(video_id):
+    """把脚本编辑器修改后的脚本直接写回视频同级目录，自动备份旧脚本并记录历史。"""
+    cd = _current_cache_dir()
+    if not cd:
+        return jsonify({"ok": False, "error": "尚未设置缓存目录"}), 400
+    row = _get_row(video_id)
+    if row is None:
+        return jsonify({"ok": False, "error": "视频不存在"}), 404
+    body = request.get_json(force=True, silent=True) or {}
+    files = body.get("files") or []
+    note = str(body.get("note") or "").strip()
+    if not files:
+        return jsonify({"ok": False, "error": "没有可写回的脚本数据"}), 400
+    try:
+        res = scripts.writeback(cd, video_id, row["path"], files, note=note)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except PermissionError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 403
+    except FileNotFoundError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 404
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"写回失败：{exc}"}), 500
+    info = _sync_video_funscript_db(video_id, row["path"])
+    return jsonify({
+        "ok": True,
+        **res,
+        "funscript_count": info["count"],
+        "funscript_axes": info["axes"],
+    })
+
+
+@app.get("/api/funscript/<int:video_id>/history")
+def funscript_history(video_id):
+    """查询某视频的脚本写回历史与原始备份。"""
+    cd = _current_cache_dir()
+    if not cd:
+        return jsonify({"ok": False, "error": "尚未设置缓存目录"}), 400
+    row = _get_row(video_id)
+    if row is None:
+        return jsonify({"ok": False, "error": "视频不存在"}), 404
+    hist = scripts.list_history(cd, video_id, row["path"])
+    return jsonify({
+        "ok": True,
+        "video_id": int(video_id),
+        "video_name": row["name"],
+        **hist,
+    })
+
+
+@app.post("/api/funscript/<int:video_id>/rollback")
+def funscript_rollback(video_id):
+    """将视频脚本回滚到指定历史版本（或 __source__ 原始源脚本备份）。"""
+    cd = _current_cache_dir()
+    if not cd:
+        return jsonify({"ok": False, "error": "尚未设置缓存目录"}), 400
+    row = _get_row(video_id)
+    if row is None:
+        return jsonify({"ok": False, "error": "视频不存在"}), 404
+    body = request.get_json(force=True, silent=True) or {}
+    rev_id = str(body.get("revision_id") or "").strip()
+    if not rev_id:
+        return jsonify({"ok": False, "error": "缺少目标版本 ID"}), 400
+    try:
+        res = scripts.rollback(cd, video_id, row["path"], rev_id)
+    except PermissionError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 403
+    except FileNotFoundError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 404
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"回滚失败：{exc}"}), 500
+    info = _sync_video_funscript_db(video_id, row["path"])
+    return jsonify({
+        "ok": True,
+        **res,
+        "funscript_count": info["count"],
+        "funscript_axes": info["axes"],
+    })
 
 
 @app.get("/api/mode")
@@ -1774,6 +2040,26 @@ def _free_port(start: int = 8765) -> int:
     return start
 
 
+def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
+    """优先使用 Waitress 生产级多线程 WSGI 服务器（Keep-Alive 复用 + 固定线程池），缺失时回退 Flask 开发服务器。"""
+    try:
+        from waitress import serve as _waitress_serve
+
+        print(f"WSGI 服务器：Waitress (threads=16) · http://{host}:{port}", flush=True)
+        _waitress_serve(
+            app,
+            host=host,
+            port=port,
+            threads=16,
+            connection_limit=256,
+            channel_timeout=120,
+            send_bytes=1,
+            _quiet=False,
+        )
+    except ImportError:
+        app.run(host=host, port=port, threaded=True, use_reloader=False)
+
+
 def main(open_browser: bool = True) -> int:
     if not config.acquire_instance_lock():
         print("DanceCluster 已在运行，请勿重复启动。", file=sys.stderr)
@@ -1783,7 +2069,7 @@ def main(open_browser: bool = True) -> int:
     print(f"DanceCluster 已启动：{url}", flush=True)
     if open_browser and os.environ.get("DANCECLUSTER_NO_BROWSER") != "1":
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
-    app.run(host="127.0.0.1", port=port, threaded=True, use_reloader=False)
+    serve("127.0.0.1", port)
     return 0
 
 
@@ -1814,7 +2100,7 @@ INDEX_HTML = r"""<!doctype html>
   main { flex:1; overflow:auto; padding:24px 26px; }
   .view { display:none; }
   .view.active { display:block; }
-  /* 分轨扩展工具：固定覆盖层铺满（避开 main 高度/滚动带来的错位） */
+  /* 脚本编辑器：固定覆盖层铺满（避开 main 高度/滚动带来的错位） */
   #view-funscript.active { display:flex; flex-direction:column; position:fixed; top:0; left:220px; right:0; bottom:0; z-index:40; padding:12px 16px; background:var(--bg); }
   #view-funscript .fs-bar { display:flex; align-items:center; gap:10px; margin-bottom:8px; flex-wrap:wrap; flex:0 0 auto; }
   #view-funscript .fs-frame { flex:1 1 auto; min-height:0; width:100%; border:0; border-radius:8px; background:#0b1120; display:block; }
@@ -1842,14 +2128,14 @@ INDEX_HTML = r"""<!doctype html>
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th,td { text-align:left; padding:7px 9px; border-bottom:1px solid var(--line); }
   th { color:var(--dim); font-weight:500; }
-  tbody tr { cursor:pointer; }
+  tbody tr { cursor:pointer; content-visibility:auto; contain-intrinsic-size:auto 52px; }
   tbody tr.sel td { background:#1b2740; }
   tbody tr.np td { color:var(--bad); }
   .grid { display:grid; gap:14px; grid-template-columns:repeat(auto-fill,minmax(170px,1fr)); }
   .grid.size-s { grid-template-columns:repeat(auto-fill,minmax(110px,1fr)); }
   .grid.size-m { grid-template-columns:repeat(auto-fill,minmax(170px,1fr)); }
   .grid.size-l { grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); }
-  .card { position:relative; background:#10141c; border:1px solid var(--line); border-radius:10px; overflow:hidden; cursor:pointer; }
+  .card { position:relative; background:#10141c; border:1px solid var(--line); border-radius:10px; overflow:hidden; cursor:pointer; content-visibility:auto; contain-intrinsic-size:180px 210px; }
   .card.sel { border-color:var(--accent); box-shadow:0 0 0 2px rgba(91,140,255,.4); }
   .card img { width:100%; aspect-ratio:16/9; object-fit:cover; display:block; background:#0a0d12; }
   .card .ck { position:absolute; top:6px; right:6px; z-index:2; width:16px; height:16px; }
@@ -1868,7 +2154,7 @@ INDEX_HTML = r"""<!doctype html>
   .badge.done { color:var(--ok); }
   .badge.extracting { color:var(--warn); }
   .thumb-sm { width:64px; height:36px; object-fit:cover; border-radius:4px; vertical-align:middle; background:#0a0d12; }
-  .group { border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-bottom:12px; background:var(--panel); }
+  .group { border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-bottom:12px; background:var(--panel); content-visibility:auto; contain-intrinsic-size:600px 220px; }
   .group-head { display:flex; align-items:center; gap:10px; }
   .group-head .tag { background:var(--accent); color:#fff; border-radius:6px; padding:2px 8px; font-size:12px; }
   .group-head input[type=text] { flex:0 1 320px; }
@@ -1890,7 +2176,9 @@ INDEX_HTML = r"""<!doctype html>
   .path-box.set { color:var(--text); border-color:#33405a; }
   .modal { position:fixed; inset:0; background:rgba(0,0,0,.62); display:flex; align-items:center; justify-content:center; z-index:100; }
   .modal-box { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:18px; width:min(760px, 94vw); max-height:90vh; overflow:auto; }
-  .modal-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; }
+  .modal-head { display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px; }
+  .modal-head-right { display:flex; align-items:center; gap:8px; flex-shrink:0; }
+  .speed-sel { background:#1c222d; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:3px 7px; font-size:12px; cursor:pointer; }
   .pv { margin-bottom:16px; }
   .pv-title { color:var(--dim); font-size:12px; margin-bottom:5px; }
   .pv video, .pv audio { width:100%; max-height:320px; background:#000; border-radius:8px; }
@@ -1915,18 +2203,35 @@ INDEX_HTML = r"""<!doctype html>
   .ss-item .ss-info { flex:1; min-width:0; }
   .ss-item .ss-name { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; }
   .ss-item .ss-actions { display:flex; gap:6px; }
-  .cmp-axis { display:flex; align-items:center; gap:8px; margin:4px 0; }
-  .cmp-axis .lbl { width:28px; font-size:12px; color:#8a93a6; }
-  .cmp-axis .bar { flex:1; height:14px; background:#141920; border-radius:7px; overflow:hidden; }
-  .cmp-axis .fill { height:100%; width:50%; border-radius:7px; transition:width .1s; }
+  .cmp-box { width:min(1440px, 95vw); max-width:95vw; max-height:94vh; overflow:auto; }
+  .cmp-videos { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .cmp-videos .panel { margin-bottom:0; }
+  .cmp-bottom { display:grid; grid-template-columns:1.15fr 1fr; gap:12px; margin-top:10px; align-items:stretch; }
+  .cmp-bottom .panel { margin-bottom:0; display:flex; flex-direction:column; }
+  @media (max-width:860px) { .cmp-videos, .cmp-bottom { grid-template-columns:1fr; } }
+  #cmp-axes { flex:1; display:flex; flex-direction:column; justify-content:center; gap:10px; margin-top:8px; }
+  .cmp-axis { display:flex; align-items:center; gap:10px; margin:0; }
+  .cmp-axis .lbl { width:32px; font-size:12px; color:#8a93a6; font-weight:600; }
+  .cmp-axis .bar { flex:1; height:16px; background:#141920; border-radius:8px; overflow:hidden; margin:0; }
+  .cmp-axis .fill { height:100%; width:50%; border-radius:8px; transition:width .08s; }
 
   #detail-modal { z-index: 110; }
   #preview-modal { z-index: 120; }
   #script-select-modal { z-index: 125; }
   #compare-modal { z-index: 126; }
+  #history-modal { z-index: 127; }
+  .hist-item { border:1px solid var(--line); border-radius:10px; padding:10px 12px; margin-bottom:8px; background:#10141c; display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
+  .hist-item.cur { border-color:var(--ok); background:rgba(75,208,138,.08); }
+  .hist-meta { flex:1; min-width:0; }
+  .hist-files { font-size:12px; color:var(--dim); margin-top:4px; word-break:break-all; }
   .detail-box { width:min(920px, 94vw); }
   .detail-body { display:flex; gap:16px; align-items:flex-start; }
-  .detail-thumb { width:320px; max-height:240px; object-fit:contain; border-radius:10px; background:#000; flex-shrink:0; }
+  .vid-hud-wrap { position:relative; width:100%; }
+  .vid-hud-wrap > video { display:block; }
+  .detail-thumb-wrap { width:320px; flex-shrink:0; }
+  .detail-thumb { width:100%; max-height:240px; object-fit:contain; border-radius:10px; background:#000; flex-shrink:0; }
+  .vid-time-pill { position:absolute; left:10px; bottom:10px; z-index:6; padding:2px 9px; border-radius:999px; background:rgba(0,0,0,.62); color:#f1f5f9; border:1px solid rgba(255,255,255,.14); font:12px/1.4 ui-monospace,Consolas,monospace; font-variant-numeric:tabular-nums; pointer-events:none; opacity:0; transition:opacity .18s ease; }
+  .vid-time-pill.show { opacity:1; }
   .detail-info { flex:1; min-width:0; font-size:13px; display:grid; grid-template-columns:1fr 1fr; gap:0 18px; }
   .di-row { display:flex; gap:8px; padding:5px 0; border-bottom:1px dashed #1e2430; min-width:0; }
   .di-row span { color:var(--dim); flex-shrink:0; }
@@ -1997,7 +2302,7 @@ INDEX_HTML = r"""<!doctype html>
       <button class="nav" data-view="dance"><span class="n">✣</span>动作分组</button>
       <button class="nav" data-view="tasks"><span class="n">📋</span>任务</button>
       <button class="nav" data-view="test"><span class="n">🧪</span>测试</button>
-      <button class="nav" data-view="funscript"><span class="n">✎</span>分轨扩展</button>
+      <button class="nav" data-view="funscript"><span class="n">✎</span>脚本编辑器</button>
     </nav>
     <div class="foot">
       <div style="padding:0 10px 8px"><button id="anim-btn" class="ghost small" style="width:100%">缩略图：动图</button></div>
@@ -2198,9 +2503,11 @@ INDEX_HTML = r"""<!doctype html>
     </div>
     <div class="view fs-view" id="view-funscript">
       <div class="fs-bar">
-        <b>Funscript 分轨框选扩展 &amp; 3D 校准</b>
-        <span class="muted" id="funscript-tool-hint">从详情页点「分轨扩展」会自动加载当前视频的脚本</span>
+        <button class="ghost small" id="funscript-tool-back" style="display:none">← 返回</button>
+        <b>脚本编辑器</b>
+        <span class="muted" id="funscript-tool-hint">可手动加载脚本，或从视频详情页点「脚本编辑器」自动加载</span>
         <span style="flex:1"></span>
+        <button class="ghost small" id="funscript-tool-clear">新建空白</button>
         <button class="ghost small" id="funscript-tool-reload">重新加载</button>
       </div>
       <iframe id="funscript-tool-frame" class="fs-frame" src="about:blank"></iframe>
@@ -2243,7 +2550,18 @@ INDEX_HTML = r"""<!doctype html>
 
 <div class="modal" id="detail-modal" style="display:none">
   <div class="modal-box detail-box">
-    <div class="modal-head"><b id="detail-name"></b><button class="ghost small" id="detail-close">✕ 关闭</button></div>
+    <div class="modal-head">
+      <b id="detail-name"></b>
+      <div class="modal-head-right">
+        <select id="detail-speed" class="speed-sel" title="播放速度（0.25x ~ 1x）">
+          <option value="0.25">0.25x</option>
+          <option value="0.5">0.5x</option>
+          <option value="0.75">0.75x</option>
+          <option value="1" selected>1x</option>
+        </select>
+        <button class="ghost small" id="detail-close">✕ 关闭</button>
+      </div>
+    </div>
     <div class="detail-body">
       <video id="detail-video" class="detail-thumb" controls playsinline preload="metadata"></video>
       <div class="detail-info" id="detail-info"></div>
@@ -2255,6 +2573,8 @@ INDEX_HTML = r"""<!doctype html>
         <button id="script-import-btn" class="ghost small">导入源脚本</button>
         <button id="script-validate-btn" class="ghost small">校验脚本</button>
         <button id="script-export-btn" class="ghost small">导出脚本</button>
+        <button id="script-history-btn" class="ghost small">历史与回滚</button>
+        <button id="detail-funscript" class="small">脚本编辑器</button>
       </div>
     </div>
     <div class="row detail-actions" style="margin-top:6px">
@@ -2267,7 +2587,6 @@ INDEX_HTML = r"""<!doctype html>
     </div>
     <div class="row detail-actions">
       <button id="detail-preview">预览</button>
-      <button id="detail-funscript">分轨扩展</button>
       <button id="detail-reveal" class="ghost">打开文件夹</button>
       <button id="detail-reextract" class="ghost">重新提取</button>
       <button id="detail-delete" class="ghost" style="color:var(--bad)">删除</button>
@@ -2294,14 +2613,34 @@ INDEX_HTML = r"""<!doctype html>
 </div>
 
 <div class="modal" id="compare-modal" style="display:none">
-  <div class="modal-box" style="max-width:1120px;max-height:92vh;overflow:auto">
-    <div class="modal-head"><b id="compare-name"></b><button class="ghost small" id="compare-close">✕ 关闭</button></div>
-    <div class="row" style="gap:10px;align-items:stretch">
-      <div class="panel" style="flex:1;min-width:0"><b>当前视频</b><video id="cmp-v1" controls playsinline preload="metadata" style="width:100%;max-height:300px;background:#000"></video></div>
-      <div class="panel" style="flex:1;min-width:0"><b>源视频</b><video id="cmp-v2" controls playsinline preload="metadata" style="width:100%;max-height:300px;background:#000"></video></div>
+  <div class="modal-box cmp-box">
+    <div class="modal-head">
+      <b id="compare-name"></b>
+      <div class="modal-head-right">
+        <select id="cmp-speed" class="speed-sel" title="同步播放速度（0.25x ~ 1x）">
+          <option value="0.25">0.25x</option>
+          <option value="0.5">0.5x</option>
+          <option value="0.75">0.75x</option>
+          <option value="1" selected>1x</option>
+        </select>
+        <button class="ghost small" id="compare-close">✕ 关闭</button>
+      </div>
     </div>
-    <div class="panel" style="margin-top:10px"><b>OSR6 虚拟播放</b><div id="cmp-osr6" style="height:320px;background:#0a0d12;border-radius:8px;overflow:hidden;margin-top:6px"></div><div id="cmp-osr6-status" class="muted" style="margin-top:6px;font-size:12px;font-family:monospace"></div></div>
-    <div class="panel" style="margin-top:10px"><div id="cmp-axes"></div></div>
+    <div class="cmp-videos">
+      <div class="panel"><b>当前视频</b><video id="cmp-v1" controls playsinline preload="metadata" style="width:100%;max-height:360px;background:#000;border-radius:8px;margin-top:6px"></video></div>
+      <div class="panel"><b>源视频</b><video id="cmp-v2" controls playsinline preload="metadata" style="width:100%;max-height:360px;background:#000;border-radius:8px;margin-top:6px"></video></div>
+    </div>
+    <div class="cmp-bottom">
+      <div class="panel">
+        <b>OSR6 虚拟播放</b>
+        <div id="cmp-osr6" style="height:260px;background:#0a0d12;border-radius:8px;overflow:hidden;margin-top:6px"></div>
+        <div id="cmp-osr6-status" class="muted" style="margin-top:6px;font-size:12px;font-family:monospace"></div>
+      </div>
+      <div class="panel">
+        <b>六轴实时动态进度</b>
+        <div id="cmp-axes"></div>
+      </div>
+    </div>
     <div class="row" style="margin-top:12px;justify-content:flex-end;gap:8px">
       <button id="cmp-activate">激活此脚本</button>
     </div>
@@ -2310,33 +2649,218 @@ INDEX_HTML = r"""<!doctype html>
 
 <div class="modal" id="play-modal" style="display:none">
   <div class="modal-box">
-    <div class="modal-head"><b id="play-name"></b><button class="ghost small" id="play-close">✕ 关闭</button></div>
+    <div class="modal-head">
+      <b id="play-name"></b>
+      <div class="modal-head-right">
+        <select id="play-speed" class="speed-sel" title="播放速度（0.25x ~ 1x）">
+          <option value="0.25">0.25x</option>
+          <option value="0.5">0.5x</option>
+          <option value="0.75">0.75x</option>
+          <option value="1" selected>1x</option>
+        </select>
+        <button class="ghost small" id="play-close">✕ 关闭</button>
+      </div>
+    </div>
     <video id="play-video" controls playsinline style="width:100%;max-height:72vh;background:#000;border-radius:8px"></video>
+  </div>
+</div>
+
+<div class="modal" id="history-modal" style="display:none">
+  <div class="modal-box">
+    <div class="modal-head"><b id="history-title">脚本历史与回滚</b><button class="ghost small" id="history-close">✕ 关闭</button></div>
+    <p class="muted" style="margin:0 0 10px">每次从详情页直接写回前都会自动保留旧脚本快照，可随时回滚到任意版本或原始源脚本备份。</p>
+    <div id="history-list"></div>
   </div>
 </div>
 
 <div id="tooltip"></div>
 <script>
 const $ = s => document.querySelector(s);
-const st = { configured:false, view:"list", thumbSize:"m", anim:true, filterCat:null, timer:null, videos:[], cats:[], sel:new Set(), selFolders:new Set(), search:"", fMusic:new Set(), fDance:new Set(), fStatus:"all", fsLevel:"all", fsAxes:[], fsMaxAt:1, cacheDir:"", detailId:null, running:false };
+const st = { configured:false, view:"list", thumbSize:"m", anim:true, filterCat:null, timer:null, videos:[], videoMap:new Map(), cats:[], sel:new Set(), selFolders:new Set(), search:"", fMusic:new Set(), fDance:new Set(), fStatus:"all", fsLevel:"all", fsAxes:[], fsMaxAt:1, cacheDir:"", detailId:null, running:false, activeView:"library", prevView:"library", scrollByView:{}, _restoringScroll:false, _restoreSeq:0, dirty:{ library:true, music:true, dance:true }, loaded:{ library:false, music:false, dance:false } };
+function markDataDirty(...views) {
+  const list = views.length ? views : ["library", "music", "dance"];
+  list.forEach(k => { if (k in st.dirty) st.dirty[k] = true; });
+}
 
 async function api(path, opts) { const r = await fetch(path, opts); return r.json(); }
 async function post(path, body) { return api(path, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body||{})}); }
 
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+// 按 z-index 从低到高的弹窗层级；打开高层弹窗时自动暂停底层全部动图/视频
+const _MODAL_ORDER = ["detail-modal", "preview-modal", "script-select-modal", "compare-modal", "history-modal", "play-modal"];
+function _topModalEl() {
+  for (let i = _MODAL_ORDER.length - 1; i >= 0; i--) {
+    const el = document.getElementById(_MODAL_ORDER[i]);
+    if (el && el.style.display && el.style.display !== "none") return el;
+  }
+  return null;
+}
+function _thumbAllowedToPlay(v) {
+  if (!v || !v.isConnected) return false;
+  const top = _topModalEl();
+  if (top) return top.contains(v);
+  const view = v.closest(".view");
+  return !view || view.classList.contains("active");
+}
+function _notifyEditorVisibility(visible) {
+  const f = document.getElementById("funscript-tool-frame");
+  if (!f || !f.contentWindow) return;
+  try { f.contentWindow.postMessage({ type: "editor-visibility", visible: !!visible }, "*"); } catch (e) {}
+}
+const SCROLL_IDLE_MS = 180;
+const OCCLUDED_UNLOAD_DELAY_MS = 10000;
+const _inViewThumbs = new Set();
+const _playingThumbs = new Set();
+let _thumbSyncRaf = null;
+let _isScrolling = false;
+let _scrollIdleTimer = null;
+let _occludedUnloadTimer = null;
+function _cancelOccludedUnload() {
+  if (_occludedUnloadTimer) { clearTimeout(_occludedUnloadTimer); _occludedUnloadTimer = null; }
+}
+function _unloadOccludedThumbs() {
+  _occludedUnloadTimer = null;
+  document.querySelectorAll("video.thumb-media, video.ss-thumb").forEach(m => {
+    if (!_thumbAllowedToPlay(m)) _unloadThumb(m);
+  });
+}
+function _onThumbContainerScroll() {
+  _isScrolling = true;
+  if (_scrollIdleTimer) clearTimeout(_scrollIdleTimer);
+  _scrollIdleTimer = setTimeout(() => {
+    _scrollIdleTimer = null;
+    _isScrolling = false;
+    _scheduleThumbSync();
+  }, SCROLL_IDLE_MS);
+}
+function _unloadThumb(v) {
+  if (!v) return;
+  _playingThumbs.delete(v);
+  try { v.pause(); } catch (e) {}
+  if (v.getAttribute("src")) {
+    try { v.removeAttribute("src"); v.load(); } catch (e) {}
+  }
+}
+function _cleanupThumbsIn(container) {
+  if (!container) return;
+  container.querySelectorAll("video.thumb-media, video.ss-thumb").forEach(v => {
+    try { _thumbObs.unobserve(v); } catch (e) {}
+    _inViewThumbs.delete(v);
+    _unloadThumb(v);
+  });
+}
+function _flushThumbPlayback() {
+  _thumbSyncRaf = null;
+  if (_isScrolling) return;
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 800;
+  const mainEl = document.querySelector("main");
+  const ssEl = document.getElementById("ss-list");
+  const mainRect = mainEl ? mainEl.getBoundingClientRect() : { top: 0, bottom: vh, left: 0, right: vw };
+  const ssRect = (ssEl && ssEl.offsetParent) ? ssEl.getBoundingClientRect() : null;
+  const keep = new Set();
+
+  for (const v of _inViewThumbs) {
+    if (!v.isConnected) { _inViewThumbs.delete(v); _playingThumbs.delete(v); continue; }
+    if (!_thumbAllowedToPlay(v)) continue;
+    const r = v.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    const box = (ssRect && ssEl.contains(v)) ? ssRect : mainRect;
+    const top = Math.max(0, box.top);
+    const bottom = Math.min(vh, box.bottom);
+    const left = Math.max(0, box.left);
+    const right = Math.min(vw, box.right);
+    const inFrame = r.bottom > top && r.top < bottom && r.right > left && r.left < right;
+    if (inFrame) {
+      keep.add(v);
+    } else {
+      _unloadThumb(v);
+    }
+  }
+  for (const v of [..._playingThumbs]) {
+    if (!keep.has(v)) {
+      _unloadThumb(v);
+    }
+  }
+  for (const v of keep) {
+    if (!v.getAttribute("src") && v.dataset.src) v.src = v.dataset.src;
+    _playingThumbs.add(v);
+    if (v.paused) v.play().catch(() => {});
+  }
+}
+function _scheduleThumbSync() {
+  if (_isScrolling) return;
+  if (!_thumbSyncRaf) _thumbSyncRaf = requestAnimationFrame(_flushThumbPlayback);
+}
+const _ssListEl = document.getElementById("ss-list");
+if (_ssListEl) _ssListEl.addEventListener("scroll", _onThumbContainerScroll, { passive: true });
+function syncMediaPlayback() {
+  if (_scrollIdleTimer) { clearTimeout(_scrollIdleTimer); _scrollIdleTimer = null; }
+  _isScrolling = false;
+  _cancelOccludedUnload();
+  const top = _topModalEl();
+  const fsActive = !!document.getElementById("view-funscript")?.classList.contains("active");
+  const heavyModal = !!(top && top.id === "compare-modal");
+  let hasDeferredThumbs = false;
+  // 脚本编辑器被弹窗遮挡或切到其它主页面时暂停内部视频与波形/3D重绘
+  _notifyEditorVisibility(fsActive && !top);
+  // 1. 被遮挡区域分级处理：
+  //    - 非当前主页面（含切到脚本编辑器）或重负载对比弹窗：动图立即彻底卸载 src 释放显存/硬解
+  //    - 普通弹窗（详情/预览/选择等）：动图先仅 pause() 以便短暂停留秒恢复，超过 10 秒再彻底卸载
+  //    - 普通播放器：仅 pause() 保留播放进度
+  document.querySelectorAll("video, audio").forEach(m => {
+    const view = m.closest(".view");
+    const inInactiveView = !!(view && !view.classList.contains("active"));
+    const occludedByModal = !!(top && !top.contains(m));
+    if (!inInactiveView && !occludedByModal) return;
+    const isThumb = !!(m.classList && (m.classList.contains("thumb-media") || m.classList.contains("ss-thumb")));
+    if (isThumb) {
+      if (inInactiveView || fsActive || heavyModal) {
+        _unloadThumb(m);
+      } else {
+        _playingThumbs.delete(m);
+        try { m.pause(); } catch (e) {}
+        if (m.getAttribute("src")) hasDeferredThumbs = true;
+      }
+    } else {
+      try { m.pause(); } catch (e) {}
+    }
+  });
+  if (hasDeferredThumbs) {
+    _occludedUnloadTimer = setTimeout(_unloadOccludedThumbs, OCCLUDED_UNLOAD_DELAY_MS);
+  }
+  // 2. 恢复当前顶层可见区域内、处于可视框架中的全部动图缩略图
+  if (top && top.id === "script-select-modal") {
+    const curV = document.getElementById("ss-cur-video");
+    if (curV && curV.getAttribute("src")) curV.play().catch(() => {});
+  }
+  if (top || !fsActive) _scheduleThumbSync();
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    _cancelOccludedUnload();
+    document.querySelectorAll("video.thumb-media, video.ss-thumb").forEach(_unloadThumb);
+  } else {
+    syncMediaPlayback();
+  }
+});
+
 const _thumbObs = new IntersectionObserver((entries) => {
+  let hasEnter = false;
   for (const e of entries) {
     const v = e.target;
     if (e.isIntersecting) {
-      if (!v.getAttribute("src")) v.src = v.dataset.src;
-      v.play().catch(() => {});
+      v.dataset.inView = "1";
+      _inViewThumbs.add(v);
+      hasEnter = true;
     } else {
-      v.pause();
-      // 滚出视口就卸载 src 释放解码缓冲，避免越滚越占内存（滚回来自动重载，preview.mp4 很小）
-      if (v.getAttribute("src")) { v.removeAttribute("src"); v.load(); }
+      v.dataset.inView = "0";
+      _inViewThumbs.delete(v);
+      _unloadThumb(v);
     }
   }
-}, { rootMargin: "300px" });
+  if (hasEnter && !_isScrolling) _scheduleThumbSync();
+}, { rootMargin: "0px" });
 function observeThumb(v) { if (v) _thumbObs.observe(v); }
 function statusBadge(s) {
   const m = {ok:["done","识别完成"], no_pose:["np","无骨架"], extracting:["extracting","识别中"], pending:["","待识别"], error:["np","出错"]}[s]||["",""];
@@ -2359,42 +2883,130 @@ function funscriptBadge(v) {
   return `<span class="badge fs-multi">多轴×${n}</span>`;
 }
 
-// ---- 导航 ----
+// ---- 导航与页面滚动位置记忆 ----
+const _VIEW_LABELS = { library:"原文件", music:"音频分组", dance:"动作分组", tasks:"任务", test:"测试", settings:"设置" };
+const _mainEl = document.querySelector("main");
+if (_mainEl) {
+  _mainEl.addEventListener("scroll", () => {
+    if (st.activeView && st.activeView !== "funscript" && !st._restoringScroll) {
+      st.scrollByView[st.activeView] = _mainEl.scrollTop;
+    }
+    if (st.activeView === "library") _vlistScheduleUpdate();
+    if (!st._restoringScroll) _onThumbContainerScroll();
+  }, { passive: true });
+}
+window.addEventListener("resize", () => {
+  if (st.activeView === "library") _vlistScheduleUpdate(true);
+  _scheduleThumbSync();
+}, { passive: true });
+function _saveCurrentScroll() {
+  if (_mainEl && st.activeView && st.activeView !== "funscript" && !st._restoringScroll) {
+    st.scrollByView[st.activeView] = _mainEl.scrollTop;
+  }
+}
+function _restoreViewScroll(name) {
+  if (!_mainEl || !name || name === "funscript" || st.activeView !== name) {
+    st._restoringScroll = false;
+    return;
+  }
+  const y = Number(st.scrollByView[name] || 0);
+  const seq = ++st._restoreSeq;
+  st._restoringScroll = true;
+  _mainEl.scrollTop = y;
+  requestAnimationFrame(() => {
+    if (st._restoreSeq !== seq) return;
+    if (st.activeView === name) {
+      _mainEl.scrollTop = y;
+      if (name === "library") _vlistRenderWindow(false);
+    }
+    requestAnimationFrame(() => {
+      if (st._restoreSeq !== seq) return;
+      if (st.activeView === name) {
+        _mainEl.scrollTop = y;
+        if (name === "library") _vlistRenderWindow(false);
+      }
+      st._restoringScroll = false;
+    });
+  });
+}
+function _updateFsBackBtn() {
+  const btn = document.getElementById("funscript-tool-back");
+  if (!btn) return;
+  if (st.prevView && st.prevView !== "funscript") {
+    btn.textContent = "← 返回" + (_VIEW_LABELS[st.prevView] || "");
+    btn.style.display = "";
+  } else {
+    btn.style.display = "none";
+  }
+}
 document.querySelectorAll(".nav").forEach(b => b.addEventListener("click", () => switchView(b.dataset.view)));
 document.getElementById("btn-settings").addEventListener("click", () => switchView("settings"));
+document.getElementById("funscript-tool-back").addEventListener("click", () => {
+  switchView(st.prevView && st.prevView !== "funscript" ? st.prevView : "library");
+});
 document.getElementById("anim-btn").addEventListener("click", () => {
+  _saveCurrentScroll();
   st.anim = !st.anim;
   $("#anim-btn").textContent = "缩略图：" + (st.anim ? "动图" : "静态");
-  if (document.getElementById("view-library").classList.contains("active")) renderVideos();
+  markDataDirty("music", "dance");
+  if (document.getElementById("view-library").classList.contains("active")) { renderVideos(); _restoreViewScroll("library"); }
   if (document.getElementById("view-music").classList.contains("active")) loadGroups("music");
   if (document.getElementById("view-dance").classList.contains("active")) loadGroups("dance");
 });
-async function switchView(name) {
+async function switchView(name, opts) {
+  const oldView = st.activeView;
+  if (oldView && oldView !== name) {
+    _saveCurrentScroll();
+    if (name === "funscript" && oldView !== "funscript") st.prevView = oldView;
+  }
+  st._restoringScroll = true;
+  st.activeView = name;
   document.querySelectorAll(".nav").forEach(b => b.classList.toggle("active", b.dataset.view === name));
   document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
   document.getElementById("view-"+name).classList.add("active");
-  if (name==="music") loadGroups("music");
-  if (name==="dance") loadGroups("dance");
-  if (name==="library") refreshLibrary();
-  if (name==="settings") refreshConfig();
-  if (name==="tasks") loadTasks();
-  if (name==="test") {
-    if (!st.videos.length) await refreshLibrary();
-    testPopulate();
-    if (!TEST.id && st.videos.length) testLoad();
-    initOsr6Emu();
+  _updateFsBackBtn();
+  if (_mainEl && name !== "funscript") {
+    _mainEl.scrollTop = Number(st.scrollByView[name] || 0);
   }
-  if (name==="funscript") loadFunscriptTool();
+  syncTest3dTimer();
+  try {
+    const force = !!(opts && opts.force);
+    if (name==="music" && (force || st.dirty.music || !st.loaded.music)) await loadGroups("music");
+    if (name==="dance" && (force || st.dirty.dance || !st.loaded.dance)) await loadGroups("dance");
+    if (name==="library" && (force || st.dirty.library || !st.loaded.library)) await refreshLibrary();
+    if (name==="settings") await refreshConfig();
+    if (name==="tasks") await loadTasks();
+    if (name==="test") {
+      if (!st.videos.length || st.dirty.library) await refreshLibrary();
+      testPopulate();
+      if (!TEST.id && st.videos.length) testLoad();
+      initOsr6Emu();
+    }
+    if (name==="funscript" && !(opts && opts.skipLoad)) {
+      const f = document.getElementById("funscript-tool-frame");
+      if (f && (!f.getAttribute("src") || f.getAttribute("src") === "about:blank")) {
+        loadFunscriptTool(null);
+      }
+    }
+  } finally {
+    if (st.activeView === name) {
+      if (name !== "funscript") _restoreViewScroll(name);
+      else st._restoringScroll = false;
+    }
+    syncMediaPlayback();
+  }
 }
 function loadFunscriptTool(videoId) {
   const f = document.getElementById("funscript-tool-frame");
   if (!f) return;
-  const vid = (videoId != null) ? videoId : (st.detailId != null ? st.detailId : (st.videos[0] ? st.videos[0].id : null));
+  const vid = (videoId != null) ? videoId : null;
+  st.funscriptVideoId = vid;
   f.src = "/tool/funscript" + (vid != null ? ("?video_id=" + vid + "&t=" + Date.now()) : "?t=" + Date.now());
   const hint = document.getElementById("funscript-tool-hint");
-  if (hint) hint.textContent = vid != null ? ("已加载视频 #" + vid + " 的脚本：" + ((st.videos.find(v=>v.id===vid)||{}).name || "")) : "未选中视频（可在工具内手动加载脚本）";
+  if (hint) hint.textContent = vid != null ? ("已加载视频 #" + vid + " 的脚本：" + ((st.videos.find(v=>v.id===vid)||{}).name || "")) : "未选中视频（可手动加载脚本，或从详情页点「脚本编辑器」自动加载）";
 }
-document.getElementById("funscript-tool-reload").addEventListener("click", () => loadFunscriptTool());
+document.getElementById("funscript-tool-clear").addEventListener("click", () => loadFunscriptTool(null));
+document.getElementById("funscript-tool-reload").addEventListener("click", () => loadFunscriptTool(st.funscriptVideoId));
 
 // ---- 设置 ----
 document.getElementById("btn-save-cache").addEventListener("click", async () => {
@@ -2402,7 +3014,9 @@ document.getElementById("btn-save-cache").addEventListener("click", async () => 
   const r = await post("/api/config/set", {cache_dir: st.cacheDir, model: $("#pose-model").value});
   if (!r.ok) { $("#cache-hint").textContent = "✗ " + (r.error||"失败"); $("#cache-hint").style.color="var(--bad)"; return; }
   $("#cache-hint").textContent = "✓ 已启用：" + r.cache_dir; $("#cache-hint").style.color="var(--ok)";
-  await refreshConfig(); switchView("library");
+  markDataDirty();
+  st.loaded.library = st.loaded.music = st.loaded.dance = false;
+  await refreshConfig(); switchView("library", { force: true });
 });
 document.getElementById("btn-pick-cache").addEventListener("click", async () => {
   const r = await post("/api/pick_folder", {});
@@ -2416,7 +3030,7 @@ document.getElementById("btn-default-cache").addEventListener("click", async () 
 document.getElementById("btn-clear").addEventListener("click", async () => {
   if (!confirm("确定清除所有数据吗？将删除数据库、缓存、缩略图（不影响源视频和缓存目录设置）。")) return;
   const r = await post("/api/clear", {});
-  if (r.ok) { alert("已清除"); st.sel.clear(); st.selFolders.clear(); switchView("library"); refreshLibrary(); }
+  if (r.ok) { alert("已清除"); st.sel.clear(); st.selFolders.clear(); st.scrollByView = {}; markDataDirty(); st.loaded.library = st.loaded.music = st.loaded.dance = false; switchView("library", { force: true }); }
   else alert(r.error || "清除失败");
 });
 async function refreshConfig() {
@@ -2459,7 +3073,12 @@ function beginPolling() {
       const s = JSON.parse(e.data);
       const wasRunning = st.running;
       applyStatus(s);
-      if (wasRunning && !s.running) refreshLibrary();
+      if (wasRunning && !s.running) {
+        markDataDirty();
+        if (st.activeView === "library") refreshLibrary();
+        else if (st.activeView === "music") loadGroups("music");
+        else if (st.activeView === "dance") loadGroups("dance");
+      }
     } catch (_) {}
   };
   _es.onerror = () => {};
@@ -2509,7 +3128,12 @@ function applyStatus(s) {
   }
   if (s.tasks) {
     st.tasks = s.tasks;
-    if (document.getElementById("view-tasks").classList.contains("active")) renderTasks(st.tasks);
+    if (document.getElementById("view-tasks").classList.contains("active")) {
+      _saveCurrentScroll();
+      st._restoringScroll = true;
+      renderTasks(st.tasks);
+      _restoreViewScroll("tasks");
+    }
   }
 }
 
@@ -2521,9 +3145,13 @@ async function poll() {
 
 // ---- 任务列表 / 详情 ----
 async function loadTasks() {
+  if (st.activeView === "tasks") _saveCurrentScroll();
   const r = await api("/api/tasks");
   st.tasks = r.tasks || [];
+  const keep = st.activeView === "tasks";
+  if (keep) st._restoringScroll = true;
   renderTasks(st.tasks);
+  if (keep) _restoreViewScroll("tasks");
 }
 function renderTasks(tasks) {
   const el = $("#tasks-list");
@@ -2609,7 +3237,7 @@ document.getElementById("btn-delete").addEventListener("click", async () => {
   const r = await post("/api/videos/delete", {ids:[...st.sel]});
   if (r.ok) {
     if (r.recycled && r.recycled.length) alert(`已删除，并把 ${r.recycled.length} 个关联脚本移入「待回收」文件夹`);
-    st.sel.clear(); refreshLibrary();
+    st.sel.clear(); markDataDirty(); refreshLibrary();
   }
 });
 document.getElementById("btn-faststart").addEventListener("click", async () => {
@@ -2646,6 +3274,7 @@ document.getElementById("btn-scan-fs").addEventListener("click", async () => {
   const r = await post("/api/funscripts/scan", ids.length ? {ids} : {});
   if (!r.ok) { alert(r.error || "扫描失败"); return; }
   alert(`扫描 ${r.scanned} 个视频\n有脚本 ${r.with_script} 个（单轴 ${r.single}、多轴 ${r.multi}）\n无脚本 ${r.none} 个`);
+  markDataDirty();
   refreshLibrary();
 });
 document.getElementById("btn-dance-group").addEventListener("click", async () => {
@@ -2672,6 +3301,7 @@ async function openPreview(id, name, mode) {
     el.style.display = isSkel ? "none" : "";
   });
   $("#preview-modal").style.display = "flex";
+  syncMediaPlayback();
   if (isSkel) {
     $("#pv-video").removeAttribute("src"); $("#pv-video").load();
     $("#pv-clip").removeAttribute("src"); $("#pv-clip").load();
@@ -2695,11 +3325,13 @@ function playOne(id, kind, name) {
   _releaseVid($("#play-video"));
   $("#play-video").src = base + id;
   $("#play-modal").style.display = "flex";
+  syncMediaPlayback();
 }
 function closePlay() {
   const v = $("#play-video");
   try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {}
   $("#play-modal").style.display = "none";
+  syncMediaPlayback();
 }
 document.getElementById("play-close").addEventListener("click", closePlay);
 document.getElementById("play-modal").addEventListener("click", e => {
@@ -2712,13 +3344,14 @@ const POSE_CONN = [[0,1],[1,2],[2,3],[3,7],[0,4],[4,5],[5,6],[6,8],[9,10],
   [12,14],[14,16],[16,18],[16,20],[16,22],[18,20],
   [11,23],[12,24],[23,24],[23,25],[24,26],[25,27],[26,28],
   [27,29],[28,30],[29,31],[30,32],[27,31],[28,32]];
-const skel = { data: null, fps: 15, raf: null };
+const skel = { data: null, fps: 15, raf: null, lastT: -1 };
 
 async function loadSkelPlayer(id) {
   stopSkel();
   const v = $("#skel-video");
   if (!v) return;
   skel.data = null;
+  skel.lastT = -1;
   const d = await api("/api/pose/" + id);
   skel.data = (d.ok && d.landmarks && d.landmarks.length) ? d : null;
   skel.fps = d.fps || 15;
@@ -2733,9 +3366,11 @@ async function loadSkelPlayer(id) {
   v.poster = "/api/thumb/" + id;
   v.src = "/api/clip/" + id;
   v.load();
-  v.onloadedmetadata = () => { try { v.currentTime = 0.05; } catch (e) {} };
+  v.onloadedmetadata = () => { try { v.currentTime = 0.05; } catch (e) {} skel.lastT = -1; drawSkelAt(v.currentTime); };
+  v.onplay = () => { if (!skel.raf) skel.raf = requestAnimationFrame(skelLoop); };
+  v.onpause = () => { if (skel.raf) { cancelAnimationFrame(skel.raf); skel.raf = null; } drawSkelAt(v.currentTime); };
+  v.onseeked = () => { skel.lastT = -1; drawSkelAt(v.currentTime); };
   drawSkelAt(0);
-  skel.raf = requestAnimationFrame(skelLoop);
 }
 
 function drawSkelAt(t) {
@@ -2779,10 +3414,16 @@ function drawSkelAt(t) {
 }
 
 function skelLoop() {
+  skel.raf = null;
   const v = $("#skel-video");
-  if (!v) return;
-  drawSkelAt(v.currentTime);
-  skel.raf = requestAnimationFrame(skelLoop);
+  if (!v || $("#preview-modal").style.display === "none") return;
+  if (v.currentTime !== skel.lastT) {
+    skel.lastT = v.currentTime;
+    drawSkelAt(v.currentTime);
+  }
+  if (!v.paused && !v.ended) {
+    skel.raf = requestAnimationFrame(skelLoop);
+  }
 }
 
 function stopSkel() {
@@ -3226,7 +3867,7 @@ document.getElementById("test-seek").addEventListener("input", e => {
   if (v && v.duration) { try { v.currentTime = (idx / (TEST.fps || 15)); } catch(e){} }
   testDrawFrame(idx);
 });
-document.getElementById("test-3d-auto").addEventListener("change", e => { TEST.auto3d = e.target.checked; });
+document.getElementById("test-3d-auto").addEventListener("change", e => { TEST.auto3d = e.target.checked; syncTest3dTimer(); });
 ["l0","l1","l2","r0","r1","r2"].forEach(a => {
   const el = document.getElementById("m-" + a);
   if (el) el.addEventListener("input", () => {
@@ -3291,13 +3932,23 @@ window.addEventListener("mouseup", () => { TEST.dragging = false; });
 
 // （OSR6 视角由内置模拟器的轨道控制处理）
 
-// 3D 自动旋转
-setInterval(() => {
-  if (document.getElementById("view-test").classList.contains("active") && TEST.auto3d && !TEST.dragging) {
-    TEST.yaw += 0.008;
-    testDraw3d(TEST.frame);
+// 3D 自动旋转（仅在测试页激活且勾选自动旋转时运行，避免后台常驻定时器）
+let _test3dTimer = null;
+function syncTest3dTimer() {
+  const shouldRun = st.activeView === "test" && TEST.auto3d;
+  if (shouldRun && !_test3dTimer) {
+    _test3dTimer = setInterval(() => {
+      if (st.activeView !== "test" || !TEST.auto3d) { syncTest3dTimer(); return; }
+      if (!TEST.dragging && TEST.p3) {
+        TEST.yaw += 0.008;
+        testDraw3d(TEST.frame);
+      }
+    }, 40);
+  } else if (!shouldRun && _test3dTimer) {
+    clearInterval(_test3dTimer);
+    _test3dTimer = null;
   }
-}, 40);
+}
 
 
 
@@ -3309,6 +3960,7 @@ async function showDetail(id) {
   _releaseVid($("#detail-video"));
   $("#detail-info").innerHTML = '<div class="dim">加载中…</div>';
   $("#detail-modal").style.display = "flex";
+  syncMediaPlayback();
   const d = await api("/api/video_detail/" + id);
   if (!d.ok) { alert(d.error || "获取详情失败"); closeDetail(); return; }
   $("#detail-name").textContent = d.name;
@@ -3336,6 +3988,7 @@ function closeDetail() {
   const v = $("#detail-video");
   try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {}
   $("#detail-modal").style.display = "none";
+  syncMediaPlayback();
 }
 document.getElementById("detail-close").addEventListener("click", closeDetail);
 let moveGroups = [];      // [[key, name], ...]
@@ -3392,8 +4045,9 @@ document.getElementById("detail-move-btn").addEventListener("click", async () =>
   const r = await post("/api/videos/move_group", { video_id: st.detailId, group_type: "music", target_group: moveSelected });
   if (!r.ok) { alert(r.error || "移动失败"); return; }
   closeDetail();
-  refreshLibrary();
-  if (document.getElementById("view-music").classList.contains("active")) loadGroups("music");
+  markDataDirty("library", "music");
+  if (st.activeView === "library") refreshLibrary();
+  else if (st.activeView === "music") loadGroups("music");
 });
 document.getElementById("detail-modal").addEventListener("click", e => {
   if (e.target.id === "detail-modal") closeDetail();
@@ -3408,7 +4062,7 @@ document.getElementById("detail-funscript").addEventListener("click", () => {
   if (st.detailId == null) return;
   const vid = st.detailId;
   closeDetail();
-  switchView("funscript");
+  switchView("funscript", { skipLoad: true });
   loadFunscriptTool(vid);
 });
 document.getElementById("detail-reveal").addEventListener("click", async () => {
@@ -3422,7 +4076,7 @@ document.getElementById("detail-reextract").addEventListener("click", async () =
   if (!confirm2("重新提取这个视频？（会清空它的提取结果）", "再次确认：确定重新提取？")) return;
   const r = await post("/api/videos/reextract", {ids:[st.detailId]});
   if (!r.ok) { alert(r.error||"失败"); return; }
-  $("#detail-modal").style.display = "none";
+  closeDetail();
   const a = await post("/api/run", {ids:[st.detailId]});
   if (a.ok) { beginPolling(); } else alert(a.error || "启动失败");
 });
@@ -3433,9 +4087,12 @@ document.getElementById("detail-delete").addEventListener("click", async () => {
   const r = await post("/api/videos/delete", {ids:[st.detailId]});
   if (!r.ok) { alert(r.error||"失败"); return; }
   if (r.recycled && r.recycled.length) alert(`已删除，并把 ${r.recycled.length} 个关联脚本移入「待回收」文件夹`);
-  $("#detail-modal").style.display = "none";
+  closeDetail();
   st.sel.delete(st.detailId);
-  refreshLibrary();
+  markDataDirty();
+  if (st.activeView === "library") refreshLibrary();
+  else if (st.activeView === "music") loadGroups("music");
+  else if (st.activeView === "dance") loadGroups("dance");
 });
 
 async function loadPreviewFunscript(videoId) {
@@ -3484,15 +4141,19 @@ function closePreview() {
   $("#preview-modal").style.display = "none";
   stopSkel();
   _releaseVid($("#pv-video")); _releaseVid($("#pv-clip")); _releaseVid($("#pv-audio"));
+  syncMediaPlayback();
 }
 document.getElementById("preview-close").addEventListener("click", closePreview);
 document.getElementById("preview-modal").addEventListener("click", e => {
   if (e.target.id === "preview-modal") closePreview();
 });
 document.getElementById("check-all").addEventListener("change", e => {
+  _saveCurrentScroll();
   const list = filteredVideos();
   if (e.target.checked) list.forEach(v=>st.sel.add(v.id)); else list.forEach(v=>st.sel.delete(v.id));
+  st._restoringScroll = true;
   renderVideos();
+  _restoreViewScroll("library");
 });
 
 // ===== 脚本管理 =====
@@ -3523,6 +4184,7 @@ async function openScriptSelect() {
   const d = st.scripts;
   if (!d) return;
   $("#script-select-modal").style.display = "flex";
+  syncMediaPlayback();
   const mus = [...new Set(d.pool.filter(p => p.music_group != null).map(p => p.music_group))].sort((a,b)=>a-b);
   const dan = [...new Set(d.pool.filter(p => p.dance_group != null).map(p => p.dance_group))].sort((a,b)=>a-b);
   $("#ss-music").innerHTML = `<option value="">全部音乐组</option>` + mus.map(g => `<option value="${g}">音乐组 ${g}</option>`).join("");
@@ -3558,6 +4220,7 @@ function renderScriptList() {
     return true;
   });
   const el = $("#ss-list");
+  _cleanupThumbsIn(el);
   if (!list.length) { el.innerHTML = `<div class="muted" style="padding:14px">没有匹配的源视频</div>`; return; }
   el.innerHTML = list.map(p => {
     const isActive = d.active_source != null && p.id === d.active_source;
@@ -3579,12 +4242,23 @@ function renderScriptList() {
   el.querySelectorAll(".ss-thumb").forEach(v => observeThumb(v));
 }
 
+function closeScriptSelect() {
+  _releaseVid($("#ss-cur-video"));
+  _cleanupThumbsIn($("#ss-list"));
+  $("#ss-list").innerHTML = "";
+  $("#script-select-modal").style.display = "none";
+  syncMediaPlayback();
+}
+
 async function activateScript(srcId) {
   const ok = await post("/api/scripts/activate", { video_id: st.detailId, source_video_id: srcId });
   if (!ok.ok) { alert(ok.error || "激活失败"); return; }
-  $("#script-select-modal").style.display = "none";
+  closeScriptSelect();
   await loadScriptStatus(st.detailId);
-  refreshLibrary();
+  markDataDirty();
+  if (st.activeView === "library") refreshLibrary();
+  else if (st.activeView === "music") loadGroups("music");
+  else if (st.activeView === "dance") loadGroups("dance");
 }
 
 async function importSource() {
@@ -3595,7 +4269,10 @@ async function importSource() {
   const ok = await post("/api/scripts/import_source", { video_id: st.detailId, path });
   if (!ok.ok) { alert(ok.error || "导入失败"); return; }
   await loadScriptStatus(st.detailId);
-  refreshLibrary();
+  markDataDirty();
+  if (st.activeView === "library") refreshLibrary();
+  else if (st.activeView === "music") loadGroups("music");
+  else if (st.activeView === "dance") loadGroups("dance");
 }
 
 async function validateScript() {
@@ -3619,10 +4296,14 @@ async function exportScript() {
   alert("已导出 " + r.count + " 个轴到：\n" + r.path + (r.errors && r.errors.length ? "\n\n跳过：" + r.errors.join("；") : ""));
 }
 
+let cmpRafId = null;
+
 async function openCompare(srcId) {
   cmpSrcId = srcId;
   const targetId = st.detailId;
+  if (cmpRafId) { cancelAnimationFrame(cmpRafId); cmpRafId = null; }
   $("#compare-modal").style.display = "flex";
+  syncMediaPlayback();
   $("#compare-name").textContent = "对比：当前视频 vs 源视频";
   const v1 = $("#cmp-v1"), v2 = $("#cmp-v2");
   _releaseVid(v1); _releaseVid(v2);
@@ -3631,11 +4312,15 @@ async function openCompare(srcId) {
   const d = await api("/api/funscript/" + srcId);
   cmpAxes = (d.axes || []).filter(a => a.actions && a.actions.length);
   await initCmpEmu();
+  setTimeout(() => { try { window.dispatchEvent(new Event("resize")); } catch (e) {} }, 80);
+  // 模拟器自己的时钟：跟随视频播放/暂停，但不逐帧读 currentTime（浏览器更新粗，会跳）
+  let simT = 0;
   // 只有时间差超过阈值才同步，避免 v1/v2 互相 seek 造成死循环卡顿
   const sync = (from, to) => {
     try {
-      const d = Math.abs((to.currentTime || 0) - (from.currentTime || 0));
-      if (d > 0.3) to.currentTime = from.currentTime;
+      const diff = Math.abs((to.currentTime || 0) - (from.currentTime || 0));
+      if (diff > 0.3) to.currentTime = from.currentTime;
+      simT = from.currentTime || 0;
     } catch (e) {}
   };
   v1.onplay = () => { sync(v1, v2); v2.play().catch(()=>{}); };
@@ -3644,13 +4329,11 @@ async function openCompare(srcId) {
   v2.onpause = () => v1.pause();
   v1.onseeked = () => sync(v1, v2);
   v2.onseeked = () => sync(v2, v1);
-  // 模拟器自己的时钟：跟随视频播放/暂停，但不逐帧读 currentTime（浏览器更新粗，会跳）
-  let simT = 0;
   function tick(now) {
-    if ($("#compare-modal").style.display === "none") return;
+    if ($("#compare-modal").style.display === "none") { cmpRafId = null; return; }
     const dt = tick._prev ? Math.min((now - tick._prev) / 1000, 0.1) : 0;
     tick._prev = now;
-    if (!v1.paused && !v1.ended) simT += dt;
+    if (!v1.paused && !v1.ended) simT += dt * (v1.playbackRate || 1);
     const t = simT * 1000;
     try {
       // 模拟器每帧写，动作才平滑
@@ -3663,12 +4346,12 @@ async function openCompare(srcId) {
       }
       if (!tick._stLast || now - tick._stLast >= 200) {
         tick._stLast = now;
-        const st = $("#cmp-osr6-status");
-        if (st) {
-          if (!cmpEmu) st.textContent = "模拟器未加载";
+        const statusEl = $("#cmp-osr6-status");
+        if (statusEl) {
+          if (!cmpEmu) statusEl.textContent = "模拟器未加载";
           else {
             const ea = cmpEmu.axes || {};
-            st.textContent = "t=" + (t / 1000).toFixed(1) + "s · L0=" + (ea.L0 != null ? ea.L0.toFixed(2) : "-")
+            statusEl.textContent = "t=" + (t / 1000).toFixed(1) + "s · L0=" + (ea.L0 != null ? ea.L0.toFixed(2) : "-")
               + " L1=" + (ea.L1 != null ? ea.L1.toFixed(2) : "-")
               + " L2=" + (ea.L2 != null ? ea.L2.toFixed(2) : "-")
               + " R0=" + (ea.R0 != null ? ea.R0.toFixed(2) : "-")
@@ -3678,12 +4361,12 @@ async function openCompare(srcId) {
         }
       }
     } catch (err) {
-      const st = $("#cmp-osr6-status");
-      if (st) st.textContent = "tick 异常：" + (err && err.message ? err.message : err);
+      const statusEl = $("#cmp-osr6-status");
+      if (statusEl) statusEl.textContent = "tick 异常：" + (err && err.message ? err.message : err);
     }
-    requestAnimationFrame(tick);
+    cmpRafId = requestAnimationFrame(tick);
   }
-  requestAnimationFrame(tick);
+  cmpRafId = requestAnimationFrame(tick);
 }
 
 function sampleCmpAxes(t) {
@@ -3719,8 +4402,8 @@ async function initCmpEmu() {
     setTimeout(() => { try { window.dispatchEvent(new Event("resize")); } catch (e) {} }, 80);
   } catch (e) {
     el.innerHTML = `<div class="muted" style="padding:14px">模拟器加载失败</div>`;
-    const st = $("#cmp-osr6-status");
-    if (st) st.textContent = "加载失败：" + (e && e.message ? e.message : e);
+    const statusEl = $("#cmp-osr6-status");
+    if (statusEl) statusEl.textContent = "加载失败：" + (e && e.message ? e.message : e);
   }
 }
 
@@ -3756,19 +4439,94 @@ function drawCmpAxes(vals) {
 }
 
 function closeCompare() {
+  if (cmpRafId) { cancelAnimationFrame(cmpRafId); cmpRafId = null; }
   _releaseVid($("#cmp-v1")); _releaseVid($("#cmp-v2"));
   $("#compare-modal").style.display = "none";
+  syncMediaPlayback();
+}
+
+function closeScriptHistory() {
+  $("#history-modal").style.display = "none";
+  syncMediaPlayback();
 }
 
 $("#script-select-btn").addEventListener("click", openScriptSelect);
 $("#script-import-btn").addEventListener("click", importSource);
 $("#script-validate-btn").addEventListener("click", validateScript);
 $("#script-export-btn").addEventListener("click", exportScript);
-$("#script-select-close").addEventListener("click", () => { $("#script-select-modal").style.display = "none"; });
+$("#script-history-btn").addEventListener("click", openScriptHistory);
+$("#history-close").addEventListener("click", closeScriptHistory);
+$("#history-modal").addEventListener("click", e => { if (e.target.id === "history-modal") closeScriptHistory(); });
+
+async function openScriptHistory() {
+  if (st.detailId == null) return;
+  const vid = st.detailId;
+  $("#history-modal").style.display = "flex";
+  syncMediaPlayback();
+  $("#history-list").innerHTML = '<div class="muted" style="padding:14px">加载中…</div>';
+  const d = await api(`/api/funscript/${vid}/history`);
+  if (!d.ok) { $("#history-list").innerHTML = `<div class="muted" style="padding:14px">${esc(d.error || "加载失败")}</div>`; return; }
+  $("#history-title").textContent = "脚本历史与回滚 · " + (d.video_name || ("#" + vid));
+  const rows = [];
+  if (d.source_backup) {
+    const sb = d.source_backup;
+    const fdesc = (sb.files || []).map(f => `${esc(f.filename)} (${f.actions}点)`).join(" · ");
+    rows.push(`<div class="hist-item${sb.is_current ? " cur" : ""}">
+      <div class="hist-meta">
+        <div><span class="badge fs-single">原始源备份</span> ${sb.is_current ? '<span class="badge done">当前生效</span>' : ""} <b>最初导入的只读源脚本</b></div>
+        <div class="hist-files">${fdesc || "-"}</div>
+      </div>
+      <div>${sb.is_current ? '<button class="small btn-ok" disabled>当前版本</button>' : '<button class="ghost small" data-rb="__source__">恢复原备份</button>'}</div>
+    </div>`);
+  }
+  const kindMap = { backup: ["extracting", "写前旧脚本"], save: ["fs-single", "编辑写回"], rollback: ["fs-multi", "回滚记录"] };
+  (d.revisions || []).forEach(r => {
+    const km = kindMap[r.kind] || ["", r.kind];
+    const fdesc = (r.files || []).map(f => `${esc(f.filename)} (${f.actions}点)`).join(" · ");
+    rows.push(`<div class="hist-item${r.is_current ? " cur" : ""}">
+      <div class="hist-meta">
+        <div><span class="badge ${km[0]}">${km[1]}</span> ${r.is_current ? '<span class="badge done">当前生效</span>' : ""} <b>${esc(r.note || r.id)}</b> <span class="muted">${esc(r.created_at || "")}</span></div>
+        <div class="hist-files">${fdesc || "-"}</div>
+      </div>
+      <div>${r.is_current ? '<button class="small btn-ok" disabled>当前版本</button>' : `<button class="ghost small" data-rb="${esc(r.id)}">回滚到此版</button>`}</div>
+    </div>`);
+  });
+  $("#history-list").innerHTML = rows.length ? rows.join("") : '<div class="empty">暂无历史记录。从详情页进入「脚本编辑器」写回后会自动生成历史快照。</div>';
+  $("#history-list").querySelectorAll("[data-rb]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const revId = btn.dataset.rb;
+      if (!confirm("确定回滚到该版本？（当前磁盘上的脚本会先自动备份快照，可随时再撤回）")) return;
+      btn.disabled = true;
+      const r = await post(`/api/funscript/${vid}/rollback`, { revision_id: revId });
+      if (!r.ok) { alert(r.error || "回滚失败"); btn.disabled = false; return; }
+      alert("已回滚：" + (r.restored || []).join("、") + ((r.removed_old && r.removed_old.length) ? ("\n已清理旧文件：" + r.removed_old.join("、")) : ""));
+      await openScriptHistory();
+      await showDetail(vid);
+      markDataDirty();
+      if (st.activeView === "library") refreshLibrary();
+      else if (st.activeView === "music") loadGroups("music");
+      else if (st.activeView === "dance") loadGroups("dance");
+    });
+  });
+}
+
+window.addEventListener("message", e => {
+  const msg = e.data;
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "funscript-updated") {
+    markDataDirty();
+    if (st.activeView === "library") refreshLibrary();
+    else if (st.activeView === "music") loadGroups("music");
+    else if (st.activeView === "dance") loadGroups("dance");
+  }
+});
+$("#script-select-close").addEventListener("click", closeScriptSelect);
+$("#script-select-modal").addEventListener("click", e => { if (e.target.id === "script-select-modal") closeScriptSelect(); });
 $("#ss-name").addEventListener("input", renderScriptList);
 $("#ss-music").addEventListener("change", renderScriptList);
 $("#ss-dance").addEventListener("change", renderScriptList);
 $("#compare-close").addEventListener("click", closeCompare);
+$("#compare-modal").addEventListener("click", e => { if (e.target.id === "compare-modal") closeCompare(); });
 $("#cmp-activate").addEventListener("click", () => {
   if (cmpSrcId) { closeCompare(); activateScript(cmpSrcId); }
 });
@@ -3777,9 +4535,11 @@ $("#cmp-activate").addEventListener("click", () => {
 (function () {
   const tip = document.getElementById("tooltip");
   if (!tip) return;
+  let activeEl = null;
   document.addEventListener("mouseover", e => {
     const t = e.target.closest("[data-tip]");
-    if (!t) return;
+    if (!t || t === activeEl) return;
+    activeEl = t;
     tip.textContent = t.getAttribute("data-tip");
     tip.style.display = "block";
     const r = t.getBoundingClientRect();
@@ -3791,15 +4551,26 @@ $("#cmp-activate").addEventListener("click", () => {
     tip.style.top = top + "px";
   });
   document.addEventListener("mouseout", e => {
-    if (e.target.closest("[data-tip]")) tip.style.display = "none";
+    if (!activeEl) return;
+    if (!e.relatedTarget || !activeEl.contains(e.relatedTarget)) {
+      activeEl = null;
+      tip.style.display = "none";
+    }
   });
 })();
 
 async function refreshLibrary() {
+  if (st.activeView === "library") _saveCurrentScroll();
   const d = await api("/api/library");
   if (d.configured===false) { st.configured=false; applyGate(); return; }
   st.configured = true; st.videos = d.videos; st.cats = d.categories;
+  st.videos.forEach(v => { v._nameLower = (v.name || "").toLowerCase(); });
+  st.videoMap = new Map(st.videos.map(v => [v.id, v]));
+  st.dirty.library = false; st.loaded.library = true;
+  const keep = st.activeView === "library";
+  if (keep) st._restoringScroll = true;
   renderCatBar(); renderAssignSelect(); renderGroupFilters(); renderVideos();
+  if (keep) _restoreViewScroll("library");
 }
 function renderCatBar() {
   const el = $("#cat-bar"); el.innerHTML="";
@@ -3888,7 +4659,7 @@ document.addEventListener("click", () => { document.querySelectorAll(".msel-pane
 function filteredVideos() {
   let list = st.videos;
   if (st.filterCat != null) list = list.filter(v => v.cats.includes(st.filterCat));
-  if (st.search) list = list.filter(v => v.name.toLowerCase().includes(st.search.toLowerCase()));
+  if (st.search) { const q = st.search.toLowerCase(); list = list.filter(v => (v._nameLower || "").includes(q)); }
   if (st.fStatus !== "all") {
     list = list.filter(v => st.fStatus === "done" ? v.status === "ok" : v.status === st.fStatus);
   }
@@ -3904,59 +4675,283 @@ function filteredVideos() {
   }
   return list;
 }
+
+// ---- 原文件零依赖虚拟渲染（列表/网格通用，>200 条自动启用，滚动时复用已挂载节点）----
+const VLIST_THRESHOLD = 200;
+const VLIST = {
+  active: false,
+  mode: "list",
+  size: "m",
+  list: [],
+  cols: 1,
+  rowH: 52,
+  measured: false,
+  startRow: -1,
+  endRow: -1,
+  mounted: new Map(),
+  topEl: null,
+  botEl: null,
+  bodyEl: null,
+  raf: null,
+  forceNext: false,
+};
+function _vlistGridCols(containerW, size) {
+  const minW = size === "s" ? 110 : (size === "l" ? 260 : 170);
+  const gap = 14;
+  const w = containerW || (_mainEl ? Math.max(300, _mainEl.clientWidth - 52) : 960);
+  return Math.max(1, Math.floor((w + gap) / (minW + gap)));
+}
+function _vlistEstRowH(mode, size) {
+  if (mode === "list") return 51;
+  return size === "s" ? 185 : (size === "l" ? 265 : 220);
+}
+function _vlistReset() {
+  if (VLIST.raf) { cancelAnimationFrame(VLIST.raf); VLIST.raf = null; }
+  VLIST.active = false;
+  VLIST.list = [];
+  VLIST.mounted.clear();
+  VLIST.topEl = VLIST.botEl = VLIST.bodyEl = null;
+  VLIST.startRow = VLIST.endRow = -1;
+  VLIST.measured = false;
+}
+function _vlistScheduleUpdate(force) {
+  if (!VLIST.active) return;
+  if (force) VLIST.forceNext = true;
+  if (!VLIST.raf) {
+    VLIST.raf = requestAnimationFrame(() => {
+      VLIST.raf = null;
+      const f = VLIST.forceNext;
+      VLIST.forceNext = false;
+      _vlistRenderWindow(f);
+    });
+  }
+}
+function _vlistRenderWindow(force) {
+  if (!VLIST.active || !VLIST.bodyEl || !_mainEl) return;
+  const el = $("#video-list");
+  if (!el) return;
+  const list = VLIST.list;
+  const n = list.length;
+  if (!n) return;
+  if (VLIST.mode === "grid") {
+    const newCols = _vlistGridCols(el.clientWidth, VLIST.size);
+    if (newCols !== VLIST.cols) {
+      VLIST.cols = newCols;
+      VLIST.measured = false;
+      force = true;
+    }
+  } else {
+    VLIST.cols = 1;
+  }
+  const cols = VLIST.cols;
+  const totalRows = Math.ceil(n / cols);
+  const rowH = Math.max(32, VLIST.rowH);
+  const listTop = el.offsetTop || 0;
+  const relTop = Math.max(0, _mainEl.scrollTop - listTop);
+  const viewH = _mainEl.clientHeight || window.innerHeight || 800;
+  const overscan = VLIST.mode === "grid" ? 3 : 8;
+  const startRow = Math.max(0, Math.floor(relTop / rowH) - overscan);
+  const endRow = Math.min(totalRows, Math.ceil((relTop + viewH) / rowH) + overscan);
+  if (!force && startRow === VLIST.startRow && endRow === VLIST.endRow) return;
+  VLIST.startRow = startRow;
+  VLIST.endRow = endRow;
+
+  const startIdx = startRow * cols;
+  const endIdx = Math.min(n, endRow * cols);
+  const nextIds = new Set();
+  for (let i = startIdx; i < endIdx; i++) nextIds.add(list[i].id);
+
+  // 卸载离开窗口的节点（释放动图观察器与解码器），保留仍在窗口内的节点不闪烁
+  for (const [id, node] of VLIST.mounted) {
+    if (!nextIds.has(id)) {
+      _cleanupThumbsIn(node);
+      node.remove();
+      VLIST.mounted.delete(id);
+    }
+  }
+
+  const topPx = startRow * rowH;
+  const botPx = Math.max(0, (totalRows - endRow) * rowH);
+  if (VLIST.mode === "list") {
+    VLIST.topEl.firstChild.style.height = topPx + "px";
+    VLIST.botEl.firstChild.style.height = botPx + "px";
+    let cursor = VLIST.topEl.nextSibling;
+    for (let i = startIdx; i < endIdx; i++) {
+      const v = list[i];
+      let tr = VLIST.mounted.get(v.id);
+      if (!tr) {
+        tr = listRow(v);
+        VLIST.mounted.set(v.id, tr);
+      }
+      if (tr === cursor) cursor = cursor.nextSibling;
+      else VLIST.bodyEl.insertBefore(tr, cursor);
+    }
+    if (!VLIST.measured && endIdx > startIdx) {
+      const sample = VLIST.mounted.get(list[startIdx].id);
+      if (sample && sample.offsetHeight >= 32) {
+        VLIST.rowH = sample.offsetHeight;
+        VLIST.measured = true;
+        VLIST.topEl.firstChild.style.height = (startRow * VLIST.rowH) + "px";
+        VLIST.botEl.firstChild.style.height = Math.max(0, (totalRows - endRow) * VLIST.rowH) + "px";
+      }
+    }
+  } else {
+    VLIST.topEl.style.height = topPx + "px";
+    VLIST.botEl.style.height = botPx + "px";
+    let cursor = VLIST.bodyEl.firstChild;
+    for (let i = startIdx; i < endIdx; i++) {
+      const v = list[i];
+      let card = VLIST.mounted.get(v.id);
+      if (!card) {
+        card = gridCard(v);
+        VLIST.mounted.set(v.id, card);
+      }
+      if (card === cursor) cursor = cursor.nextSibling;
+      else VLIST.bodyEl.insertBefore(card, cursor);
+    }
+    if (!VLIST.measured && endIdx > startIdx) {
+      const sample = VLIST.mounted.get(list[startIdx].id);
+      if (sample && sample.offsetHeight >= 80) {
+        VLIST.rowH = sample.offsetHeight + 14;
+        VLIST.measured = true;
+        VLIST.topEl.style.height = (startRow * VLIST.rowH) + "px";
+        VLIST.botEl.style.height = Math.max(0, (totalRows - endRow) * VLIST.rowH) + "px";
+      }
+    }
+  }
+}
+
 function renderVideos() {
   const list = filteredVideos();
   $("#video-empty").style.display = list.length ? "none" : "";
   const el = $("#video-list");
-  if (st.view === "grid") { el.className="grid size-"+st.thumbSize; el.innerHTML=""; list.forEach(v=>el.appendChild(gridCard(v))); }
-  else { el.className=""; el.innerHTML=""; el.appendChild(listTable(list)); }
-  updateSelUI();
+  _cleanupThumbsIn(el);
+  _vlistReset();
+  el.innerHTML = "";
+  if (list.length > VLIST_THRESHOLD) {
+    VLIST.active = true;
+    VLIST.mode = st.view;
+    VLIST.size = st.thumbSize;
+    VLIST.list = list;
+    VLIST.rowH = _vlistEstRowH(st.view, st.thumbSize);
+    if (st.view === "grid") {
+      el.className = "";
+      const top = document.createElement("div");
+      const win = document.createElement("div");
+      win.className = "grid size-" + st.thumbSize;
+      const bot = document.createElement("div");
+      el.appendChild(top); el.appendChild(win); el.appendChild(bot);
+      VLIST.topEl = top; VLIST.bodyEl = win; VLIST.botEl = bot;
+    } else {
+      el.className = "";
+      const t = document.createElement("table");
+      const thead = document.createElement("thead");
+      thead.innerHTML = `<tr><th style="width:30px"></th><th style="width:76px"></th><th>文件</th><th>时长</th><th>音乐组</th><th>动作组</th><th>脚本</th><th>状态</th></tr>`;
+      const tb = document.createElement("tbody");
+      const topTr = document.createElement("tr");
+      topTr.innerHTML = `<td colspan="8" style="height:0;padding:0;border:0"></td>`;
+      const botTr = document.createElement("tr");
+      botTr.innerHTML = `<td colspan="8" style="height:0;padding:0;border:0"></td>`;
+      tb.appendChild(topTr); tb.appendChild(botTr);
+      t.appendChild(thead); t.appendChild(tb);
+      el.appendChild(t);
+      VLIST.topEl = topTr; VLIST.bodyEl = tb; VLIST.botEl = botTr;
+    }
+    _vlistRenderWindow(true);
+  } else if (st.view === "grid") {
+    el.className = "grid size-" + st.thumbSize;
+    const frag = document.createDocumentFragment();
+    list.forEach(v => frag.appendChild(gridCard(v)));
+    el.appendChild(frag);
+  } else {
+    el.className = "";
+    el.appendChild(listTable(list));
+  }
+  updateSelUI(list);
 }
-function updateSelUI() {
-  const list = filteredVideos();
+function updateSelUI(cachedList) {
+  const list = cachedList || filteredVideos();
   $("#check-all").checked = list.length>0 && list.every(v=>st.sel.has(v.id));
   $("#sel-info").textContent = st.sel.size ? `已选 ${st.sel.size} 个` : "未选择";
 }
 function toggleSel(id) {
   st.sel.has(id) ? st.sel.delete(id) : st.sel.add(id);
 }
+document.getElementById("video-list").addEventListener("click", e => {
+  const hoverBtn = e.target.closest(".hover-btns button");
+  if (hoverBtn) {
+    const card = hoverBtn.closest(".card");
+    const vid = card ? parseInt(card.dataset.id, 10) : 0;
+    const v = st.videoMap.get(vid);
+    if (!v) return;
+    if (hoverBtn.dataset.kind === "skel") { openPreview(v.id, v.name, true); return; }
+    playOne(v.id, hoverBtn.dataset.kind, v.name);
+    return;
+  }
+  const tr = e.target.closest("tbody tr[data-id]");
+  if (tr) {
+    const id = parseInt(tr.dataset.id, 10);
+    if (e.target.dataset.cb === "") {
+      toggleSel(id);
+      tr.classList.toggle("sel", st.sel.has(id));
+      updateSelUI();
+      return;
+    }
+    if (e.target.tagName === "IMG" || e.target.classList.contains("list-name")) {
+      showDetail(id);
+      return;
+    }
+    toggleSel(id);
+    tr.classList.toggle("sel", st.sel.has(id));
+    const cb = tr.querySelector("input[data-cb]");
+    if (cb) cb.checked = st.sel.has(id);
+    updateSelUI();
+    return;
+  }
+  const card = e.target.closest(".card[data-id]");
+  if (card) {
+    const id = parseInt(card.dataset.id, 10);
+    if (e.target.classList.contains("ck")) {
+      toggleSel(id);
+      card.classList.toggle("sel", st.sel.has(id));
+      e.target.checked = st.sel.has(id);
+      updateSelUI();
+      return;
+    }
+    if (e.target.tagName === "IMG" || e.target.tagName === "VIDEO" || e.target.classList.contains("name")) {
+      showDetail(id);
+      return;
+    }
+    toggleSel(id);
+    card.classList.toggle("sel", st.sel.has(id));
+    const cb = card.querySelector(".ck");
+    if (cb) cb.checked = st.sel.has(id);
+    updateSelUI();
+  }
+});
+function listRow(v) {
+  const tr = document.createElement("tr");
+  if (st.sel.has(v.id)) tr.className="sel";
+  if (v.status==="no_pose") tr.classList.add("np");
+  tr.dataset.id = v.id;
+  const checked = st.sel.has(v.id) ? "checked":"";
+  tr.innerHTML = `<td><input type="checkbox" data-cb ${checked}></td>
+    <td><img class="thumb-sm" src="/api/thumb/${v.id}" loading="lazy" decoding="async"></td>
+    <td><span class="list-name">${esc(v.name)}</span></td><td>${v.duration}s</td>
+    <td>${v.music_name||"-"}</td>
+    <td>${v.dance_grouped ? (v.dance_name||"已分组") : (["ok","no_pose"].includes(v.status) ? '<span class="muted">未分组</span>' : "-")}</td>
+    <td>${funscriptBadge(v)}</td>
+    <td>${stateBadge("音乐", v.music_state)} ${stateBadge("动作", v.dance_state)}</td>`;
+  return tr;
+}
 function listTable(list) {
   const t = document.createElement("table");
   const thead = document.createElement("thead");
   thead.innerHTML = `<tr><th style="width:30px"></th><th style="width:76px"></th><th>文件</th><th>时长</th><th>音乐组</th><th>动作组</th><th>脚本</th><th>状态</th></tr>`;
   const tb = document.createElement("tbody");
-  list.forEach(v => {
-    const tr = document.createElement("tr");
-    if (st.sel.has(v.id)) tr.className="sel";
-    if (v.status==="no_pose") tr.classList.add("np");
-    tr.dataset.id = v.id;
-    const checked = st.sel.has(v.id) ? "checked":"";
-    tr.innerHTML = `<td><input type="checkbox" data-cb ${checked}></td>
-      <td><img class="thumb-sm" src="/api/thumb/${v.id}"></td>
-      <td><span class="list-name">${esc(v.name)}</span></td><td>${v.duration}s</td>
-      <td>${v.music_name||"-"}</td>
-      <td>${v.dance_grouped ? (v.dance_name||"已分组") : (["ok","no_pose"].includes(v.status) ? '<span class="muted">未分组</span>' : "-")}</td>
-      <td>${funscriptBadge(v)}</td>
-      <td>${stateBadge("音乐", v.music_state)} ${stateBadge("动作", v.dance_state)}</td>`;
-    tr.addEventListener("click", e => {
-      if (e.target.dataset.cb === "") {
-        toggleSel(v.id);
-        tr.classList.toggle("sel", st.sel.has(v.id));
-        updateSelUI();
-        return;
-      }
-      if (e.target.tagName === "IMG" || e.target.classList.contains("list-name")) {
-        showDetail(v.id);
-        return;
-      }
-      toggleSel(v.id);
-      tr.classList.toggle("sel", st.sel.has(v.id));
-      const cb = tr.querySelector("input[data-cb]");
-      if (cb) cb.checked = st.sel.has(v.id);
-      updateSelUI();
-    });
-    tb.appendChild(tr);
-  });
+  const frag = document.createDocumentFragment();
+  list.forEach(v => frag.appendChild(listRow(v)));
+  tb.appendChild(frag);
   t.appendChild(thead); t.appendChild(tb);
   return t;
 }
@@ -3967,7 +4962,7 @@ function gridCard(v) {
   const checked = st.sel.has(v.id) ? "checked":"";
   const media = st.anim
     ? `<video class="thumb-media" loop muted playsinline preload="none" poster="/api/thumb/${v.id}" data-src="/api/preview_video/${v.id}"></video>`
-    : `<img class="thumb-media" src="/api/thumb/${v.id}" loading="lazy">`;
+    : `<img class="thumb-media" src="/api/thumb/${v.id}" loading="lazy" decoding="async">`;
   d.innerHTML = `<input type="checkbox" class="ck" ${checked}>
     <div class="thumb-wrap">
       ${media}
@@ -3975,46 +4970,54 @@ function gridCard(v) {
     </div>
     <div class="meta"><div class="name">${esc(v.name)}</div>
     <div class="badges">${stateBadge("音乐", v.music_state)}${stateBadge("动作", v.dance_state)}${funscriptBadge(v)}</div>${(v.music_name||v.dance_name)?`<div class="grp-badges">${v.music_name?`<span class="badge grp" data-tip="音乐:${esc(v.music_name)}">音乐:${esc(v.music_name)}</span>`:""}${v.dance_name?`<span class="badge grp" data-tip="动作:${esc(v.dance_name)}">动作:${esc(v.dance_name)}</span>`:""}</div>`:""}</div>`;
-  d.querySelector(".hover-btns").addEventListener("click", e => {
-    e.stopPropagation();
-    const btn = e.target.closest("button");
-    if (!btn) return;
-    if (btn.dataset.kind === "skel") { openPreview(v.id, v.name, true); return; }
-    playOne(v.id, btn.dataset.kind, v.name);
-  });
   observeThumb(d.querySelector("video.thumb-media"));
-  d.addEventListener("click", e => {
-    if (e.target.classList.contains("ck")) {
-      toggleSel(v.id);
-      d.classList.toggle("sel", st.sel.has(v.id));
-      e.target.checked = st.sel.has(v.id);
-      updateSelUI();
-      return;
-    }
-    if (e.target.tagName === "IMG" || e.target.tagName === "VIDEO" || e.target.classList.contains("name")) {
-      showDetail(v.id);
-      return;
-    }
-    toggleSel(v.id);
-    d.classList.toggle("sel", st.sel.has(v.id));
-    const cb = d.querySelector(".ck");
-    if (cb) cb.checked = st.sel.has(v.id);
-    updateSelUI();
-  });
   return d;
 }
 
-// ---- 分组 ----
+// ---- 分组（容器级事件委托，避免为上千个成员/按钮逐一绑定监听）----
+["music", "dance"].forEach(type => {
+  const box = document.getElementById(type + "-groups");
+  if (!box) return;
+  box.addEventListener("change", async e => {
+    const inp = e.target.closest("input[data-gkey]");
+    if (!inp) return;
+    await post("/api/groups/rename", { type, key: parseInt(inp.dataset.gkey, 10), name: inp.value });
+    markDataDirty("library");
+  });
+  box.addEventListener("click", e => {
+    const btn = e.target.closest(".hover-btns button");
+    if (btn) {
+      const item = btn.closest("[data-vid]");
+      if (!item) return;
+      const vid = parseInt(item.dataset.vid, 10);
+      const name = item.dataset.vname || "";
+      if (btn.dataset.kind === "skel") { openPreview(vid, name, true); return; }
+      playOne(vid, btn.dataset.kind, name);
+      return;
+    }
+    const item = e.target.closest(".group-preview[data-vid], .member[data-vid]");
+    if (item && !e.target.closest("button")) {
+      showDetail(parseInt(item.dataset.vid, 10));
+    }
+  });
+});
+
 async function loadGroups(type) {
+  if (st.activeView === type) _saveCurrentScroll();
   const d = await api("/api/groups?type="+type);
-  const el = document.getElementById(type+"-groups"); el.innerHTML="";
-  if (!d.configured) { el.innerHTML='<div class="empty">请先设置缓存目录。</div>'; return; }
-  if (!d.groups.length) { el.innerHTML='<div class="empty">还没有分组结果，去「原文件」导入并识别。</div>'; return; }
+  const keep = st.activeView === type;
+  if (keep) st._restoringScroll = true;
+  const el = document.getElementById(type+"-groups");
+  _cleanupThumbsIn(el);
+  el.innerHTML="";
+  if (!d.configured) { el.innerHTML='<div class="empty">请先设置缓存目录。</div>'; if (keep) _restoreViewScroll(type); return; }
+  st.dirty[type] = false; st.loaded[type] = true;
+  if (!d.groups.length) { el.innerHTML='<div class="empty">还没有分组结果，去「原文件」导入并识别。</div>'; if (keep) _restoreViewScroll(type); return; }
+  const frag = document.createDocumentFragment();
   d.groups.forEach(g => {
     const div=document.createElement("div"); div.className="group";
     const head=document.createElement("div"); head.className="group-head";
-    const inp=document.createElement("input"); inp.type="text"; inp.value=g.name;
-    inp.addEventListener("change", async ()=>{ await post("/api/groups/rename", {type, key:g.key, name:inp.value}); });
+    const inp=document.createElement("input"); inp.type="text"; inp.value=g.name; inp.dataset.gkey=String(g.key);
     head.appendChild(inp);
     const cnt=document.createElement("span"); cnt.className="muted"; cnt.textContent=g.members.length+" 个"; head.appendChild(cnt);
     div.appendChild(head);
@@ -4022,47 +5025,175 @@ async function loadGroups(type) {
     const rep = g.members[0];
     if (rep) {
       const pv = document.createElement("div"); pv.className = "group-preview";
+      pv.dataset.vid = String(rep.id);
+      pv.dataset.vname = rep.name || "";
       pv.title = "点击查看详情：" + rep.name;
-      pv.innerHTML = `<img src="/api/thumb/${rep.id}" loading="lazy">
+      pv.innerHTML = `<img src="/api/thumb/${rep.id}" loading="lazy" decoding="async">
         <div class="hover-btns"><button data-kind="orig">原片</button><button data-kind="skel">骨架</button><button data-kind="clip">片段</button></div>`;
-      pv.addEventListener("click", () => showDetail(rep.id));
-      pv.querySelector(".hover-btns").addEventListener("click", e => {
-        e.stopPropagation();
-        const btn = e.target.closest("button");
-        if (!btn) return;
-        if (btn.dataset.kind === "skel") { openPreview(rep.id, rep.name, true); return; }
-        playOne(rep.id, btn.dataset.kind, rep.name);
-      });
       body.appendChild(pv);
     }
     const mem=document.createElement("div"); mem.className="members";
     g.members.forEach(m=>{
       const mm=document.createElement("div"); mm.className="member";
+      mm.dataset.vid = String(m.id);
+      mm.dataset.vname = m.name || "";
       const mmedia = st.anim
         ? `<video class="thumb-media" loop muted playsinline preload="none" poster="/api/thumb/${m.id}" data-src="/api/preview_video/${m.id}"></video>`
-        : `<img class="thumb-media" src="/api/thumb/${m.id}" loading="lazy">`;
+        : `<img class="thumb-media" src="/api/thumb/${m.id}" loading="lazy" decoding="async">`;
       mm.innerHTML=`<div class="thumb-wrap">${mmedia}<div class="hover-btns"><button data-kind="orig">原片</button><button data-kind="skel">骨架</button><button data-kind="clip">片段</button></div></div><div class="mname ${m.status==="no_pose"?"np":""}">${esc(m.name)}</div><div style="margin-top:3px">${funscriptBadge(m)}</div>`;
-      mm.querySelector(".hover-btns").addEventListener("click", e => {
-        e.stopPropagation();
-        const btn = e.target.closest("button");
-        if (!btn) return;
-        if (btn.dataset.kind === "skel") { openPreview(m.id, m.name, true); return; }
-        playOne(m.id, btn.dataset.kind, m.name);
-      });
-      mm.addEventListener("click", e => {
-        if (e.target.closest("button")) return;
-        showDetail(m.id);
-      });
       observeThumb(mm.querySelector("video.thumb-media"));
       mem.appendChild(mm);
     });
     body.appendChild(mem);
-    div.appendChild(body); el.appendChild(div);
+    div.appendChild(body); frag.appendChild(div);
   });
+  el.appendChild(frag);
+  if (keep) _restoreViewScroll(type);
 }
 
+// ---- 视频控制栏自动隐藏：鼠标离开时隐藏菜单/进度条，仅保留时间角标 ----
+function _fmtVidTime(sec) {
+  if (!isFinite(sec) || sec < 0) return "00:00";
+  const total = Math.floor(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, "0");
+  const ss = String(s).padStart(2, "0");
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+function attachAutoHideVideo(v) {
+  if (!v || v.dataset.autoHud === "1") return;
+  v.dataset.autoHud = "1";
+  let wrap = v.parentElement;
+  if (!wrap || !wrap.classList.contains("skel-stage")) {
+    wrap = document.createElement("div");
+    wrap.className = "vid-hud-wrap" + (v.classList.contains("detail-thumb") ? " detail-thumb-wrap" : "");
+    v.parentNode.insertBefore(wrap, v);
+    wrap.appendChild(v);
+  }
+  const pill = document.createElement("div");
+  pill.className = "vid-time-pill";
+  wrap.appendChild(pill);
+  let hovered = false;
+  const syncHud = () => {
+    const hasSrc = !!(v.currentSrc || v.getAttribute("src"));
+    const isFs = document.fullscreenElement === v;
+    if (isFs || hovered) {
+      v.controls = true;
+      pill.classList.remove("show");
+    } else {
+      v.controls = false;
+      if (hasSrc && (isFinite(v.duration) || v.readyState >= 1)) {
+        pill.textContent = `${_fmtVidTime(v.currentTime)} / ${_fmtVidTime(v.duration)}`;
+        pill.classList.add("show");
+      } else {
+        pill.classList.remove("show");
+      }
+    }
+  };
+  wrap.addEventListener("mouseenter", () => { hovered = true; syncHud(); });
+  wrap.addEventListener("mouseleave", () => { hovered = false; syncHud(); });
+  document.addEventListener("fullscreenchange", syncHud);
+  ["loadedmetadata", "timeupdate", "seeked", "emptied", "play", "pause"].forEach(ev => v.addEventListener(ev, syncHud));
+  syncHud();
+}
+["play-video", "detail-video", "cmp-v1", "cmp-v2", "pv-video", "pv-clip", "skel-video"].forEach(id => {
+  attachAutoHideVideo(document.getElementById(id));
+});
+
+// ---- 播放速度绑定（0.25x ~ 1x，重载视频时自动保持当前倍速）----
+function bindSpeedControl(selectId, videoIds) {
+  const sel = document.getElementById(selectId);
+  if (!sel) return;
+  const apply = () => {
+    const r = Math.max(0.25, Math.min(1.0, parseFloat(sel.value) || 1.0));
+    videoIds.forEach(id => {
+      const v = document.getElementById(id);
+      if (v) { try { v.playbackRate = r; } catch (e) {} }
+    });
+  };
+  sel.addEventListener("change", apply);
+  videoIds.forEach(id => {
+    const v = document.getElementById(id);
+    if (v) {
+      v.addEventListener("loadedmetadata", apply);
+      v.addEventListener("play", apply);
+    }
+  });
+}
+bindSpeedControl("play-speed", ["play-video"]);
+bindSpeedControl("detail-speed", ["detail-video"]);
+bindSpeedControl("cmp-speed", ["cmp-v1", "cmp-v2"]);
+
+// ---- 空格快捷键（播放/暂停）+ 转发脚本编辑器左右平滑移动 ----
+function _isEditableTarget(el) {
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable) return true;
+  if (tag === "INPUT") {
+    const t = (el.type || "text").toLowerCase();
+    return !["button", "submit", "reset", "checkbox", "radio", "range"].includes(t);
+  }
+  return false;
+}
+function _toggleVidEl(v) {
+  if (!v) return false;
+  const hasSrc = !!(v.currentSrc || v.getAttribute("src"));
+  if (!hasSrc) return false;
+  if (v.paused || v.ended) v.play().catch(() => {});
+  else v.pause();
+  return true;
+}
+function _scrubDirOf(e) {
+  if (e.code === "ArrowLeft" || e.code === "Numpad4" || e.key === "ArrowLeft") return -1;
+  if (e.code === "ArrowRight" || e.code === "Numpad6" || e.key === "ArrowRight") return 1;
+  return 0;
+}
+document.addEventListener("keydown", e => {
+  if (_isEditableTarget(document.activeElement)) return;
+  const top = _topModalEl();
+  // 脚本编辑器激活且无弹窗遮挡时，转发左右键平滑移动视频
+  const dir = _scrubDirOf(e);
+  if (dir && !e.ctrlKey && !e.metaKey && !top && document.getElementById("view-funscript")?.classList.contains("active")) {
+    const f = document.getElementById("funscript-tool-frame");
+    if (f && f.contentWindow) {
+      e.preventDefault();
+      if (!e.repeat) {
+        try { f.contentWindow.postMessage({ type: "editor-scrub-start", dir, shift: e.shiftKey, alt: e.altKey }, "*"); } catch (err) {}
+      }
+      return;
+    }
+  }
+  if ((e.code !== "Space" && e.key !== " ") || e.ctrlKey || e.altKey || e.metaKey) return;
+  let handled = false;
+  if (top) {
+    if (top.id === "play-modal") handled = _toggleVidEl($("#play-video"));
+    else if (top.id === "compare-modal") handled = _toggleVidEl($("#cmp-v1")) || _toggleVidEl($("#cmp-v2"));
+    else if (top.id === "preview-modal") handled = _toggleVidEl($("#skel-video")) || _toggleVidEl($("#pv-video"));
+    else if (top.id === "detail-modal") handled = _toggleVidEl($("#detail-video"));
+  } else if (document.getElementById("view-funscript")?.classList.contains("active")) {
+    const f = document.getElementById("funscript-tool-frame");
+    if (f && f.contentWindow) {
+      try { f.contentWindow.postMessage({ type: "editor-toggle-play" }, "*"); handled = true; } catch (err) {}
+    }
+  } else if (document.getElementById("view-test")?.classList.contains("active")) {
+    if (typeof testTogglePlay === "function") { testTogglePlay(); handled = true; }
+  }
+  if (handled) e.preventDefault();
+});
+document.addEventListener("keyup", e => {
+  const dir = _scrubDirOf(e);
+  if (dir && document.getElementById("view-funscript")?.classList.contains("active")) {
+    const f = document.getElementById("funscript-tool-frame");
+    if (f && f.contentWindow) {
+      try { f.contentWindow.postMessage({ type: "editor-scrub-stop", dir }, "*"); } catch (err) {}
+    }
+  }
+});
+
 // ---- 启动 ----
-(async function init(){ await refreshConfig(); if (st.configured) { switchView("library"); refreshLibrary(); } })();
+(async function init(){ await refreshConfig(); if (st.configured) { switchView("library"); } })();
 </script>
 </body>
 </html>

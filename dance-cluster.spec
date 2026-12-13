@@ -35,13 +35,14 @@ for name in ("fpcalc.exe", "fpcalc"):
         datas.append((p, ".tools/bin"))
         break
 
-# dancecluster 包内静态资源（funscript 分轨扩展工具页等）
-_dc_static = os.path.join("dancecluster", "static")
-if os.path.isdir(_dc_static):
-    for _f in os.listdir(_dc_static):
-        _p = os.path.join(_dc_static, _f)
-        if os.path.isfile(_p):
-            datas.append((_p, "dancecluster/static"))
+# dancecluster 包内静态资源（funscript 脚本编辑器、vendor 3D 模拟器等）
+for _sub in ("static", "vendor"):
+    _root = os.path.join("dancecluster", _sub)
+    if os.path.isdir(_root):
+        for _dp, _, _fns in os.walk(_root):
+            _rel = os.path.relpath(_dp, ".").replace("\\", "/")
+            for _f in _fns:
+                datas.append((os.path.join(_dp, _f), _rel))
 
 # mediapipe 的原生库与数据
 datas += collect_data_files("mediapipe")
@@ -76,6 +77,7 @@ hiddenimports = [
     "librosa",
     "numba",
     "flask",
+    "waitress",
     "jinja2",
     "werkzeug",
 ] + hiddenimports_webview

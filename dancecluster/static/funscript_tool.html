@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Funscript 分轨框选范围扩展 & OSR6 3D 运动校准工具</title>
+  <title>脚本编辑器</title>
   <style>
     :root {
       --bg: #0b1120;
@@ -76,9 +76,25 @@
 
     .player-box {
       background: #000; border-radius: 8px; overflow: hidden; border: 1px solid var(--border);
-      display: flex; flex-direction: column; justify-content: space-between; min-height: 270px;
+      display: flex; flex-direction: column; min-height: 340px;
     }
-    video { width: 100%; max-height: 285px; display: block; background: #000; flex: 1; }
+    .video-stage {
+      position: relative; flex: 1 1 auto; min-height: 300px; background: #000; overflow: hidden;
+    }
+    .video-stage video {
+      position: absolute; inset: 0; width: 100%; height: 100%;
+      object-fit: contain; display: block; background: #000;
+    }
+    .vid-time-pill {
+      position: absolute; left: 10px; bottom: 10px; z-index: 5;
+      padding: 2px 9px; border-radius: 999px;
+      background: rgba(0, 0, 0, 0.62); color: #f1f5f9;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      font-size: 0.75rem; font-family: ui-monospace, Consolas, monospace;
+      font-variant-numeric: tabular-nums; pointer-events: none;
+      opacity: 0; transition: opacity 0.18s ease;
+    }
+    .vid-time-pill.show { opacity: 1; }
 
     /* 简易媒体编码与帧率状态栏 */
     .media-diag-bar {
@@ -90,6 +106,16 @@
     .diag-item strong { color: var(--text); font-weight: 600; }
     .diag-ok { color: #34d399; font-weight: 600; }
     .diag-warn { color: #fbbf24; font-weight: 600; }
+    .speed-group {
+      margin-left: auto; display: inline-flex; align-items: center; gap: 3px;
+    }
+    .speed-group span { color: var(--muted); margin-right: 2px; }
+    .speed-btn {
+      padding: 2px 6px; font-size: 0.72rem; border-radius: 4px;
+      background: #1e293b; border: 1px solid var(--border); color: var(--muted); font-weight: 600;
+    }
+    .speed-btn:hover { color: var(--text); background: #283548; }
+    .speed-btn.active { background: var(--primary); border-color: var(--primary); color: #fff; }
 
     .sim-box {
       background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
@@ -196,9 +222,18 @@
     .controls-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
     .field { flex: 1; min-width: 165px; }
     label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 5px; }
-    input[type="number"], select.ctrl {
+    input[type="number"], input[type="text"], select.ctrl {
       width: 100%; padding: 8px 10px; border-radius: 6px;
       border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 0.9rem;
+    }
+    .ext-input-group { display: flex; align-items: stretch; }
+    .ext-input-group input[type="text"] {
+      border-top-right-radius: 0; border-bottom-right-radius: 0; border-right: 0; flex: 1; min-width: 0;
+    }
+    .ext-suffix {
+      display: inline-flex; align-items: center; padding: 0 10px;
+      border: 1px solid var(--border); border-left: 0; border-radius: 0 6px 6px 0;
+      background: #1e293b; color: var(--muted); font-size: 0.85rem; user-select: none; white-space: nowrap;
     }
     .nudge-group { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; align-items: center; }
     button {
@@ -217,12 +252,51 @@
     .checkbox-group { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 12px; font-size: 0.85rem; }
     .checkbox-group label { display: flex; align-items: center; gap: 6px; color: var(--text); cursor: pointer; margin: 0; }
     .summary-line { margin-top: 12px; font-size: 0.83rem; color: var(--muted); }
+
+    .save-mode-bar {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+      padding: 8px 12px; border-radius: 7px; margin-bottom: 12px; font-size: 0.82rem;
+      border: 1px solid var(--border); background: rgba(15, 23, 42, 0.7);
+    }
+    .save-mode-bar.writeback {
+      border-color: rgba(16, 185, 129, 0.45); background: rgba(16, 185, 129, 0.1);
+    }
+    .save-mode-title { font-weight: 700; color: var(--text); }
+    .save-mode-bar.writeback .save-mode-title { color: #34d399; }
+    .save-mode-sub { color: var(--muted); font-size: 0.78rem; }
+
+    .history-card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 10px; padding: 14px 16px; margin-bottom: 14px;
+    }
+    .history-head {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+      margin-bottom: 10px;
+    }
+    .history-list { display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow: auto; }
+    .history-item {
+      display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;
+      padding: 9px 11px; border-radius: 8px; background: var(--panel); border: 1px solid var(--border);
+      font-size: 0.8rem;
+    }
+    .history-item.current { border-color: #10b981; background: rgba(16, 185, 129, 0.08); }
+    .history-meta { flex: 1; min-width: 0; }
+    .history-files { color: var(--muted); font-size: 0.75rem; margin-top: 4px; word-break: break-all; }
+    .htag {
+      display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 0.72rem; font-weight: 600;
+      background: #1e293b; color: var(--muted); margin-right: 4px;
+    }
+    .htag.backup { color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.4); }
+    .htag.save { color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.4); }
+    .htag.rollback { color: #c084fc; border: 1px solid rgba(192, 132, 252, 0.4); }
+    .htag.source { color: #60a5fa; border: 1px solid rgba(96, 165, 250, 0.4); }
+    .htag.cur { color: #34d399; border: 1px solid rgba(16, 185, 129, 0.5); background: rgba(16, 185, 129, 0.14); }
   </style>
 </head>
 <body>
 <div class="container">
   <header>
-    <h1>Funscript 分轨框选范围扩展 & OSR6 3D 运动校准工具</h1>
+    <h1>脚本编辑器</h1>
     <span class="badge">实体/透视双渲染 · 分轨框选扩展 · 媒体编码与帧率监控</span>
   </header>
 
@@ -257,24 +331,34 @@
   <div class="card">
     <div class="stage-grid">
       <div class="player-box">
-        <video id="mediaPlayer" controls playsinline></video>
+        <div class="video-stage" id="mediaStage">
+          <video id="mediaPlayer" playsinline></video>
+          <div class="vid-time-pill" id="mediaTimePill"></div>
+        </div>
         <div class="media-diag-bar" id="mediaDiagBar">
           <span class="diag-item">格式/编码：<strong id="diagCodec">-</strong></span>
           <span class="diag-item">分辨率：<strong id="diagRes">-</strong></span>
           <span class="diag-item">播放帧率：<strong id="diagFps">0.0 FPS</strong></span>
           <span class="diag-item">硬解能力：<strong id="diagHw">-</strong></span>
           <span class="diag-item">丢帧：<strong id="diagDrop">0</strong></span>
+          <div class="speed-group" title="视频播放速度（0.25x ~ 1x）">
+            <span>倍速</span>
+            <button type="button" class="speed-btn" data-speed="0.25">0.25x</button>
+            <button type="button" class="speed-btn" data-speed="0.5">0.5x</button>
+            <button type="button" class="speed-btn" data-speed="0.75">0.75x</button>
+            <button type="button" class="speed-btn active" data-speed="1">1x</button>
+          </div>
         </div>
       </div>
       <div class="sim-box">
         <div class="sim-header">
           <span style="font-weight:600; color:var(--text);">3D 空间运动实时模拟</span>
           <div class="sim-controls-right">
-            <div class="render-switch" title="切换实体光照渲染与半透明透视渲染">
+            <div class="render-switch" title="切换 OSR6 实体模拟器与半透明透视渲染">
               <button type="button" id="renderSolidBtn" class="active">实体</button>
               <button type="button" id="renderXrayBtn">透视</button>
             </div>
-            <div class="view-btns">
+            <div class="view-btns" id="simViewBtns" style="display:none;">
               <button type="button" data-cam="iso">立体</button>
               <button type="button" data-cam="front">正</button>
               <button type="button" data-cam="side">侧</button>
@@ -283,12 +367,13 @@
           </div>
         </div>
         <div class="sim-canvas-wrap">
-          <canvas id="sim3dCanvas"></canvas>
+          <div id="simOsr6Wrap" style="width:100%;height:100%;"></div>
+          <canvas id="sim3dCanvas" style="display:none;"></canvas>
         </div>
         <div class="sim-options">
-          <label><input type="checkbox" id="showTrail" checked /> 运动轨迹尾迹</label>
+          <label id="showTrailLabel" style="display:none;"><input type="checkbox" id="showTrail" checked /> 运动轨迹尾迹</label>
           <label><input type="checkbox" id="invertL0" /> 反转 L0 方向</label>
-          <span>绿顶=上方 / 橙导轨=正面</span>
+          <span id="simModeHint">OSR6 实体模型 · 拖动旋转</span>
         </div>
         <div class="osr-readout">
           <div class="osr-cell"><span>L0 上下</span><span id="val-L0">50</span></div>
@@ -324,7 +409,7 @@
       <canvas id="waveCanvas"></canvas>
     </div>
     <div class="canvas-tip">
-      <span>提示：在波形上<b>滑动拖拽</b>可框选当前编辑轨道的区间（平移模式下按住 <b>Alt + 拖拽</b> 也可直接框选；<b>Shift + 拖拽</b> 调整整体时间偏移）</span>
+      <span>提示：鼠标悬停波形图时按住 <b>Ctrl + 拖拽</b> 可快速框选（也支持 <b>Alt + 拖拽</b>）；<b>Shift + 拖拽</b> 调整整体偏移；<b>空格</b> 播放/暂停；<b>← / → 或小键盘 4 / 6</b> 平滑移动视频</span>
       <span id="selectionInfoLabel" style="color:#fbbf24; font-weight:600;">当前选区：未框选（默认作用于整条轨道）</span>
     </div>
   </div>
@@ -374,8 +459,12 @@
     </div>
   </div>
 
-  <!-- 全局时间轴偏移与导出 -->
+  <!-- 全局时间轴偏移与导出 / 写回 -->
   <div class="card">
+    <div id="saveModeBar" class="save-mode-bar">
+      <span id="saveModeText" class="save-mode-title">保存模式：手动导出</span>
+      <span id="saveModeHint" class="save-mode-sub">手动上传的视频和脚本将通过导出对话框保存</span>
+    </div>
     <div class="controls-row">
       <div class="field">
         <label for="offsetMs">全局统一前移毫秒数（正数 = 提前，负数 = 延后）</label>
@@ -389,12 +478,20 @@
           <option value="keep">保留负值</option>
         </select>
       </div>
-      <div class="field">
-        <label for="exportName">导出文件名（可改，留空则用原文件名）</label>
-        <input type="text" id="exportName" placeholder="例如 a.roll.funscript" />
+      <div class="field" id="exportNameField">
+        <label for="exportName">导出文件名（不含 .funscript，导出自动补全）</label>
+        <div class="ext-input-group">
+          <input type="text" id="exportName" placeholder="例如 a.roll（留空则用原文件名）" />
+          <span class="ext-suffix">.funscript</span>
+        </div>
       </div>
-      <div style="display:flex; gap:8px;">
+      <div class="field" id="writebackNoteField" style="display:none;">
+        <label for="writebackNote">写回版本备注（可选，用于历史回滚识别）</label>
+        <input type="text" id="writebackNote" placeholder="例如：前移 120ms / 加强 L0 行程" />
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
         <button type="button" class="warn" id="alignToPlayheadBtn" disabled>对齐当前播放时间</button>
+        <button type="button" class="accent" id="writebackBtn" style="display:none;" disabled>直接写回脚本</button>
         <button type="button" class="accent" id="downloadBtn" disabled>导出 .funscript</button>
       </div>
     </div>
@@ -416,6 +513,20 @@
 
     <div id="summaryLine" class="summary-line">尚未加载脚本</div>
   </div>
+
+  <!-- 写回历史与回滚管理（仅详情页关联模式显示） -->
+  <div class="history-card" id="historyCard" style="display:none;">
+    <div class="history-head">
+      <div>
+        <strong style="font-size:0.92rem;">写回历史与回滚管理</strong>
+        <span id="historySub" style="font-size:0.78rem; color:var(--muted); margin-left:8px;">每次写回前自动备份旧脚本，支持一键回滚到任意历史版本或原始源备份</span>
+      </div>
+      <button type="button" class="ghost" id="refreshHistoryBtn" style="padding:4px 10px; font-size:0.78rem;">刷新历史</button>
+    </div>
+    <div id="historyList" class="history-list">
+      <div style="color:var(--muted); font-size:0.8rem;">加载中…</div>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -434,6 +545,11 @@
   let rawData = null;
   let processedData = null;
   let originalFilename = "output.funscript";
+  let defaultSaveDir = "";
+  let multiBaseStem = "";
+  let linkedVideoId = null;
+  let linkedVideoName = "";
+  let linkedVideoStem = "";
 
   let tracks = [];
   let activeTrackKey = null;
@@ -474,9 +590,25 @@
 
   let lastFrameCount = 0;
   let lastFpsSampleTime = performance.now();
+  let lastQualityUpdateAt = 0;
+  let lastDropText = "";
   let lastRvfcTime = null;
   let rvfcFrames = 0;
   let rvfcStart = performance.now();
+  const DOF_KEYS = ["L0", "L1", "L2", "R0", "R1", "R2"];
+  const DOF_VAL_ELS = {};
+  const lastDofText = {};
+  for (const k of DOF_KEYS) {
+    DOF_VAL_ELS[k] = document.getElementById(`val-${k}`);
+    lastDofText[k] = "";
+  }
+  let lastCursorText = "";
+  let lastOsrCmd = "";
+  let editorVisible = true;
+  let renderRafId = null;
+  let renderDirty = true;
+  let pendingProcessMode = null; // null | "active" | "all"
+  let pendingProcessRaf = null;
 
   const scriptDrop = document.getElementById("scriptDrop");
   const scriptInput = document.getElementById("scriptInput");
@@ -517,7 +649,44 @@
   const invertL0Checkbox = document.getElementById("invertL0");
   const showTrailCheckbox = document.getElementById("showTrail");
   const downloadBtn = document.getElementById("downloadBtn");
+  const writebackBtn = document.getElementById("writebackBtn");
   const alignToPlayheadBtn = document.getElementById("alignToPlayheadBtn");
+  const saveModeBar = document.getElementById("saveModeBar");
+  const saveModeText = document.getElementById("saveModeText");
+  const saveModeHint = document.getElementById("saveModeHint");
+  const writebackNoteField = document.getElementById("writebackNoteField");
+  const writebackNoteInput = document.getElementById("writebackNote");
+  const historyCard = document.getElementById("historyCard");
+  const historyList = document.getElementById("historyList");
+  const refreshHistoryBtn = document.getElementById("refreshHistoryBtn");
+
+  function escHtml(s) {
+    return String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  }
+
+  function updateSaveModeUI() {
+    const isLinked = linkedVideoId != null;
+    saveModeBar.classList.toggle("writeback", isLinked);
+    if (isLinked) {
+      saveModeText.textContent = `保存模式：详情页直接写回（${linkedVideoName || ("视频 #" + linkedVideoId)}）`;
+      saveModeHint.textContent = "点「直接写回脚本」覆盖原视频脚本并自动备份历史；也可点「另存为导出」存成副本";
+      writebackBtn.style.display = "";
+      writebackBtn.disabled = tracks.length === 0;
+      writebackNoteField.style.display = "";
+      downloadBtn.className = "ghost";
+      downloadBtn.textContent = "另存为导出";
+      historyCard.style.display = "";
+    } else {
+      saveModeText.textContent = "保存模式：手动导出";
+      saveModeHint.textContent = "手动上传的视频和脚本走另存为导出，不改动库内原文件";
+      writebackBtn.style.display = "none";
+      writebackBtn.disabled = true;
+      writebackNoteField.style.display = "none";
+      downloadBtn.className = "accent";
+      downloadBtn.textContent = "导出 .funscript";
+      historyCard.style.display = "none";
+    }
+  }
 
   // ================= 媒体编码与帧率探测 =================
   async function probeHardwareDecoder(width, height) {
@@ -591,16 +760,21 @@
     mediaPlayer.requestVideoFrameCallback(onVideoFrame);
   }
 
-  function updatePlaybackQualityStats() {
+  function updatePlaybackQualityStats(now) {
+    if (now - lastQualityUpdateAt < 500) return;
+    lastQualityUpdateAt = now;
     if (typeof mediaPlayer.getVideoPlaybackQuality === "function") {
       const q = mediaPlayer.getVideoPlaybackQuality();
       const dropped = q.droppedVideoFrames || 0;
-      diagDropEl.textContent = dropped > 0 ? `${dropped} / ${q.totalVideoFrames}` : `0 (${q.totalVideoFrames || 0})`;
-      diagDropEl.className = dropped > 0 ? "diag-warn" : "diag-ok";
+      const txt = dropped > 0 ? `${dropped} / ${q.totalVideoFrames}` : `0 (${q.totalVideoFrames || 0})`;
+      if (txt !== lastDropText) {
+        lastDropText = txt;
+        diagDropEl.textContent = txt;
+        diagDropEl.className = dropped > 0 ? "diag-warn" : "diag-ok";
+      }
 
       // 降级帧率估算（浏览器不支持 requestVideoFrameCallback 时使用）
       if (!lastRvfcTime) {
-        const now = performance.now();
         if (!mediaPlayer.paused && now - lastFpsSampleTime >= 500) {
           const df = (q.totalVideoFrames || 0) - lastFrameCount;
           if (df >= 0) {
@@ -613,16 +787,77 @@
     }
   }
 
+  const simOsr6Wrap = document.getElementById("simOsr6Wrap");
+  const simViewBtns = document.getElementById("simViewBtns");
+  const showTrailLabel = document.getElementById("showTrailLabel");
+  const simModeHint = document.getElementById("simModeHint");
+  let simOsrEmu = null;
+  let simOsrEmuFailed = false;
+  let simOsrEmuPromise = null;
+
+  async function initSimOsr6() {
+    if (simOsrEmu || simOsrEmuFailed) return;
+    if (simOsrEmuPromise) return simOsrEmuPromise;
+    simOsrEmuPromise = (async () => {
+      try {
+        const mod = await import("/vendor/osr-emu/osr-emu.dist.module.min.js");
+        simOsrEmu = new mod.OSREmulator(simOsr6Wrap, { model: "SR6", scale: { L0: 2 } });
+        lastOsrCmd = "";
+        requestRender();
+        setTimeout(() => { try { window.dispatchEvent(new Event("resize")); } catch {} }, 80);
+      } catch (e) {
+        simOsrEmuFailed = true;
+        console.warn("osr-emu 加载失败，回退 Canvas 实体渲染", e);
+        applySimRenderUI();
+      }
+    })();
+    return simOsrEmuPromise;
+  }
+
+  function writeSimOsr6(dofValues) {
+    if (!simOsrEmu) return;
+    const l0 = invertL0Checkbox.checked ? (100 - dofValues.L0) : dofValues.L0;
+    const vals = {
+      L0: l0, L1: dofValues.L1, L2: dofValues.L2,
+      R0: dofValues.R0, R1: dofValues.R1, R2: dofValues.R2
+    };
+    const cmd = DOF_KEYS.map(a => {
+      const n = Math.max(0, Math.min(9999, Math.round((vals[a] != null ? vals[a] : 50) * 99.99)));
+      return a + String(n).padStart(4, "0") + "I50";
+    }).join(" ") + "\n";
+    if (cmd === lastOsrCmd) return;
+    lastOsrCmd = cmd;
+    try { simOsrEmu.write(cmd); } catch {}
+  }
+
+  function applySimRenderUI() {
+    const useOsr = (simRenderStyle === "solid") && !simOsrEmuFailed;
+    renderSolidBtn.classList.toggle("active", simRenderStyle === "solid");
+    renderXrayBtn.classList.toggle("active", simRenderStyle === "xray");
+    simOsr6Wrap.style.display = useOsr ? "" : "none";
+    sim3dCanvas.style.display = useOsr ? "none" : "block";
+    if (simViewBtns) simViewBtns.style.display = useOsr ? "none" : "flex";
+    if (showTrailLabel) showTrailLabel.style.display = useOsr ? "none" : "inline-flex";
+    if (simModeHint) simModeHint.textContent = useOsr ? "OSR6 实体模型 · 拖动旋转" : "绿顶=上方 / 橙导轨=正面";
+    if (useOsr) {
+      initSimOsr6();
+      lastOsrCmd = "";
+      setTimeout(() => { try { window.dispatchEvent(new Event("resize")); } catch {} }, 60);
+    } else {
+      syncSimCanvasSize();
+    }
+    requestRender();
+  }
+
   renderSolidBtn.addEventListener("click", () => {
     simRenderStyle = "solid";
-    renderSolidBtn.classList.add("active");
-    renderXrayBtn.classList.remove("active");
+    applySimRenderUI();
   });
   renderXrayBtn.addEventListener("click", () => {
     simRenderStyle = "xray";
-    renderXrayBtn.classList.add("active");
-    renderSolidBtn.classList.remove("active");
+    applySimRenderUI();
   });
+  applySimRenderUI();
 
   function getActiveTrack() {
     return tracks.find(t => t.key === activeTrackKey) || tracks[0] || null;
@@ -681,10 +916,12 @@
       if (files.length === 1) {
         const file = files[0];
         originalFilename = file.name;
+        multiBaseStem = "";
         const parsed = JSON.parse(await file.text());
         const hasTop = Array.isArray(parsed.actions);
         const hasAxes = Array.isArray(parsed.axes);
-        if (!hasTop && !hasAxes) throw new Error("未找到 actions 或 axes 数组");
+        const extraKeys = Object.keys(parsed).filter(k => k.startsWith("actions_") && Array.isArray(parsed[k]));
+        if (!hasTop && !hasAxes && !extraKeys.length) throw new Error("未找到 actions 或 axes 数组");
 
         fileMode = "embedded";
         rawData = parsed;
@@ -694,7 +931,7 @@
         if (hasTop) {
           built.push(makeTrackObj({
             key: "root",
-            label: hasAxes ? "主轴 (actions)" : "main",
+            label: (hasAxes || extraKeys.length) ? "主轴 (actions)" : "main",
             dof: "L0",
             baseActions: parsed.actions.map(a => ({ ...a })),
             firstMoveMs: findFirstMoveMs(parsed.actions),
@@ -712,17 +949,33 @@
               dof: guessDof(axId),
               baseActions: axActions.map(a => ({ ...a })),
               firstMoveMs: findFirstMoveMs(axActions),
-              color: PALETTE[(idx + (hasTop ? 1 : 0)) % PALETTE.length]
+              color: PALETTE[(built.length) % PALETTE.length]
             }));
             for (const a of axActions) if (Number(a.at) > maxAt) maxAt = Number(a.at);
           });
         }
+        extraKeys.forEach((k, idx) => {
+          const axActions = parsed[k];
+          const suffix = k.slice("actions_".length) || `extra_${idx + 1}`;
+          built.push(makeTrackObj({
+            key: `extra_${idx}`,
+            extraKey: k,
+            label: `${suffix} (${axActions.length})`,
+            dof: guessDof(suffix),
+            baseActions: axActions.map(a => ({ ...a })),
+            firstMoveMs: findFirstMoveMs(axActions),
+            color: PALETTE[(built.length) % PALETTE.length]
+          }));
+          for (const a of axActions) if (Number(a.at) > maxAt) maxAt = Number(a.at);
+        });
         tracks = built;
         if (parsed.metadata && parsed.metadata.duration) {
           maxTimelineMs = Math.max(maxTimelineMs, Number(parsed.metadata.duration) * 1000 + 2000);
         }
         maxTimelineMs = Math.max(maxTimelineMs, maxAt + 5000);
         scriptInfo.textContent = `${file.name}（共 ${tracks.length} 条轨道）`;
+        const nameEl = document.getElementById("exportName");
+        if (nameEl) nameEl.value = _stripFunscriptExt(file.name);
       } else {
         fileMode = "multi";
         rawData = null;
@@ -746,15 +999,45 @@
           }));
           for (const a of parsed.actions) if (Number(a.at) > maxAt) maxAt = Number(a.at);
         }
+        // 提取多文件共享前缀，导出文件名框仅显示基础名（不含 .funscript）
+        const stems = built.map(tr => _stripFunscriptExt(_baseName(tr.fileName)));
+        const mainTr = built.find(tr => {
+          const parts = _stripFunscriptExt(_baseName(tr.fileName)).split(".");
+          return parts.length === 1 || guessDof(parts[parts.length - 1]) === "NONE";
+        });
+        let commonStem = "";
+        if (mainTr) {
+          const candidate = _stripFunscriptExt(_baseName(mainTr.fileName));
+          if (stems.every(s => s === candidate || s.startsWith(candidate + "."))) {
+            commonStem = candidate;
+          }
+        }
+        if (!commonStem && stems.length) {
+          const stripped = stems.map(s => {
+            const idx = s.lastIndexOf(".");
+            return idx > 0 ? s.slice(0, idx) : s;
+          });
+          if (stripped.every(s => s && s === stripped[0])) {
+            commonStem = stripped[0];
+          }
+        }
+        multiBaseStem = commonStem;
+        built.forEach(tr => {
+          const s = _stripFunscriptExt(_baseName(tr.fileName));
+          tr.axisSuffix = (commonStem && s.startsWith(commonStem + ".")) ? s.slice(commonStem.length) : "";
+        });
         tracks = built;
         maxTimelineMs = Math.max(maxTimelineMs, maxAt + 5000);
         scriptInfo.textContent = `已加载 ${tracks.length} 个独立轴文件`;
+        const nameEl = document.getElementById("exportName");
+        if (nameEl) nameEl.value = commonStem;
       }
 
       activeTrackKey = tracks[0] ? tracks[0].key : null;
       baseTrackKey = tracks[0] ? tracks[0].key : null;
       axesCard.style.display = "block";
       downloadBtn.disabled = tracks.length === 0;
+      writebackBtn.disabled = tracks.length === 0 || linkedVideoId == null;
       alignToPlayheadBtn.disabled = tracks.length === 0;
 
       syncRangeControlsFromActiveTrack();
@@ -767,6 +1050,14 @@
 
   setupDropzone(mediaDrop, mediaInput, async fileList => {
     const file = fileList[0];
+    // 手动上传本地视频时自动切回手动导出模式，避免误写回库内其它视频
+    if (linkedVideoId != null) {
+      linkedVideoId = null;
+      linkedVideoName = "";
+      linkedVideoStem = "";
+      defaultSaveDir = "";
+      updateSaveModeUI();
+    }
     lastFrameCount = 0;
     lastFpsSampleTime = performance.now();
     diagFpsEl.textContent = "0.0 FPS";
@@ -802,9 +1093,11 @@
       audioPeaks = peaks;
       audioCtx.close();
       mediaInfo.textContent = `${file.name}（已提取音频波峰包络）`;
+      requestRender();
     } catch {
       audioPeaks = null;
       mediaInfo.textContent = `${file.name}（已加载媒体）`;
+      requestRender();
     }
   });
 
@@ -821,7 +1114,7 @@
         <div class="axis-chip ${isEditing ? "editing" : ""}">
           <span class="axis-toggle" data-toggle="${t.key}" data-base="${t.key}" title="点击切换波形显示 / 双击设为时间对齐基准">
             <span class="axis-swatch" style="background:${t.color};opacity:${t.visible ? 1 : 0.3};"></span>
-            <span style="opacity:${t.visible ? 1 : 0.45};">${t.label}${hasMod ? " *" : ""}</span>
+            <span data-label="${t.key}" style="opacity:${t.visible ? 1 : 0.45};">${t.label}${hasMod ? " *" : ""}</span>
           </span>
           <select class="dof-select" data-dof="${t.key}" title="绑定到 6-DOF 运动轴">
             ${DOF_OPTIONS.map(opt => `<option value="${opt.value}" ${t.dof === opt.value ? "selected" : ""}>${opt.label}</option>`).join("")}
@@ -834,11 +1127,12 @@
     axisChips.querySelectorAll("[data-toggle]").forEach(el => {
       el.addEventListener("click", () => {
         const tr = tracks.find(x => x.key === el.getAttribute("data-toggle"));
-        if (tr) { tr.visible = !tr.visible; renderTrackUI(); }
+        if (tr) { tr.visible = !tr.visible; renderTrackUI(); requestRender(); }
       });
       el.addEventListener("dblclick", () => {
         baseTrackKey = el.getAttribute("data-base");
         renderTrackUI();
+        requestRender();
       });
     });
 
@@ -850,15 +1144,32 @@
         syncRangeControlsFromActiveTrack();
         renderTrackUI();
         updateSelectionInfo();
+        requestRender();
       });
     });
 
     axisChips.querySelectorAll("[data-dof]").forEach(sel => {
       sel.addEventListener("change", () => {
         const tr = tracks.find(x => x.key === sel.getAttribute("data-dof"));
-        if (tr) tr.dof = sel.value;
+        if (tr) { tr.dof = sel.value; lastOsrCmd = ""; requestRender(); }
       });
     });
+  }
+
+  function updateTrackModBadge(tr) {
+    if (!tr) return;
+    const lbl = axisChips.querySelector(`[data-label="${CSS.escape(tr.key)}"]`);
+    if (lbl) lbl.textContent = tr.label + (tr.expAmount !== 0 ? " *" : "");
+  }
+
+  function _lowerBoundAt(actions, targetMs, offsetShift = 0) {
+    let lo = 0, hi = actions.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (actions[mid].at - offsetShift < targetMs) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   }
 
   function syncRangeControlsFromActiveTrack() {
@@ -897,10 +1208,13 @@
       selectionInfoLabel.textContent = "当前选区：未加载轨道";
       return;
     }
-    if (tr.selStartMs !== null && tr.selEndMs !== null && tr.selEndMs > tr.selStartMs) {
+    if (tr.selStartMs !== null && tr.selEndMs !== null && Math.abs(tr.selEndMs - tr.selStartMs) >= 1) {
       const s = Math.min(tr.selStartMs, tr.selEndMs);
       const e = Math.max(tr.selStartMs, tr.selEndMs);
-      const cnt = tr.processedActions.filter(a => a.at >= s && a.at <= e).length;
+      const acts = tr.processedActions;
+      const i0 = _lowerBoundAt(acts, s);
+      const i1 = _lowerBoundAt(acts, e + 0.0001);
+      const cnt = Math.max(0, i1 - i0);
       selectionInfoLabel.textContent = `当前选区 [${tr.label}]：${(s / 1000).toFixed(3)}s ~ ${(e / 1000).toFixed(3)}s（选中 ${cnt} 个点）`;
     } else {
       selectionInfoLabel.textContent = `当前选区 [${tr.label}]：未框选（作用于整条轨道共 ${tr.processedActions.length} 个点）`;
@@ -964,56 +1278,32 @@
     return { actions: out, affectedCount };
   }
 
-  function processAllTracks() {
-    if (!tracks.length) return;
-    const offset = Math.round(Number(offsetInput.value) || 0);
-    const mode = negativeModeSelect.value;
-    const shouldSort = sortCheckbox.checked;
-    const dedupZero = dedupCheckbox.checked;
-
-    let totalBefore = 0, totalAfter = 0;
-    const activeTr = getActiveTrack();
-
+  function _applyTrackResultToData(tr, res) {
+    tr.processedActions = res.actions;
     if (fileMode === "embedded" && rawData) {
-      const nextObj = { ...rawData };
-      for (const tr of tracks) {
-        totalBefore += tr.baseActions.length;
-        const res = processSingleTrack(tr, offset, mode, shouldSort, dedupZero);
-        tr.processedActions = res.actions;
-        totalAfter += res.actions.length;
-
-        if (activeTr && tr.key === activeTr.key) {
-          rangePreviewStat.textContent = `当前轨道改变量：${res.affectedCount} 个动作点`;
+      if (!processedData) processedData = { ...rawData };
+      if (tr.key === "root") {
+        processedData.actions = res.actions;
+      } else if (tr.key.startsWith("axis_")) {
+        const idx = Number(tr.key.split("_")[1]);
+        if (!Array.isArray(processedData.axes)) processedData.axes = rawData.axes.map(a => ({ ...a }));
+        if (processedData.axes[idx]) {
+          processedData.axes[idx] = { ...processedData.axes[idx], actions: res.actions };
         }
-
-        if (tr.key === "root") {
-          nextObj.actions = res.actions;
-        } else if (tr.key.startsWith("axis_")) {
-          const idx = Number(tr.key.split("_")[1]);
-          if (!Array.isArray(nextObj.axes)) nextObj.axes = rawData.axes.map(a => ({ ...a }));
-          if (nextObj.axes[idx]) {
-            nextObj.axes[idx] = { ...nextObj.axes[idx], actions: res.actions };
-          }
-        }
+      } else if (tr.extraKey) {
+        processedData[tr.extraKey] = res.actions;
       }
-      processedData = nextObj;
     } else {
-      for (const tr of tracks) {
-        totalBefore += tr.baseActions.length;
-        const res = processSingleTrack(tr, offset, mode, shouldSort, dedupZero);
-        tr.processedActions = res.actions;
-        tr.processedObj = { ...tr.rawObj, actions: res.actions };
-        totalAfter += res.actions.length;
-
-        if (activeTr && tr.key === activeTr.key) {
-          rangePreviewStat.textContent = `当前轨道改变量：${res.affectedCount} 个动作点`;
-        }
-      }
+      tr.processedObj = { ...tr.rawObj, actions: res.actions };
     }
+  }
 
-    updateSelectionInfo();
-    renderTrackUI();
-
+  function _updateSummaryLine() {
+    let totalBefore = 0, totalAfter = 0;
+    for (const tr of tracks) {
+      totalBefore += tr.baseActions.length;
+      totalAfter += tr.processedActions.length;
+    }
     const baseTrack = tracks.find(t => t.key === baseTrackKey) || tracks[0];
     const afterFirstMove = baseTrack ? findFirstMoveMs(baseTrack.processedActions) : 0;
     summaryLine.textContent =
@@ -1021,7 +1311,74 @@
       `时间基准首个运动：${baseTrack ? baseTrack.firstMoveMs : 0} ms → ${afterFirstMove} ms`;
   }
 
+  function processActiveTrackOnly() {
+    const tr = getActiveTrack();
+    if (!tr) return;
+    const offset = Math.round(Number(offsetInput.value) || 0);
+    const mode = negativeModeSelect.value;
+    const shouldSort = sortCheckbox.checked;
+    const dedupZero = dedupCheckbox.checked;
+    const res = processSingleTrack(tr, offset, mode, shouldSort, dedupZero);
+    _applyTrackResultToData(tr, res);
+    rangePreviewStat.textContent = `当前轨道改变量：${res.affectedCount} 个动作点`;
+    updateSelectionInfo();
+    updateTrackModBadge(tr);
+    _updateSummaryLine();
+    requestRender();
+  }
+
+  function processAllTracks(skipTrackUI = false) {
+    if (!tracks.length) return;
+    const offset = Math.round(Number(offsetInput.value) || 0);
+    const mode = negativeModeSelect.value;
+    const shouldSort = sortCheckbox.checked;
+    const dedupZero = dedupCheckbox.checked;
+    const activeTr = getActiveTrack();
+
+    if (fileMode === "embedded" && rawData) {
+      processedData = { ...rawData };
+    }
+    for (const tr of tracks) {
+      const res = processSingleTrack(tr, offset, mode, shouldSort, dedupZero);
+      _applyTrackResultToData(tr, res);
+      if (activeTr && tr.key === activeTr.key) {
+        rangePreviewStat.textContent = `当前轨道改变量：${res.affectedCount} 个动作点`;
+      }
+    }
+
+    updateSelectionInfo();
+    if (!skipTrackUI) renderTrackUI();
+    else if (activeTr) updateTrackModBadge(activeTr);
+    _updateSummaryLine();
+    requestRender();
+  }
+
+  function scheduleProcess(mode) {
+    if (pendingProcessMode !== "all") pendingProcessMode = mode;
+    if (!pendingProcessRaf) {
+      pendingProcessRaf = requestAnimationFrame(() => {
+        pendingProcessRaf = null;
+        const m = pendingProcessMode;
+        pendingProcessMode = null;
+        if (m === "all") processAllTracks(true);
+        else if (m === "active") processActiveTrackOnly();
+      });
+    }
+  }
+
+  function flushPendingProcess() {
+    if (pendingProcessRaf) {
+      cancelAnimationFrame(pendingProcessRaf);
+      pendingProcessRaf = null;
+    }
+    const m = pendingProcessMode;
+    pendingProcessMode = null;
+    if (m === "all") processAllTracks(true);
+    else if (m === "active") processActiveTrackOnly();
+  }
+
   document.getElementById("commitTrackRangeBtn").addEventListener("click", () => {
+    flushPendingProcess();
     const tr = getActiveTrack();
     if (!tr) return;
     const offset = Math.round(Number(offsetInput.value) || 0);
@@ -1040,7 +1397,7 @@
     tr.selStartMs = null;
     tr.selEndMs = null;
     syncRangeControlsFromActiveTrack();
-    processAllTracks();
+    processActiveTrackOnly();
   });
 
   document.getElementById("resetTrackRangeBtn").addEventListener("click", () => {
@@ -1048,7 +1405,7 @@
     if (!tr) return;
     tr.expAmount = 0;
     syncRangeControlsFromActiveTrack();
-    processAllTracks();
+    processActiveTrackOnly();
   });
 
   document.querySelectorAll("[data-exp-mode]").forEach(pill => {
@@ -1057,7 +1414,7 @@
       if (!tr) return;
       tr.expMode = pill.getAttribute("data-exp-mode");
       syncRangeControlsFromActiveTrack();
-      processAllTracks();
+      processActiveTrackOnly();
     });
   });
 
@@ -1067,7 +1424,7 @@
     tr.calcType = expandCalcType.value;
     tr.expAmount = 0;
     syncRangeControlsFromActiveTrack();
-    processAllTracks();
+    processActiveTrackOnly();
   });
 
   expandAmountSlider.addEventListener("input", () => {
@@ -1075,7 +1432,7 @@
     if (!tr) return;
     tr.expAmount = Number(expandAmountSlider.value) || 0;
     expandAmountInput.value = tr.expAmount;
-    processAllTracks();
+    scheduleProcess("active");
   });
 
   expandAmountInput.addEventListener("input", () => {
@@ -1083,7 +1440,7 @@
     if (!tr) return;
     tr.expAmount = Number(expandAmountInput.value) || 0;
     expandAmountSlider.value = tr.expAmount;
-    processAllTracks();
+    scheduleProcess("active");
   });
 
   function setToolMode(m) {
@@ -1100,7 +1457,7 @@
     if (!tr || !tr.processedActions.length) return;
     tr.selStartMs = tr.processedActions[0].at;
     tr.selEndMs = tr.processedActions[tr.processedActions.length - 1].at;
-    processAllTracks();
+    processActiveTrackOnly();
   });
 
   document.getElementById("clearSelectBtn").addEventListener("click", () => {
@@ -1108,7 +1465,7 @@
     if (!tr) return;
     tr.selStartMs = null;
     tr.selEndMs = null;
-    processAllTracks();
+    processActiveTrackOnly();
   });
 
   function getInterpolatedPos(actions, tMs) {
@@ -1131,6 +1488,7 @@
     isSimDragging = true;
     simLastX = e.clientX;
     simLastY = e.clientY;
+    requestRender();
   });
   window.addEventListener("mousemove", e => {
     if (!isSimDragging) return;
@@ -1138,11 +1496,13 @@
     camPitch = Math.max(-1.3, Math.min(1.3, camPitch + (e.clientY - simLastY) * 0.012));
     simLastX = e.clientX;
     simLastY = e.clientY;
+    requestRender();
   });
   window.addEventListener("mouseup", () => { isSimDragging = false; });
   sim3dCanvas.addEventListener("wheel", e => {
     e.preventDefault();
     camZoom = Math.max(0.55, Math.min(1.8, camZoom * (e.deltaY > 0 ? 0.92 : 1.08)));
+    requestRender();
   }, { passive: false });
 
   document.querySelectorAll("[data-cam]").forEach(btn => {
@@ -1152,8 +1512,12 @@
       else if (v === "front") { camYaw = 0; camPitch = 0.08; }
       else if (v === "side") { camYaw = Math.PI / 2; camPitch = 0.08; }
       else if (v === "top") { camYaw = 0; camPitch = 1.3; }
+      requestRender();
     });
   });
+  soloCheckbox.addEventListener("change", () => requestRender());
+  invertL0Checkbox.addEventListener("change", () => { lastOsrCmd = ""; requestRender(); });
+  showTrailCheckbox.addEventListener("change", () => requestRender());
 
   function transformToCamera(x, y, z) {
     const cy = Math.cos(camYaw), sy = Math.sin(camYaw);
@@ -1221,14 +1585,25 @@
     return `rgba(${Math.round(r * shade)}, ${Math.round(g * shade)}, ${Math.round(b * shade)}, ${alpha})`;
   }
 
-  function render3DMotion(dofValues) {
-    const rect = sim3dCanvas.parentElement.getBoundingClientRect();
+  function syncSimCanvasSize() {
+    const p = sim3dCanvas.parentElement;
+    if (!p) return;
+    const rect = p.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
     const dpr = window.devicePixelRatio || 1;
-    if (sim3dCanvas.width !== Math.round(rect.width * dpr) || sim3dCanvas.height !== Math.round(rect.height * dpr)) {
-      sim3dCanvas.width = Math.round(rect.width * dpr);
-      sim3dCanvas.height = Math.round(rect.height * dpr);
+    const nw = Math.round(rect.width * dpr);
+    const nh = Math.round(rect.height * dpr);
+    if (sim3dCanvas.width !== nw || sim3dCanvas.height !== nh) {
+      sim3dCanvas.width = nw;
+      sim3dCanvas.height = nh;
     }
+  }
+
+  function render3DMotion(dofValues) {
+    if (!sim3dCanvas.width || !sim3dCanvas.height) syncSimCanvasSize();
+    const dpr = window.devicePixelRatio || 1;
     const w = sim3dCanvas.width, h = sim3dCanvas.height;
+    if (!w || !h) return;
     sCtx.clearRect(0, 0, w, h);
 
     const nL0 = ((invertL0Checkbox.checked ? 100 - dofValues.L0 : dofValues.L0) - 50) / 50;
@@ -1480,29 +1855,105 @@
   }
 
   // ================= 波形图绘制与框选交互 =================
-  function resizeWaveCanvas() {
-    const rect = waveCanvas.parentElement.getBoundingClientRect();
+  function syncWaveCanvasSize() {
+    const p = waveCanvas.parentElement;
+    if (!p) return;
+    const rect = p.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
     const dpr = window.devicePixelRatio || 1;
-    if (waveCanvas.width !== Math.round(rect.width * dpr) || waveCanvas.height !== Math.round(rect.height * dpr)) {
-      waveCanvas.width = Math.round(rect.width * dpr);
-      waveCanvas.height = Math.round(rect.height * dpr);
+    const nw = Math.round(rect.width * dpr);
+    const nh = Math.round(rect.height * dpr);
+    if (waveCanvas.width !== nw || waveCanvas.height !== nh) {
+      waveCanvas.width = nw;
+      waveCanvas.height = nh;
+      requestRender();
+    }
+  }
+  if (typeof ResizeObserver !== "undefined") {
+    const _canvasRO = new ResizeObserver(() => {
+      syncWaveCanvasSize();
+      if (simRenderStyle !== "solid" || simOsrEmuFailed) syncSimCanvasSize();
+      requestRender();
+    });
+    if (waveCanvas.parentElement) _canvasRO.observe(waveCanvas.parentElement);
+    if (sim3dCanvas.parentElement) _canvasRO.observe(sim3dCanvas.parentElement);
+  }
+  window.addEventListener("resize", () => {
+    syncWaveCanvasSize();
+    if (simRenderStyle !== "solid" || simOsrEmuFailed) syncSimCanvasSize();
+    requestRender();
+  });
+
+  function startRenderLoop() {
+    if (!renderRafId && editorVisible && !document.hidden) {
+      renderRafId = requestAnimationFrame(renderLoop);
+    }
+  }
+  function requestRender() {
+    renderDirty = true;
+    startRenderLoop();
+  }
+  function stopRenderLoop() {
+    if (renderRafId) {
+      cancelAnimationFrame(renderRafId);
+      renderRafId = null;
     }
   }
 
-  function renderLoop() {
-    resizeWaveCanvas();
+  window.addEventListener("message", e => {
+    const msg = e.data;
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "editor-visibility") {
+      editorVisible = !!msg.visible;
+      if (!editorVisible) {
+        try { mediaPlayer.pause(); } catch {}
+        stopRenderLoop();
+      } else {
+        syncWaveCanvasSize();
+        requestRender();
+        if (simRenderStyle === "solid" && !simOsrEmuFailed) {
+          setTimeout(() => { try { window.dispatchEvent(new Event("resize")); } catch {} }, 60);
+        }
+      }
+    } else if (msg.type === "editor-toggle-play") {
+      toggleMediaPlay();
+    } else if (msg.type === "editor-scrub-start") {
+      startKeyScrub(msg.dir, !!msg.shift, !!msg.alt);
+    } else if (msg.type === "editor-scrub-stop") {
+      stopKeyScrub(msg.dir);
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      try { mediaPlayer.pause(); } catch {}
+      stopRenderLoop();
+    } else {
+      requestRender();
+    }
+  });
+
+  function renderLoop(now) {
+    renderRafId = null;
+    if (!editorVisible || document.hidden) return;
+    const isPlaying = !mediaPlayer.paused && !mediaPlayer.ended;
+    const keepAnimating = isPlaying || isDragging || isSimDragging || scrubDir !== 0;
+    if (!renderDirty && !keepAnimating) return;
+    renderDirty = false;
+
+    if (!waveCanvas.width || !waveCanvas.height) syncWaveCanvasSize();
     const dpr = window.devicePixelRatio || 1;
     const w = waveCanvas.width, h = waveCanvas.height;
+    if (!w || !h) return;
     const padTop = 18 * dpr, padBottom = 24 * dpr;
     const plotH = h - padTop - padBottom;
 
-    if (!mediaPlayer.paused && !isDragging) {
+    if (isPlaying && !isDragging) {
       playheadMs = mediaPlayer.currentTime * 1000;
       if (playheadMs > viewStartMs + viewDurationMs * 0.85 || playheadMs < viewStartMs) {
         viewStartMs = Math.max(0, playheadMs - viewDurationMs * 0.2);
       }
     }
-    updatePlaybackQualityStats();
+    if (isPlaying) updatePlaybackQualityStats(now || performance.now());
 
     const dofValues = { L0: 50, L1: 50, L2: 50, R0: 50, R1: 50, R2: 50 };
     for (const tr of tracks) {
@@ -1510,13 +1961,24 @@
         dofValues[tr.dof] = getInterpolatedPos(tr.processedActions, playheadMs);
       }
     }
-    for (const k of Object.keys(dofValues)) {
-      const el = document.getElementById(`val-${k}`);
-      if (el) el.textContent = Math.round(dofValues[k]);
+    for (const k of DOF_KEYS) {
+      const txt = String(Math.round(dofValues[k]));
+      if (txt !== lastDofText[k]) {
+        lastDofText[k] = txt;
+        if (DOF_VAL_ELS[k]) DOF_VAL_ELS[k].textContent = txt;
+      }
     }
-    render3DMotion(dofValues);
+    if (simRenderStyle === "solid" && !simOsrEmuFailed) {
+      writeSimOsr6(dofValues);
+    } else {
+      render3DMotion(dofValues);
+    }
 
-    cursorTimeLabel.textContent = `${(playheadMs / 1000).toFixed(3)} s (${Math.round(playheadMs)} ms)`;
+    const cTxt = `${(playheadMs / 1000).toFixed(3)} s (${Math.round(playheadMs)} ms)`;
+    if (cTxt !== lastCursorText) {
+      lastCursorText = cTxt;
+      cursorTimeLabel.textContent = cTxt;
+    }
 
     wCtx.clearRect(0, 0, w, h);
     const timeToX = t => ((t - viewStartMs) / viewDurationMs) * w;
@@ -1559,11 +2021,17 @@
     const firstTick = Math.floor(viewStartMs / gridStep) * gridStep;
     wCtx.strokeStyle = "#1e293b";
     wCtx.lineWidth = 1 * dpr;
+    wCtx.fillStyle = "#64748b";
+    wCtx.beginPath();
     for (let t = firstTick; t <= viewStartMs + viewDurationMs; t += gridStep) {
       if (t < 0) continue;
       const x = timeToX(t);
-      wCtx.beginPath(); wCtx.moveTo(x, padTop); wCtx.lineTo(x, h - padBottom); wCtx.stroke();
-      wCtx.fillStyle = "#64748b";
+      wCtx.moveTo(x, padTop); wCtx.lineTo(x, h - padBottom);
+    }
+    wCtx.stroke();
+    for (let t = firstTick; t <= viewStartMs + viewDurationMs; t += gridStep) {
+      if (t < 0) continue;
+      const x = timeToX(t);
       wCtx.fillText(`${(t / 1000).toFixed(gridStep < 1000 ? 1 : 0)}s`, x + 3 * dpr, h - 7 * dpr);
     }
 
@@ -1584,20 +2052,21 @@
 
     function drawSeries(actions, color, lw, dashed, offsetShift = 0) {
       if (!actions || !actions.length) return;
+      const startI = Math.max(0, _lowerBoundAt(actions, viewStartMs - 5000, offsetShift) - 1);
+      const endMs = viewStartMs + viewDurationMs + 5000;
       wCtx.save();
       wCtx.strokeStyle = color;
       wCtx.lineWidth = lw * dpr;
       if (dashed) wCtx.setLineDash([4 * dpr, 4 * dpr]);
       wCtx.beginPath();
       let started = false;
-      for (let i = 0; i < actions.length; i++) {
+      for (let i = startI; i < actions.length; i++) {
         const a = actions[i];
         const t = a.at - offsetShift;
-        if (t < viewStartMs - 5000 && i + 1 < actions.length && (actions[i + 1].at - offsetShift) < viewStartMs - 5000) continue;
-        if (t > viewStartMs + viewDurationMs + 5000 && started) break;
         const x = timeToX(t), y = posToY(a.pos);
         if (!started) { wCtx.moveTo(x, y); started = true; }
         else wCtx.lineTo(x, y);
+        if (t > endMs) break;
       }
       wCtx.stroke();
       wCtx.restore();
@@ -1618,16 +2087,38 @@
       wCtx.restore();
 
       if (isEditing && viewDurationMs <= 45000) {
+        const acts = tr.processedActions;
         const hasSel = tr.selStartMs !== null && tr.selEndMs !== null && Math.abs(tr.selEndMs - tr.selStartMs) >= 1;
         const sMin = hasSel ? Math.min(tr.selStartMs, tr.selEndMs) : -Infinity;
         const sMax = hasSel ? Math.max(tr.selStartMs, tr.selEndMs) : Infinity;
+        const vEnd = viewStartMs + viewDurationMs;
+        const iStart = _lowerBoundAt(acts, viewStartMs);
+        const rNorm = 2.3 * dpr;
+        const rSel = 3.8 * dpr;
 
-        for (const a of tr.processedActions) {
-          if (a.at < viewStartMs || a.at > viewStartMs + viewDurationMs) continue;
-          const inSel = hasSel && a.at >= sMin && a.at <= sMax;
-          wCtx.fillStyle = inSel ? "#fbbf24" : tr.color;
+        wCtx.fillStyle = tr.color;
+        wCtx.beginPath();
+        for (let i = iStart; i < acts.length; i++) {
+          const a = acts[i];
+          if (a.at > vEnd) break;
+          if (hasSel && a.at >= sMin && a.at <= sMax) continue;
+          const x = timeToX(a.at), y = posToY(a.pos);
+          wCtx.moveTo(x + rNorm, y);
+          wCtx.arc(x, y, rNorm, 0, Math.PI * 2);
+        }
+        wCtx.fill();
+
+        if (hasSel) {
+          wCtx.fillStyle = "#fbbf24";
           wCtx.beginPath();
-          wCtx.arc(timeToX(a.at), posToY(a.pos), (inSel ? 3.8 : 2.3) * dpr, 0, Math.PI * 2);
+          for (let i = iStart; i < acts.length; i++) {
+            const a = acts[i];
+            if (a.at > vEnd) break;
+            if (a.at < sMin || a.at > sMax) continue;
+            const x = timeToX(a.at), y = posToY(a.pos);
+            wCtx.moveTo(x + rSel, y);
+            wCtx.arc(x, y, rSel, 0, Math.PI * 2);
+          }
           wCtx.fill();
         }
       }
@@ -1640,9 +2131,12 @@
       wCtx.beginPath(); wCtx.moveTo(px, 0); wCtx.lineTo(px, h - padBottom); wCtx.stroke();
     }
 
-    requestAnimationFrame(renderLoop);
+    if ((keepAnimating || renderDirty) && editorVisible && !document.hidden) {
+      renderRafId = requestAnimationFrame(renderLoop);
+    }
   }
-  requestAnimationFrame(renderLoop);
+  syncWaveCanvasSize();
+  requestRender();
 
   waveCanvas.addEventListener("wheel", e => {
     e.preventDefault();
@@ -1651,7 +2145,170 @@
     const anchor = viewStartMs + ratio * viewDurationMs;
     viewDurationMs = Math.max(1000, Math.min(maxTimelineMs, viewDurationMs * (e.deltaY > 0 ? 1.25 : 0.8)));
     viewStartMs = Math.max(0, anchor - ratio * viewDurationMs);
+    requestRender();
   }, { passive: false });
+
+  let waveHovered = false;
+  let ctrlQuickSelect = false;
+
+  function _syncWaveModeVisual() {
+    const effective = (ctrlQuickSelect && waveHovered) ? "select" : toolMode;
+    modePanBtn.classList.toggle("active", effective === "pan");
+    modeSelectBtn.classList.toggle("active", effective === "select");
+    waveCanvas.style.cursor = effective === "select" ? "text" : "crosshair";
+  }
+
+  waveCanvas.addEventListener("mouseenter", e => {
+    waveHovered = true;
+    ctrlQuickSelect = !!e.ctrlKey;
+    _syncWaveModeVisual();
+  });
+  waveCanvas.addEventListener("mouseleave", () => {
+    waveHovered = false;
+    ctrlQuickSelect = false;
+    _syncWaveModeVisual();
+  });
+
+  function toggleMediaPlay() {
+    const hasSrc = !!(mediaPlayer.currentSrc || mediaPlayer.getAttribute("src"));
+    if (!hasSrc) return;
+    if (mediaPlayer.paused || mediaPlayer.ended) mediaPlayer.play().catch(() => {});
+    else mediaPlayer.pause();
+  }
+
+  function _isEditableEl(el) {
+    if (!el) return false;
+    const tag = el.tagName;
+    if (tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable) return true;
+    if (tag === "INPUT") {
+      const t = (el.type || "text").toLowerCase();
+      return !["button", "submit", "reset", "checkbox", "radio", "range"].includes(t);
+    }
+    return false;
+  }
+
+  let currentPlaybackRate = 1.0;
+  function setPlaybackRate(rate) {
+    const r = Math.max(0.25, Math.min(1.0, Number(rate) || 1.0));
+    currentPlaybackRate = r;
+    try { mediaPlayer.playbackRate = r; } catch {}
+    document.querySelectorAll(".speed-btn").forEach(btn => {
+      btn.classList.toggle("active", Math.abs(Number(btn.dataset.speed) - r) < 1e-3);
+    });
+  }
+  document.querySelectorAll(".speed-btn").forEach(btn => {
+    btn.addEventListener("click", () => setPlaybackRate(btn.dataset.speed));
+  });
+
+  // 键盘平滑移动视频（方向键 ←/→ 及数字小键盘 4/6）
+  let scrubDir = 0;
+  let scrubShift = false;
+  let scrubAlt = false;
+  let scrubStartAt = 0;
+  let scrubLastAt = 0;
+  let scrubRafId = null;
+  let scrubWasPlaying = false;
+
+  function _maxMediaMs() {
+    if (isFinite(mediaPlayer.duration) && mediaPlayer.duration > 0) return mediaPlayer.duration * 1000;
+    return maxTimelineMs;
+  }
+  function _applyScrubTime(ms, forceSeek) {
+    const maxMs = _maxMediaMs();
+    playheadMs = Math.max(0, Math.min(maxMs, ms));
+    if (playheadMs > viewStartMs + viewDurationMs * 0.88) {
+      viewStartMs = Math.max(0, playheadMs - viewDurationMs * 0.88);
+    } else if (playheadMs < viewStartMs + viewDurationMs * 0.12) {
+      viewStartMs = Math.max(0, playheadMs - viewDurationMs * 0.12);
+    }
+    const hasSrc = !!(mediaPlayer.currentSrc || mediaPlayer.getAttribute("src"));
+    if (hasSrc && (forceSeek || !mediaPlayer.seeking)) {
+      try { mediaPlayer.currentTime = playheadMs / 1000; } catch {}
+    }
+    updateMediaHud();
+    requestRender();
+  }
+  function _scrubTick(now) {
+    if (!scrubDir) { scrubRafId = null; return; }
+    const heldMs = now - scrubStartAt;
+    const dtSec = Math.min((now - scrubLastAt) / 1000, 0.08);
+    scrubLastAt = now;
+    if (heldMs >= 130) {
+      // 平滑加速：默认 1.0s/s 渐增到 3.2s/s；按 Alt 精细 0.4s/s；按 Shift 快速 5.0s/s
+      const ramp = Math.min(1, (heldMs - 130) / 1200);
+      const speedMsPerSec = scrubShift ? 5000 : (scrubAlt ? 400 : (1000 + ramp * 2200));
+      _applyScrubTime(playheadMs + scrubDir * speedMsPerSec * dtSec, false);
+    }
+    scrubRafId = requestAnimationFrame(_scrubTick);
+  }
+  function startKeyScrub(dir, shift, alt) {
+    if (!dir) return;
+    scrubShift = !!shift;
+    scrubAlt = !!alt;
+    if (scrubDir === dir) return;
+    scrubDir = dir;
+    scrubStartAt = performance.now();
+    scrubLastAt = scrubStartAt;
+    const hasSrc = !!(mediaPlayer.currentSrc || mediaPlayer.getAttribute("src"));
+    scrubWasPlaying = hasSrc && !mediaPlayer.paused && !mediaPlayer.ended;
+    if (scrubWasPlaying) {
+      try { mediaPlayer.pause(); } catch {}
+    }
+    // 短按即刻精调一步（默认 80ms，Shift 500ms，Alt 33ms≈1帧）
+    const tapStep = scrubShift ? 500 : (scrubAlt ? 33 : 80);
+    _applyScrubTime(playheadMs + dir * tapStep, true);
+    if (!scrubRafId) scrubRafId = requestAnimationFrame(_scrubTick);
+  }
+  function stopKeyScrub(dir) {
+    if (!scrubDir || (dir && scrubDir !== dir)) return;
+    scrubDir = 0;
+    if (scrubRafId) { cancelAnimationFrame(scrubRafId); scrubRafId = null; }
+    _applyScrubTime(playheadMs, true);
+    if (scrubWasPlaying) {
+      scrubWasPlaying = false;
+      try { mediaPlayer.play().catch(() => {}); } catch {}
+    }
+  }
+  function _scrubDirFromEvent(e) {
+    if (e.code === "ArrowLeft" || e.code === "Numpad4" || e.key === "ArrowLeft") return -1;
+    if (e.code === "ArrowRight" || e.code === "Numpad6" || e.key === "ArrowRight") return 1;
+    return 0;
+  }
+
+  window.addEventListener("keydown", e => {
+    if (e.key === "Control" && waveHovered) {
+      ctrlQuickSelect = true;
+      _syncWaveModeVisual();
+      return;
+    }
+    if ((e.code === "Space" || e.key === " ") && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      if (_isEditableEl(document.activeElement)) return;
+      const hasSrc = !!(mediaPlayer.currentSrc || mediaPlayer.getAttribute("src"));
+      if (!hasSrc) return;
+      e.preventDefault();
+      toggleMediaPlay();
+      return;
+    }
+    const dir = _scrubDirFromEvent(e);
+    if (dir && !e.ctrlKey && !e.metaKey) {
+      if (_isEditableEl(document.activeElement)) return;
+      e.preventDefault();
+      if (!e.repeat) startKeyScrub(dir, e.shiftKey, e.altKey);
+    }
+  });
+  window.addEventListener("keyup", e => {
+    if (e.key === "Control") {
+      ctrlQuickSelect = false;
+      _syncWaveModeVisual();
+    }
+    const dir = _scrubDirFromEvent(e);
+    if (dir) stopKeyScrub(dir);
+  });
+  window.addEventListener("blur", () => {
+    ctrlQuickSelect = false;
+    _syncWaveModeVisual();
+    stopKeyScrub(0);
+  });
 
   waveCanvas.addEventListener("mousedown", e => {
     const rect = waveCanvas.getBoundingClientRect();
@@ -1687,7 +2344,7 @@
 
     if (e.shiftKey) {
       dragAction = "shift";
-    } else if (toolMode === "select" || e.altKey) {
+    } else if (toolMode === "select" || e.ctrlKey || e.altKey) {
       dragAction = "select";
       dragAnchorTimeMs = Math.max(0, Math.round(clickTimeMs));
       if (activeTr) {
@@ -1712,20 +2369,21 @@
     if (dragAction === "select" && activeTr) {
       activeTr.selStartMs = dragAnchorTimeMs;
       activeTr.selEndMs = curTimeMs;
-      processAllTracks();
+      scheduleProcess("active");
     } else if (dragAction === "resizeLeft" && activeTr) {
       activeTr.selStartMs = curTimeMs;
-      processAllTracks();
+      scheduleProcess("active");
     } else if (dragAction === "resizeRight" && activeTr) {
       activeTr.selEndMs = curTimeMs;
-      processAllTracks();
+      scheduleProcess("active");
     } else if (dragAction === "shift") {
       const deltaMs = (dx / rect.width) * viewDurationMs;
       offsetInput.value = Math.round(dragStartOffsetMs - deltaMs);
-      processAllTracks();
+      scheduleProcess("all");
     } else if (dragAction === "pan") {
       const deltaMs = (dx / rect.width) * viewDurationMs;
       viewStartMs = Math.max(0, dragStartViewMs - deltaMs);
+      requestRender();
     }
   });
 
@@ -1736,38 +2394,100 @@
       if (dragAction === "select" && activeTr) {
         activeTr.selStartMs = null;
         activeTr.selEndMs = null;
-        processAllTracks();
+        processActiveTrackOnly();
       } else if (dragAction === "pan") {
         const rect = waveCanvas.getBoundingClientRect();
         const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
         playheadMs = Math.max(0, viewStartMs + ratio * viewDurationMs);
         if (mediaPlayer.src) mediaPlayer.currentTime = playheadMs / 1000;
+        requestRender();
       }
+    } else {
+      flushPendingProcess();
     }
     isDragging = false;
+    requestRender();
   });
 
-  mediaPlayer.addEventListener("timeupdate", () => { playheadMs = mediaPlayer.currentTime * 1000; });
-  mediaPlayer.addEventListener("seeked", () => { playheadMs = mediaPlayer.currentTime * 1000; });
+  const mediaStage = document.getElementById("mediaStage");
+  const mediaTimePill = document.getElementById("mediaTimePill");
+  let mediaHovered = false;
+
+  function _fmtVidTime(sec) {
+    if (!isFinite(sec) || sec < 0) return "00:00";
+    const total = Math.floor(sec);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const mm = String(m).padStart(2, "0");
+    const ss = String(s).padStart(2, "0");
+    return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+  }
+  function updateMediaHud() {
+    const hasSrc = !!(mediaPlayer.currentSrc || mediaPlayer.getAttribute("src"));
+    const dur = mediaPlayer.duration;
+    const isFs = document.fullscreenElement === mediaPlayer;
+    if (isFs || mediaHovered) {
+      mediaPlayer.controls = true;
+      mediaTimePill.classList.remove("show");
+    } else {
+      mediaPlayer.controls = false;
+      if (hasSrc && (isFinite(dur) || mediaPlayer.readyState >= 1)) {
+        mediaTimePill.textContent = `${_fmtVidTime(mediaPlayer.currentTime)} / ${_fmtVidTime(dur)}`;
+        mediaTimePill.classList.add("show");
+      } else {
+        mediaTimePill.classList.remove("show");
+      }
+    }
+  }
+  if (mediaStage) {
+    mediaStage.addEventListener("mouseenter", () => { mediaHovered = true; updateMediaHud(); });
+    mediaStage.addEventListener("mouseleave", () => { mediaHovered = false; updateMediaHud(); });
+  }
+  document.addEventListener("fullscreenchange", updateMediaHud);
+
+  mediaPlayer.addEventListener("loadedmetadata", () => {
+    try { mediaPlayer.playbackRate = currentPlaybackRate; } catch {}
+    updateMediaDiagnostics();
+    if (isFinite(mediaPlayer.duration)) {
+      maxTimelineMs = Math.max(maxTimelineMs, mediaPlayer.duration * 1000 + 2000);
+    }
+    updateMediaHud();
+    requestRender();
+  });
+  mediaPlayer.addEventListener("play", () => {
+    try { mediaPlayer.playbackRate = currentPlaybackRate; } catch {}
+    requestRender();
+  });
+  mediaPlayer.addEventListener("pause", () => {
+    updatePlaybackQualityStats(performance.now());
+    requestRender();
+  });
+  mediaPlayer.addEventListener("timeupdate", () => { playheadMs = mediaPlayer.currentTime * 1000; updateMediaHud(); requestRender(); });
+  mediaPlayer.addEventListener("seeked", () => { playheadMs = mediaPlayer.currentTime * 1000; updateMediaHud(); requestRender(); });
+  mediaPlayer.addEventListener("emptied", () => { updateMediaHud(); requestRender(); });
 
   document.getElementById("zoomInBtn").addEventListener("click", () => {
     const c = viewStartMs + viewDurationMs / 2;
     viewDurationMs = Math.max(1000, viewDurationMs * 0.65);
     viewStartMs = Math.max(0, c - viewDurationMs / 2);
+    requestRender();
   });
   document.getElementById("zoomOutBtn").addEventListener("click", () => {
     const c = viewStartMs + viewDurationMs / 2;
     viewDurationMs = Math.min(maxTimelineMs, viewDurationMs * 1.5);
     viewStartMs = Math.max(0, c - viewDurationMs / 2);
+    requestRender();
   });
   document.getElementById("resetViewBtn").addEventListener("click", () => {
     viewStartMs = 0; viewDurationMs = 20000;
+    requestRender();
   });
 
   document.querySelectorAll("[data-nudge]").forEach(btn => {
     btn.addEventListener("click", () => {
       offsetInput.value = Math.round((Number(offsetInput.value) || 0) + Number(btn.getAttribute("data-nudge")));
-      processAllTracks();
+      processAllTracks(true);
     });
   });
 
@@ -1775,12 +2495,12 @@
     const baseTrack = tracks.find(t => t.key === baseTrackKey) || tracks[0];
     if (!baseTrack) return;
     offsetInput.value = Math.round(baseTrack.firstMoveMs - playheadMs);
-    processAllTracks();
+    processAllTracks(true);
   });
 
   [offsetInput, negativeModeSelect, sortCheckbox, dedupCheckbox].forEach(el => {
-    el.addEventListener("input", processAllTracks);
-    el.addEventListener("change", processAllTracks);
+    el.addEventListener("input", () => scheduleProcess("all"));
+    el.addEventListener("change", () => processAllTracks(true));
   });
 
   function triggerDownload(obj, fileName) {
@@ -1793,105 +2513,338 @@
     URL.revokeObjectURL(url);
   }
 
+  function _stripFunscriptExt(name) {
+    return String(name || "").trim().replace(/(\.funscript)+$/i, "");
+  }
   function _cleanName(name, fallback) {
-    let n = String(name || "").trim();
-    if (!n) n = fallback || "output.funscript";
-    if (!/\.(funscript|json)$/i.test(n)) n += ".funscript";
-    return n;
+    let base = _stripFunscriptExt(name);
+    if (!base) base = _stripFunscriptExt(fallback) || "output";
+    return base + ".funscript";
   }
   function _baseName(p) {
     const s = String(p || "").replace(/\\/g, "/").split("/").pop() || "";
     return s;
   }
-  async function _saveViaServer(text, filename) {
+  async function _saveViaServer(text, filename, objForFallback) {
     try {
+      const payload = { text, filename };
+      if (defaultSaveDir) payload.directory = defaultSaveDir;
       const r = await fetch("/api/funscript/save", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, filename })
+        body: JSON.stringify(payload)
       });
       const d = await r.json();
-      if (!d.ok) { if ((d.error || "") !== "已取消") alert(d.error || "保存失败"); return; }
+      if (!d.ok) {
+        if ((d.error || "").includes("浏览器模式") && objForFallback) {
+          triggerDownload(objForFallback, filename);
+          return;
+        }
+        if ((d.error || "") !== "已取消") alert(d.error || "保存失败");
+        return;
+      }
       alert("已保存：\n" + d.path);
     } catch (e) { alert("保存失败：" + e.message); }
   }
   async function _saveFolderViaServer(files) {
     try {
+      const payload = { files };
+      if (defaultSaveDir) payload.directory = defaultSaveDir;
       const r = await fetch("/api/funscript/save_folder", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ files })
+        body: JSON.stringify(payload)
       });
       const d = await r.json();
-      if (!d.ok) { if ((d.error || "") !== "已取消") alert(d.error || "保存失败"); return; }
+      if (!d.ok) {
+        if ((d.error || "").includes("浏览器模式")) {
+          files.forEach(f => {
+            try { triggerDownload(JSON.parse(f.text), f.filename); } catch {}
+          });
+          return;
+        }
+        if ((d.error || "") !== "已取消") alert(d.error || "保存失败");
+        return;
+      }
       alert("已保存 " + d.files.length + " 个文件到：\n" + d.folder);
     } catch (e) { alert("保存失败：" + e.message); }
   }
   downloadBtn.addEventListener("click", () => {
+    flushPendingProcess();
     const nameEl = document.getElementById("exportName");
-    const custom = (nameEl && nameEl.value.trim()) || "";
+    const custom = _stripFunscriptExt(nameEl ? nameEl.value : "");
     if (fileMode === "embedded" && processedData) {
-      const extIdx = originalFilename.lastIndexOf(".");
-      const stem = extIdx > 0 ? originalFilename.slice(0, extIdx) : originalFilename;
-      const ext = extIdx > 0 ? originalFilename.slice(extIdx) : ".funscript";
-      const fileName = _cleanName(custom, stem + ext);
-      _saveViaServer(JSON.stringify(processedData), fileName);
+      const fileName = _cleanName(custom, originalFilename);
+      _saveViaServer(JSON.stringify(processedData), fileName, processedData);
     } else if (fileMode === "multi") {
-      const files = tracks.filter(tr => tr.processedObj).map(tr => ({
-        filename: _cleanName(custom && tracks.length === 1 ? custom : _baseName(tr.fileName)),
-        text: JSON.stringify(tr.processedObj)
-      }));
+      const used = new Set();
+      const files = tracks.filter(tr => tr.processedObj).map(tr => {
+        let targetName;
+        if (custom) {
+          if (tracks.length === 1) {
+            targetName = _cleanName(custom, _baseName(tr.fileName));
+          } else if (multiBaseStem) {
+            targetName = _cleanName(custom + (tr.axisSuffix || ""), _baseName(tr.fileName));
+          } else {
+            const origStem = _stripFunscriptExt(_baseName(tr.fileName));
+            const dot = origStem.lastIndexOf(".");
+            const suf = (dot > 0 && guessDof(origStem.slice(dot + 1)) !== "NONE") ? origStem.slice(dot) : "";
+            targetName = _cleanName(custom + suf, _baseName(tr.fileName));
+          }
+        } else {
+          targetName = _cleanName("", _baseName(tr.fileName));
+        }
+        if (used.has(targetName.toLowerCase())) {
+          const base = _stripFunscriptExt(targetName);
+          let n = 2;
+          while (used.has(`${base}_${n}.funscript`.toLowerCase())) n++;
+          targetName = `${base}_${n}.funscript`;
+        }
+        used.add(targetName.toLowerCase());
+        return {
+          filename: targetName,
+          text: JSON.stringify(tr.processedObj),
+          obj: tr.processedObj
+        };
+      });
       if (!files.length) { alert("没有可导出的轨道"); return; }
-      if (files.length === 1) _saveViaServer(files[0].text, files[0].filename);
-      else _saveFolderViaServer(files);
+      if (files.length === 1) _saveViaServer(files[0].text, files[0].filename, files[0].obj);
+      else _saveFolderViaServer(files.map(({ filename, text }) => ({ filename, text })));
     }
   });
 
+  function _collectWritebackFiles() {
+    if (fileMode === "embedded" && processedData) {
+      const fname = originalFilename || ((linkedVideoStem || "output") + ".funscript");
+      return [{ filename: _cleanName("", _baseName(fname)), text: JSON.stringify(processedData) }];
+    }
+    if (fileMode === "multi") {
+      return tracks.filter(tr => tr.processedObj).map(tr => ({
+        filename: _cleanName("", _baseName(tr.fileName)),
+        text: JSON.stringify(tr.processedObj)
+      }));
+    }
+    return [];
+  }
+
+  function _buildAutoNote() {
+    const userNote = (writebackNoteInput && writebackNoteInput.value.trim()) || "";
+    if (userNote) return userNote;
+    const parts = [];
+    const off = Math.round(Number(offsetInput.value) || 0);
+    if (off !== 0) parts.push(`时间前移 ${off > 0 ? "+" : ""}${off}ms`);
+    const modTracks = tracks.filter(t => t.expAmount !== 0).map(t => `${t.label.split(" ")[0]}(${t.expAmount > 0 ? "+" : ""}${t.expAmount})`);
+    if (modTracks.length) parts.push("范围扩展 " + modTracks.join("/"));
+    parts.push(`${tracks.length} 轨`);
+    return parts.join(" · ");
+  }
+
+  function _notifyParentUpdated(vid) {
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: "funscript-updated", videoId: vid }, "*");
+      }
+    } catch {}
+  }
+
+  function renderHistoryData(hist) {
+    if (!hist || !historyList) return;
+    const rows = [];
+    if (hist.source_backup) {
+      const sb = hist.source_backup;
+      const fdesc = (sb.files || []).map(f => `${escHtml(f.filename)} (${f.actions}点)`).join(" · ");
+      rows.push(`
+        <div class="history-item ${sb.is_current ? "current" : ""}">
+          <div class="history-meta">
+            <div>
+              <span class="htag source">原始源备份</span>
+              ${sb.is_current ? '<span class="htag cur">当前生效</span>' : ""}
+              <strong>最初备份的只读源脚本</strong>
+            </div>
+            <div class="history-files">${fdesc || "-"}</div>
+          </div>
+          <div>
+            ${sb.is_current
+              ? '<button type="button" class="ghost" disabled style="padding:4px 10px;font-size:0.76rem;">当前版本</button>'
+              : '<button type="button" class="ghost" data-rb="__source__" style="padding:4px 10px;font-size:0.76rem;">恢复原备份</button>'}
+          </div>
+        </div>
+      `);
+    }
+    const kindLabel = { backup: ["backup", "写前旧脚本"], save: ["save", "编辑写回"], rollback: ["rollback", "回滚记录"] };
+    (hist.revisions || []).forEach(rev => {
+      const kl = kindLabel[rev.kind] || ["", rev.kind];
+      const fdesc = (rev.files || []).map(f => `${escHtml(f.filename)} (${f.actions}点)`).join(" · ");
+      rows.push(`
+        <div class="history-item ${rev.is_current ? "current" : ""}">
+          <div class="history-meta">
+            <div>
+              <span class="htag ${kl[0]}">${kl[1]}</span>
+              ${rev.is_current ? '<span class="htag cur">当前生效</span>' : ""}
+              <strong>${escHtml(rev.note || rev.id)}</strong>
+              <span style="color:var(--muted); margin-left:6px; font-size:0.74rem;">${escHtml(rev.created_at || "")}</span>
+            </div>
+            <div class="history-files">${fdesc || "-"}</div>
+          </div>
+          <div>
+            ${rev.is_current
+              ? '<button type="button" class="ghost" disabled style="padding:4px 10px;font-size:0.76rem;">当前版本</button>'
+              : `<button type="button" class="ghost" data-rb="${escHtml(rev.id)}" style="padding:4px 10px;font-size:0.76rem;">回滚到此版</button>`}
+          </div>
+        </div>
+      `);
+    });
+    historyList.innerHTML = rows.length
+      ? rows.join("")
+      : '<div style="color:var(--muted); font-size:0.8rem; padding:6px 2px;">暂无历史记录。首次点击「直接写回脚本」时会自动备份旧脚本并生成版本记录。</div>';
+    historyList.querySelectorAll("[data-rb]").forEach(btn => {
+      btn.addEventListener("click", () => performRollback(btn.getAttribute("data-rb"), btn));
+    });
+  }
+
+  async function refreshHistory() {
+    if (linkedVideoId == null) return;
+    try {
+      const r = await fetch(`/api/funscript/${linkedVideoId}/history`);
+      const d = await r.json();
+      if (d && d.ok) renderHistoryData(d);
+      else historyList.innerHTML = `<div style="color:var(--muted);font-size:0.8rem;">${escHtml((d && d.error) || "加载历史失败")}</div>`;
+    } catch (e) {
+      historyList.innerHTML = `<div style="color:var(--muted);font-size:0.8rem;">加载历史失败：${escHtml(e.message)}</div>`;
+    }
+  }
+
+  async function reloadLinkedScriptsOnly(vid) {
+    const r = await fetch(`/api/funscript/${vid}/files`);
+    const d = await r.json();
+    if (!d || !d.ok) return d;
+    offsetInput.value = 0;
+    const rawFiles = Array.isArray(d.files) ? d.files : [];
+    if (rawFiles.length) {
+      const dt = new DataTransfer();
+      for (const f of rawFiles) {
+        dt.items.add(new File([f.text], f.filename, { type: "application/json" }));
+      }
+      scriptInput.files = dt.files;
+      scriptInput.dispatchEvent(new Event("change"));
+    } else {
+      scriptInfo.textContent = "该视频暂无关联脚本，可点击或拖拽 .funscript 至此手动加载";
+      const nameEl = document.getElementById("exportName");
+      if (nameEl && d.video_stem) nameEl.value = d.video_stem;
+    }
+    return d;
+  }
+
+  async function performRollback(revId, btn) {
+    if (linkedVideoId == null || !revId) return;
+    if (!confirm("确定回滚到此版本？（当前磁盘上的脚本会先自动备份快照，可随时再撤回）")) return;
+    if (btn) btn.disabled = true;
+    try {
+      const r = await fetch(`/api/funscript/${linkedVideoId}/rollback`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ revision_id: revId })
+      });
+      const d = await r.json();
+      if (!d.ok) { alert(d.error || "回滚失败"); if (btn) btn.disabled = false; return; }
+      await reloadLinkedScriptsOnly(linkedVideoId);
+      if (d.history) renderHistoryData(d.history);
+      else await refreshHistory();
+      _notifyParentUpdated(linkedVideoId);
+      const msg = "已回滚并重新加载：" + (d.restored || []).join("、")
+        + ((d.removed_old && d.removed_old.length) ? ("\n已清理旧文件：" + d.removed_old.join("、")) : "");
+      alert(msg);
+    } catch (e) {
+      alert("回滚失败：" + e.message);
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  writebackBtn.addEventListener("click", async () => {
+    if (linkedVideoId == null) return;
+    flushPendingProcess();
+    const files = _collectWritebackFiles();
+    if (!files.length) { alert("没有可写回的轨道"); return; }
+    const names = files.map(f => f.filename).join("、");
+    if (!confirm(`确定将当前编辑结果直接写回原视频目录？\n\n目标脚本：${names}\n旧脚本会自动归档到历史记录，随时可一键回滚。`)) return;
+    writebackBtn.disabled = true;
+    const oldText = writebackBtn.textContent;
+    writebackBtn.textContent = "写回中…";
+    try {
+      const r = await fetch(`/api/funscript/${linkedVideoId}/writeback`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ files, note: _buildAutoNote() })
+      });
+      const d = await r.json();
+      if (!d.ok) { alert(d.error || "写回失败"); return; }
+      if (writebackNoteInput) writebackNoteInput.value = "";
+      await reloadLinkedScriptsOnly(linkedVideoId);
+      if (d.history) renderHistoryData(d.history);
+      else await refreshHistory();
+      _notifyParentUpdated(linkedVideoId);
+      let msg = "已成功写回：\n" + (d.written || []).join("、");
+      if (d.removed_old && d.removed_old.length) {
+        msg += "\n\n已备份并清理旧轴文件：\n" + d.removed_old.join("、");
+      }
+      alert(msg);
+    } catch (e) {
+      alert("写回失败：" + e.message);
+    } finally {
+      writebackBtn.textContent = oldText;
+      writebackBtn.disabled = tracks.length === 0 || linkedVideoId == null;
+    }
+  });
+
+  refreshHistoryBtn.addEventListener("click", refreshHistory);
+
   // ===== 自动加载（DanceCluster 通过 ?video_id= 传入）=====
   (async function autoLoad() {
+    updateSaveModeUI();
     const params = new URLSearchParams(location.search);
     const vid = params.get("video_id");
     if (!vid) return;
+    linkedVideoId = Number(vid);
     try {
-      const r = await fetch(`/api/funscript/${vid}`);
-      const d = await r.json();
-      if (!d.ok) return;
-      const axes = (d.axes || [])
-        .map(a => ({ id: a.axis || "main", actions: a.actions || [] }))
-        .filter(a => a.actions.length);
-      if (!axes.length) return;
-      // 导出文件名默认用原始脚本名（带轴后缀，如 a.roll.funscript）
-      const nameEl = document.getElementById("exportName");
-      if (nameEl && !nameEl.value) {
-        const orig = (d.axes || []).find(a => a.path);
-        nameEl.value = orig ? _baseName(orig.path) : `video_${vid}.funscript`;
+      const d = await reloadLinkedScriptsOnly(vid);
+      if (d && d.ok) {
+        defaultSaveDir = d.video_dir || "";
+        linkedVideoName = d.video_name || "";
+        linkedVideoStem = d.video_stem || "";
       }
-      const file = new File([JSON.stringify({ axes })], `video_${vid}.funscript`, { type: "application/json" });
-      const dt = new DataTransfer();
-      dt.items.add(file);
-      scriptInput.files = dt.files;
-      scriptInput.dispatchEvent(new Event("change"));
+      updateSaveModeUI();
+      refreshHistory();
       // 媒体：服务端原片（走 Range + 硬解）
       mediaPlayer.src = `/api/video/${vid}`;
-      mediaInfo.textContent = `视频 #${vid}（服务端原片）`;
-      // 音频波形（可选，失败不影响主流程）
+      mediaInfo.textContent = (d && d.video_name) ? `${d.video_name}（服务端原片）` : `视频 #${vid}（服务端原片）`;
+      // 音频波形：优先读后端缓存的 20ms Uint8 峰值（几 KB，零主线程解码），失败再回退前端解码
       try {
-        const ar = await fetch(`/api/audio/${vid}`);
-        if (ar.ok) {
-          const ab = await ar.arrayBuffer();
-          const actx = new (window.AudioContext || window.webkitAudioContext)();
-          const abuf = await actx.decodeAudioData(ab);
-          const ch = abuf.getChannelData(0);
-          const step = Math.floor(abuf.sampleRate * (PEAK_STEP_MS / 1000));
-          const count = Math.ceil(ch.length / step);
-          const peaks = new Float32Array(count);
-          let maxP = 0.001;
-          for (let i = 0; i < count; i++) {
-            let sum = 0; const s = i * step, e = Math.min(s + step, ch.length);
-            for (let j = s; j < e; j += 4) sum += ch[j] * ch[j];
-            const rms = Math.sqrt(sum / Math.max(1, (e - s) / 4));
-            peaks[i] = rms; if (rms > maxP) maxP = rms;
+        const pr = await fetch(`/api/audio_peaks/${vid}`);
+        if (pr.ok) {
+          const u8 = new Uint8Array(await pr.arrayBuffer());
+          if (u8.length) {
+            const peaks = new Float32Array(u8.length);
+            for (let i = 0; i < u8.length; i++) peaks[i] = u8[i] / 255;
+            audioPeaks = peaks;
+            requestRender();
           }
-          for (let i = 0; i < count; i++) peaks[i] /= maxP;
-          audioPeaks = peaks; actx.close();
+        } else {
+          const ar = await fetch(`/api/audio/${vid}`);
+          if (ar.ok) {
+            const ab = await ar.arrayBuffer();
+            const actx = new (window.AudioContext || window.webkitAudioContext)();
+            const abuf = await actx.decodeAudioData(ab);
+            const ch = abuf.getChannelData(0);
+            const step = Math.floor(abuf.sampleRate * (PEAK_STEP_MS / 1000));
+            const count = Math.ceil(ch.length / step);
+            const peaks = new Float32Array(count);
+            let maxP = 0.001;
+            for (let i = 0; i < count; i++) {
+              let sum = 0; const s = i * step, e = Math.min(s + step, ch.length);
+              for (let j = s; j < e; j += 4) sum += ch[j] * ch[j];
+              const rms = Math.sqrt(sum / Math.max(1, (e - s) / 4));
+              peaks[i] = rms; if (rms > maxP) maxP = rms;
+            }
+            for (let i = 0; i < count; i++) peaks[i] /= maxP;
+            audioPeaks = peaks; actx.close();
+            requestRender();
+          }
         }
       } catch {}
     } catch (e) {}
