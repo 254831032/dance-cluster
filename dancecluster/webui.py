@@ -1744,8 +1744,8 @@ INDEX_HTML = r"""<!doctype html>
   main { flex:1; overflow:auto; padding:24px 26px; }
   .view { display:none; }
   .view.active { display:block; }
-  /* 分轨扩展工具：视图弹性铺满 main，iframe 自动填满剩余高度 */
-  #view-funscript.active { display:flex; flex-direction:column; height:calc(100vh - 48px); }
+  /* 分轨扩展工具：固定覆盖层铺满（避开 main 高度/滚动带来的错位） */
+  #view-funscript.active { display:flex; flex-direction:column; position:fixed; top:0; left:220px; right:0; bottom:0; z-index:40; padding:12px 16px; background:var(--bg); }
   #view-funscript .fs-bar { display:flex; align-items:center; gap:10px; margin-bottom:8px; flex-wrap:wrap; flex:0 0 auto; }
   #view-funscript .fs-frame { flex:1 1 auto; min-height:0; width:100%; border:0; border-radius:8px; background:#0b1120; display:block; }
   h2 { font-size:18px; margin:0 0 4px; }
