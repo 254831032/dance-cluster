@@ -1744,6 +1744,10 @@ INDEX_HTML = r"""<!doctype html>
   main { flex:1; overflow:auto; padding:24px 26px; }
   .view { display:none; }
   .view.active { display:block; }
+  /* 分轨扩展工具：视图弹性铺满 main，iframe 自动填满剩余高度 */
+  #view-funscript.active { display:flex; flex-direction:column; height:calc(100vh - 48px); }
+  #view-funscript .fs-bar { display:flex; align-items:center; gap:10px; margin-bottom:8px; flex-wrap:wrap; flex:0 0 auto; }
+  #view-funscript .fs-frame { flex:1 1 auto; min-height:0; width:100%; border:0; border-radius:8px; background:#0b1120; display:block; }
   h2 { font-size:18px; margin:0 0 4px; }
   .sub { color:var(--dim); margin:0 0 18px; font-size:13px; }
   .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px 18px; margin-bottom:16px; }
@@ -2122,14 +2126,14 @@ INDEX_HTML = r"""<!doctype html>
     </div>
 
     </div>
-    <div class="view" id="view-funscript">
-      <div style="display:flex; align-items:center; gap:10px; margin-bottom:8px; flex-wrap:wrap">
+    <div class="view fs-view" id="view-funscript">
+      <div class="fs-bar">
         <b>Funscript 分轨框选扩展 &amp; 3D 校准</b>
         <span class="muted" id="funscript-tool-hint">从详情页点「分轨扩展」会自动加载当前视频的脚本</span>
         <span style="flex:1"></span>
         <button class="ghost small" id="funscript-tool-reload">重新加载</button>
       </div>
-      <iframe id="funscript-tool-frame" style="width:100%; height:calc(100vh - 120px); border:0; background:#0b1120; border-radius:8px" src="about:blank"></iframe>
+      <iframe id="funscript-tool-frame" class="fs-frame" src="about:blank"></iframe>
     </div>
   </main>
 
