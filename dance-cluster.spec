@@ -35,6 +35,14 @@ for name in ("fpcalc.exe", "fpcalc"):
         datas.append((p, ".tools/bin"))
         break
 
+# dancecluster 包内静态资源（funscript 分轨扩展工具页等）
+_dc_static = os.path.join("dancecluster", "static")
+if os.path.isdir(_dc_static):
+    for _f in os.listdir(_dc_static):
+        _p = os.path.join(_dc_static, _f)
+        if os.path.isfile(_p):
+            datas.append((_p, "dancecluster/static"))
+
 # mediapipe 的原生库与数据
 datas += collect_data_files("mediapipe")
 binaries += collect_dynamic_libs("mediapipe")

@@ -1271,6 +1271,15 @@ def audio_stream(video_id):
     return _stream(cdir / "audio.wav")
 
 
+@app.get("/tool/funscript")
+def funscript_tool_page():
+    """独立的 Funscript 分轨框选扩展 & 3D 校准工具页（iframe 嵌入主界面）。"""
+    p = Path(__file__).resolve().parent / "static" / "funscript_tool.html"
+    if not p.exists():
+        return ("工具页缺失", 404)
+    return send_file(p, mimetype="text/html")
+
+
 # ---------- 缩略图 ----------
 @app.get("/api/thumb/<int:video_id>")
 def thumb(video_id):
@@ -1914,6 +1923,7 @@ INDEX_HTML = r"""<!doctype html>
       <button class="nav" data-view="dance"><span class="n">✣</span>动作分组</button>
       <button class="nav" data-view="tasks"><span class="n">📋</span>任务</button>
       <button class="nav" data-view="test"><span class="n">🧪</span>测试</button>
+      <button class="nav" data-view="funscript"><span class="n">✎</span>分轨扩展</button>
     </nav>
     <div class="foot">
       <div style="padding:0 10px 8px"><button id="anim-btn" class="ghost small" style="width:100%">缩略图：动图</button></div>
@@ -2112,6 +2122,15 @@ INDEX_HTML = r"""<!doctype html>
     </div>
 
     </div>
+    <div class="view" id="view-funscript">
+      <div style="display:flex; align-items:center; gap:10px; margin-bottom:8px; flex-wrap:wrap">
+        <b>Funscript 分轨框选扩展 &amp; 3D 校准</b>
+        <span class="muted" id="funscript-tool-hint">从详情页点「分轨扩展」会自动加载当前视频的脚本</span>
+        <span style="flex:1"></span>
+        <button class="ghost small" id="funscript-tool-reload">重新加载</button>
+      </div>
+      <iframe id="funscript-tool-frame" style="width:100%; height:calc(100vh - 120px); border:0; background:#0b1120; border-radius:8px" src="about:blank"></iframe>
+    </div>
   </main>
 
   <!-- 左下角任务加载指示器 -->
@@ -2174,6 +2193,7 @@ INDEX_HTML = r"""<!doctype html>
     </div>
     <div class="row detail-actions">
       <button id="detail-preview">预览</button>
+      <button id="detail-funscript">分轨扩展</button>
       <button id="detail-reveal" class="ghost">打开文件夹</button>
       <button id="detail-reextract" class="ghost">重新提取</button>
       <button id="detail-delete" class="ghost" style="color:var(--bad)">删除</button>
@@ -2290,7 +2310,17 @@ async function switchView(name) {
     if (!TEST.id && st.videos.length) testLoad();
     initOsr6Emu();
   }
+  if (name==="funscript") loadFunscriptTool();
 }
+function loadFunscriptTool(videoId) {
+  const f = document.getElementById("funscript-tool-frame");
+  if (!f) return;
+  const vid = (videoId != null) ? videoId : (st.detailId != null ? st.detailId : (st.videos[0] ? st.videos[0].id : null));
+  f.src = "/tool/funscript" + (vid != null ? ("?video_id=" + vid + "&t=" + Date.now()) : "?t=" + Date.now());
+  const hint = document.getElementById("funscript-tool-hint");
+  if (hint) hint.textContent = vid != null ? ("已加载视频 #" + vid + " 的脚本：" + ((st.videos.find(v=>v.id===vid)||{}).name || "")) : "未选中视频（可在工具内手动加载脚本）";
+}
+document.getElementById("funscript-tool-reload").addEventListener("click", () => loadFunscriptTool());
 
 // ---- 设置 ----
 document.getElementById("btn-save-cache").addEventListener("click", async () => {
@@ -3299,6 +3329,13 @@ document.getElementById("detail-preview").addEventListener("click", () => {
     try { $("#detail-video").pause(); } catch (e) {}
     openPreview(st.detailId, null, true);
   }
+});
+document.getElementById("detail-funscript").addEventListener("click", () => {
+  if (st.detailId == null) return;
+  const vid = st.detailId;
+  closeDetail();
+  switchView("funscript");
+  loadFunscriptTool(vid);
 });
 document.getElementById("detail-reveal").addEventListener("click", async () => {
   if (st.detailId == null) return;
