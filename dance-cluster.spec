@@ -57,7 +57,7 @@ datas += collect_data_files("webview", includes=["js/*.js", "js/lib/*.js"])
 hiddenimports_webview = ["webview", "bottle", "proxy_tools"]
 if sys.platform == "win32":
     hiddenimports_webview += ["webview.platforms.winforms", "webview.platforms.edgechromium"]
-    for pkg in ("pythonnet", "clr_loader", "pystray"):
+    for pkg in ("pythonnet", "clr_loader", "pystray", "bleak", "winrt"):
         try:
             d, b, h = collect_all(pkg)
             datas += d
@@ -78,6 +78,10 @@ hiddenimports = [
     "numba",
     "flask",
     "waitress",
+    "serial",
+    "serial.tools.list_ports",
+    "bleak",
+    "bleak.backends.winrt",
     "jinja2",
     "werkzeug",
 ] + hiddenimports_webview

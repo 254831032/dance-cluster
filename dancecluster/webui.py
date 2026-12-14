@@ -27,7 +27,7 @@ from pathlib import Path
 
 from flask import Flask, Response, jsonify, request, send_file
 
-from . import config, ffmpeg, flow, funscript, pipeline, pose, scripts
+from . import config, ffmpeg, flow, funscript, osr, pipeline, pose, scripts
 from .config import AppConfig
 from .db import Store, _now
 
@@ -67,9 +67,60 @@ def _get_video_paths(video_id: int) -> tuple[str, str] | None:
     return pair
 
 
+# 静态大文本（HTML / vendor JS）预压缩 gzip 缓存 + funscript 解析结果 LRU 缓存
+_GZIP_STATIC_LOCK = threading.Lock()
+_GZIP_STATIC_CACHE: dict[str, tuple[float, int, bytes, bytes]] = {}  # key -> (mtime, size, raw_or_empty, gz_bytes)
+_INDEX_HTML_GZ: bytes | None = None
+
+_FUNSCRIPT_CACHE_LOCK = threading.Lock()
+_FUNSCRIPT_CACHE: dict[int, tuple[tuple, dict]] = {}  # vid -> (files_sig, payload_dict)
+_FUNSCRIPT_CACHE_MAX = 64
+
+
+def _invalidate_funscript_cache(video_id: int | None = None) -> None:
+    with _FUNSCRIPT_CACHE_LOCK:
+        if video_id is None:
+            _FUNSCRIPT_CACHE.clear()
+        else:
+            _FUNSCRIPT_CACHE.pop(int(video_id), None)
+
+
+def _serve_cached_text_file(path: Path, mimetype: str, max_age: int = 0) -> Response:
+    """带 mtime 校验的静态文本/JS 文件服务：命中 Accept-Encoding: gzip 时直接返回预压缩字节。"""
+    st = path.stat()
+    key = str(path)
+    want_gz = "gzip" in (request.headers.get("Accept-Encoding") or "").lower()
+    with _GZIP_STATIC_LOCK:
+        ent = _GZIP_STATIC_CACHE.get(key)
+        if ent is None or ent[0] != st.st_mtime or ent[1] != st.st_size:
+            raw = path.read_bytes()
+            gz = gzip.compress(raw, compresslevel=6) if len(raw) >= 2048 else b""
+            # 仅对 <= 512KB 文件保留 raw，超大 vendor JS 不在内存重复存一份未压缩 8MB
+            keep_raw = raw if len(raw) <= 524288 else b""
+            ent = (st.st_mtime, st.st_size, keep_raw, gz)
+            _GZIP_STATIC_CACHE[key] = ent
+    _, size, keep_raw, gz = ent
+    if want_gz and gz:
+        resp = Response(gz, mimetype=mimetype)
+        resp.headers["Content-Encoding"] = "gzip"
+        resp.headers["Content-Length"] = str(len(gz))
+        resp.headers["Vary"] = "Accept-Encoding"
+        if max_age > 0:
+            resp.headers["Cache-Control"] = f"public, max-age={max_age}"
+        else:
+            resp.headers["Cache-Control"] = "no-cache"
+        return resp
+    if keep_raw:
+        resp = Response(keep_raw, mimetype=mimetype)
+        resp.headers["Content-Length"] = str(len(keep_raw))
+        resp.headers["Cache-Control"] = f"public, max-age={max_age}" if max_age > 0 else "no-cache"
+        return resp
+    return send_file(path, mimetype=mimetype, max_age=max_age)
+
+
 @app.after_request
 def _compress_json_response(resp: Response):
-    """对较大的 JSON 响应启用 gzip 压缩（跳过流式/SSE/已编码响应），缩小 /api/library 与 /api/groups 体积。"""
+    """对较大的 JSON / HTML / JS / CSS 响应启用 gzip 压缩（跳过流式/SSE/已编码响应）。"""
     try:
         if (
             resp.direct_passthrough
@@ -79,8 +130,8 @@ def _compress_json_response(resp: Response):
             or "gzip" not in (request.headers.get("Accept-Encoding") or "").lower()
         ):
             return resp
-        ctype = resp.content_type or ""
-        if "application/json" not in ctype:
+        ctype = (resp.content_type or "").lower()
+        if not any(t in ctype for t in ("application/json", "text/html", "javascript", "text/css")):
             return resp
         data = resp.get_data()
         if len(data) < 2048:
@@ -311,12 +362,20 @@ def pre_generate_thumbs(ids) -> None:
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def _task_summary(t: dict) -> dict:
+def _task_summary(t: dict, include_detail: bool = False) -> dict:
+    if include_detail:
+        detail = json.loads(t.get("detail") or "{}")
+    elif "summary_json" in t:
+        sm = t.get("summary_json")
+        detail = {"summary": json.loads(sm)} if sm else {}
+    else:
+        raw = json.loads(t.get("detail") or "{}")
+        detail = {"summary": raw["summary"]} if isinstance(raw, dict) and "summary" in raw else {}
     return {
         "id": t["id"], "kind": t["kind"], "state": t["state"],
         "progress": t["progress"], "total": t["total"], "stage": t["stage"],
         "name": t["name"],
-        "detail": json.loads(t["detail"] or "{}"),
+        "detail": detail,
         "error": t["error"],
         "created_at": t["created_at"], "started_at": t["started_at"],
         "finished_at": t["finished_at"],
@@ -327,7 +386,7 @@ def _is_running() -> bool:
     try:
         store = _store()
         try:
-            return bool(store.task_by_state("running"))
+            return store.running_task_light() is not None
         finally:
             store.close()
     except Exception:
@@ -335,7 +394,7 @@ def _is_running() -> bool:
 
 
 def _snapshot(store=None) -> dict:
-    """从 DB 读当前运行任务 + 最近任务列表。store 可复用（SSE 长连接时传入，避免反复开关连接）。"""
+    """从 DB 读当前运行任务 + 轻量最近任务列表（不含 64KB/条 的 detail.videos）。"""
     owns = store is None
     if store is None:
         try:
@@ -344,12 +403,11 @@ def _snapshot(store=None) -> dict:
             return {"running": False, "progress": 0, "total": 0, "stage": "",
                     "name": "", "log": [], "error": "", "tasks": []}
     try:
-        running = store.task_by_state("running")
-        tasks = store.list_tasks(limit=50)
+        cur = store.running_task_light()
+        tasks = store.list_tasks_light(limit=50)
     finally:
         if owns:
             store.close()
-    cur = running[0] if running else None
     last = tasks[0] if tasks else None
     src = cur or last
     return {
@@ -361,7 +419,7 @@ def _snapshot(store=None) -> dict:
         "name": (src or {}).get("name", ""),
         "log": json.loads((cur or {}).get("log") or "[]") if cur else [],
         "error": (src or {}).get("error", ""),
-        "tasks": [_task_summary(t) for t in tasks],
+        "tasks": [_task_summary(t, include_detail=False) for t in tasks],
     }
 
 
@@ -576,11 +634,27 @@ def vendor_file(name):
         return ("", 404)
     if not p.is_file():
         return ("", 404)
+    suf = p.suffix.lower()
+    if suf in (".js", ".mjs", ".css", ".json", ".svg"):
+        mime = "application/javascript" if suf in (".js", ".mjs") else (
+            "text/css" if suf == ".css" else ("application/json" if suf == ".json" else "image/svg+xml")
+        )
+        return _serve_cached_text_file(p, mime, max_age=86400 * 7)
     return send_file(p, max_age=86400 * 7)
 
 
 @app.get("/")
 def index():
+    global _INDEX_HTML_GZ
+    if "gzip" in (request.headers.get("Accept-Encoding") or "").lower():
+        if _INDEX_HTML_GZ is None:
+            _INDEX_HTML_GZ = gzip.compress(INDEX_HTML.encode("utf-8"), compresslevel=6)
+        resp = Response(_INDEX_HTML_GZ, mimetype="text/html; charset=utf-8")
+        resp.headers["Content-Encoding"] = "gzip"
+        resp.headers["Content-Length"] = str(len(_INDEX_HTML_GZ))
+        resp.headers["Vary"] = "Accept-Encoding"
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
     return INDEX_HTML
 
 
@@ -667,6 +741,8 @@ def library():
                 "dance_grouped": int(r["dance_grouped"] or 0),
                 "music_state": int(r["music_state"] or 0),
                 "dance_state": int(r["dance_state"] or 0),
+                "created_at": r.get("created_at") or r.get("updated_at") or "",
+                "updated_at": r.get("updated_at") or "",
             }
             for r in store.list_videos_meta()
         ]
@@ -832,18 +908,55 @@ def funscripts_scan():
 
 @app.get("/api/funscript/<int:video_id>")
 def funscript_detail(video_id):
-    row = _get_row(video_id)
-    if row is None:
+    pair = _get_video_paths(video_id)
+    if pair is None or not pair[0]:
         return jsonify({"ok": False, "error": "视频不存在"}), 404
+    vpath = Path(pair[0])
+    parent_dir = vpath.parent
     try:
-        files = funscript.find_for(row["path"])
+        dir_mtime_ns = parent_dir.stat().st_mtime_ns
+    except OSError:
+        dir_mtime_ns = -1
+
+    vid_int = int(video_id)
+    with _FUNSCRIPT_CACHE_LOCK:
+        cached = _FUNSCRIPT_CACHE.get(vid_int)
+    if cached is not None and cached[0] == dir_mtime_ns:
+        # 目录未增删文件：只校验已缓存的几条脚本文件 mtime/size，免去 1800+ 文件目录扫描
+        files_sig = cached[1]
+        still_valid = True
+        for _, fpath_str, mtime_ns, fsize in files_sig:
+            try:
+                st_f = os.stat(fpath_str)
+                if st_f.st_mtime_ns != mtime_ns or st_f.st_size != fsize:
+                    still_valid = False
+                    break
+            except OSError:
+                still_valid = False
+                break
+        if still_valid:
+            with _FUNSCRIPT_CACHE_LOCK:
+                _FUNSCRIPT_CACHE.pop(vid_int, None)
+                _FUNSCRIPT_CACHE[vid_int] = cached
+            return jsonify(cached[2])
+
+    try:
+        files = funscript.find_for(vpath)
     except Exception:
         files = []
+    sig_items = []
+    for axis, path in files:
+        try:
+            st_f = path.stat()
+            sig_items.append((axis, str(path), st_f.st_mtime_ns, st_f.st_size))
+        except OSError:
+            continue
+    files_sig = tuple(sig_items)
+
     axes = []
     for axis, path in files:
         tracks = funscript.parse_tracks(path)
         if axis and axis != "main":
-            # 带轴后缀的文件：轴名以文件名为准（内容 actions 一律是 L0）
             acts = tracks.get("L0")
             if acts is None and tracks:
                 acts = next(iter(tracks.values()))
@@ -858,7 +971,6 @@ def funscript_detail(video_id):
                     "actions": acts,
                 })
         else:
-            # 主文件：可能是单文件多轴，按内容
             for ax, acts in tracks.items():
                 st = funscript._stats(acts)
                 axes.append({
@@ -869,7 +981,13 @@ def funscript_detail(video_id):
                     "speed": st["speed"],
                     "actions": acts,
                 })
-    return jsonify({"ok": True, "count": len(axes), "axes": axes})
+    payload = {"ok": True, "count": len(axes), "axes": axes}
+    with _FUNSCRIPT_CACHE_LOCK:
+        _FUNSCRIPT_CACHE.pop(vid_int, None)
+        _FUNSCRIPT_CACHE[vid_int] = (dir_mtime_ns, files_sig, payload)
+        while len(_FUNSCRIPT_CACHE) > _FUNSCRIPT_CACHE_MAX:
+            _FUNSCRIPT_CACHE.pop(next(iter(_FUNSCRIPT_CACHE)))
+    return jsonify(payload)
 
 
 @app.get("/api/funscript/<int:video_id>/files")
@@ -1433,7 +1551,7 @@ def funscript_tool_page():
     p = Path(__file__).resolve().parent / "static" / "funscript_tool.html"
     if not p.exists():
         return ("工具页缺失", 404)
-    return send_file(p, mimetype="text/html")
+    return _serve_cached_text_file(p, "text/html; charset=utf-8", max_age=0)
 
 
 # ---------- 缩略图 ----------
@@ -1825,6 +1943,7 @@ def funscript_save_folder():
 
 def _sync_video_funscript_db(video_id: int, video_path: str | Path) -> dict:
     """写回/回滚后重扫磁盘脚本并同步回数据库。"""
+    _invalidate_funscript_cache(video_id)
     info = funscript.scan(Path(video_path))
     store = _store()
     try:
@@ -1931,10 +2050,10 @@ def status():
 def tasks():
     store = _store()
     try:
-        rows = store.list_tasks(limit=100)
+        rows = store.list_tasks_light(limit=100)
     finally:
         store.close()
-    return jsonify({"tasks": [_task_summary(t) for t in rows]})
+    return jsonify({"tasks": [_task_summary(t, include_detail=False) for t in rows]})
 
 
 @app.get("/api/tasks/<int:task_id>")
@@ -1946,28 +2065,34 @@ def task_detail(task_id):
         store.close()
     if not t:
         return jsonify({"ok": False, "error": "任务不存在"}), 404
-    return jsonify({"task": _task_summary(t), "log": json.loads(t["log"] or "[]")})
+    return jsonify({"task": _task_summary(t, include_detail=True), "log": json.loads(t["log"] or "[]")})
 
 
 @app.get("/api/events")
 def events():
-    """SSE：实时推送状态/进度/日志变化，替代前端 700ms 轮询。"""
+    """SSE：实时推送状态/进度/日志变化，空闲时通过内存版本号实现零 SQL 轮询。"""
     def gen():
         last_sig = None
+        last_ver = -1
         try:
             store = _store()
         except RuntimeError:
             store = None
         try:
             while True:
-                snap = _snapshot(store)
-                sig = (
-                    snap["running"], snap["progress"], snap["total"],
-                    snap["stage"], snap["name"], snap["error"], len(snap["log"]),
-                )
-                if sig != last_sig:
-                    last_sig = sig
-                    yield f"data: {json.dumps(snap, ensure_ascii=False)}\n\n"
+                cur_ver = db.tasks_version()
+                if last_sig is None or cur_ver != last_ver:
+                    last_ver = cur_ver
+                    snap = _snapshot(store)
+                    sig = (
+                        snap["running"], snap["progress"], snap["total"],
+                        snap["stage"], snap["name"], snap["error"], len(snap["log"]),
+                        snap["tasks"][0]["id"] if snap["tasks"] else 0,
+                        snap["tasks"][0]["state"] if snap["tasks"] else "",
+                    )
+                    if sig != last_sig:
+                        last_sig = sig
+                        yield f"data: {json.dumps(snap, ensure_ascii=False)}\n\n"
                 time.sleep(0.5)
         finally:
             if store is not None:
@@ -2022,6 +2147,115 @@ def videos_reveal():
     else:
         subprocess.Popen(["xdg-open", str(Path(path).parent)])
     return jsonify({"ok": True})
+
+
+# ---------- OSR / SR6 硬件连接与运动控制 ----------
+@app.get("/api/osr/status")
+def osr_status():
+    return jsonify(osr.get_manager().status())
+
+
+@app.post("/api/osr/config")
+def osr_config():
+    body = request.get_json(force=True, silent=True) or {}
+    return jsonify(osr.get_manager().update_config(body))
+
+
+@app.post("/api/osr/connect")
+def osr_connect():
+    body = request.get_json(force=True, silent=True) or {}
+    res = osr.get_manager().connect(body if body else None)
+    return jsonify(res), (200 if res.get("ok") else 400)
+
+
+@app.post("/api/osr/disconnect")
+def osr_disconnect():
+    return jsonify(osr.get_manager().disconnect())
+
+
+@app.get("/api/osr/scan/serial")
+def osr_scan_serial():
+    return jsonify({"ok": True, "ports": osr.list_serial_ports()})
+
+
+@app.post("/api/osr/scan/wifi")
+def osr_scan_wifi():
+    body = request.get_json(force=True, silent=True) or {}
+    timeout_s = float(body.get("timeout", 1.4) or 1.4)
+    port = int(body.get("port", osr.DEFAULT_UDP_PORT) or osr.DEFAULT_UDP_PORT)
+    return jsonify({"ok": True, "devices": osr.discover_wifi_devices(timeout_s=timeout_s, port=port)})
+
+
+@app.post("/api/osr/scan/ble")
+def osr_scan_ble():
+    body = request.get_json(force=True, silent=True) or {}
+    timeout_s = float(body.get("timeout", 4.0) or 4.0)
+    show_all = bool(body.get("show_all", False))
+    try:
+        res = osr.scan_ble_devices(timeout_s=timeout_s, show_all=show_all)
+        return jsonify({"ok": True, **res})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc), "devices": [], "total_scanned": 0, "filtered_out": 0}), 500
+
+
+@app.post("/api/osr/probe_http")
+def osr_probe_http():
+    body = request.get_json(force=True, silent=True) or {}
+    host = str(body.get("host") or "").strip()
+    http_port = int(body.get("http_port", osr.DEFAULT_HTTP_PORT) or osr.DEFAULT_HTTP_PORT)
+    if not host:
+        return jsonify({"ok": False, "error": "请输入设备 IP 或主机名"}), 400
+    return jsonify(osr.probe_http_device(host, http_port))
+
+
+@app.post("/api/osr/axes")
+def osr_axes():
+    body = request.get_json(force=True, silent=True) or {}
+    axes = body.get("axes")
+    if not isinstance(axes, dict):
+        return jsonify({"ok": False, "error": "缺少 axes 字段"}), 400
+    source = str(body.get("source") or "manual")
+    interval_ms = body.get("interval_ms")
+    immediate = bool(body.get("immediate", False))
+    return jsonify(osr.get_manager().set_axes(axes, source=source, interval_ms=interval_ms, immediate=immediate))
+
+
+@app.post("/api/osr/hold")
+def osr_hold():
+    return jsonify(osr.get_manager().hold())
+
+
+@app.post("/api/osr/stop")
+def osr_stop():
+    return jsonify(osr.get_manager().emergency_stop())
+
+
+@app.post("/api/osr/center")
+def osr_center():
+    body = request.get_json(force=True, silent=True) or {}
+    dur = int(body.get("duration_ms", 600) or 600)
+    return jsonify(osr.get_manager().center(duration_ms=dur))
+
+
+@app.post("/api/osr/pattern")
+def osr_pattern():
+    body = request.get_json(force=True, silent=True) or {}
+    res = osr.get_manager().start_pattern(
+        kind=str(body.get("kind") or "sine"),
+        axis=str(body.get("axis") or "L0"),
+        low=float(body.get("low", 15)),
+        high=float(body.get("high", 85)),
+        hz=float(body.get("hz", 0.6)),
+        seconds=float(body.get("seconds", 8)),
+    )
+    return jsonify(res), (200 if res.get("ok") else 400)
+
+
+@app.post("/api/osr/raw")
+def osr_raw():
+    body = request.get_json(force=True, silent=True) or {}
+    res = osr.get_manager().send_raw(str(body.get("command") or ""))
+    return jsonify(res), (200 if res.get("ok") else 400)
 
 
 @app.post("/api/quit")
@@ -2103,7 +2337,7 @@ INDEX_HTML = r"""<!doctype html>
   /* 脚本编辑器：固定覆盖层铺满（避开 main 高度/滚动带来的错位） */
   #view-funscript.active { display:flex; flex-direction:column; position:fixed; top:0; left:220px; right:0; bottom:0; z-index:40; padding:12px 16px; background:var(--bg); }
   #view-funscript .fs-bar { display:flex; align-items:center; gap:10px; margin-bottom:8px; flex-wrap:wrap; flex:0 0 auto; }
-  #view-funscript .fs-frame { flex:1 1 auto; min-height:0; width:100%; border:0; border-radius:8px; background:#0b1120; display:block; }
+  #view-funscript .fs-frame { flex:1 1 auto; min-height:0; width:100%; border:0; border-radius:8px; background:#07080a; display:block; }
   h2 { font-size:18px; margin:0 0 4px; }
   .sub { color:var(--dim); margin:0 0 18px; font-size:13px; }
   .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px 18px; margin-bottom:16px; }
@@ -2290,6 +2524,80 @@ INDEX_HTML = r"""<!doctype html>
   .task-vid { display:flex; gap:8px; align-items:center; padding:3px 0; font-size:12px; }
   .task-vid .nm { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .task-log { margin-top:10px; background:#0a0d12; border-radius:6px; padding:8px 10px; max-height:220px; overflow:auto; font:11px/1.5 monospace; white-space:pre-wrap; color:var(--dim); }
+
+  /* OSR 设备控制页与全局状态指示 */
+  .osr-dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#525c70; margin-left:6px; vertical-align:middle; transition:background .2s, box-shadow .2s; }
+  .osr-dot.on { background:var(--ok); box-shadow:0 0 8px rgba(75,208,138,.8); }
+  .osr-mini { margin:0 10px 8px; padding:7px 9px; border-radius:8px; background:#10141c; border:1px solid var(--line); display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:12px; }
+  .osr-mini-txt { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--dim); cursor:pointer; flex:1; }
+  .osr-mini-txt.on { color:var(--ok); }
+  .btn-danger { background:rgba(255,107,107,.2); border:1px solid var(--bad); color:#ff8a8a; }
+  .btn-danger:hover { background:var(--bad); color:#fff; }
+  .osr-tabs { display:inline-flex; gap:6px; background:#0c0f15; padding:4px; border-radius:9px; border:1px solid var(--line); margin-bottom:12px; }
+  .osr-tab { background:transparent; color:var(--dim); border:0; padding:6px 14px; border-radius:6px; font-size:13px; cursor:pointer; }
+  .osr-tab.on { background:var(--accent); color:#fff; }
+  .osr-grid { display:grid; grid-template-columns:1.15fr 1fr; gap:14px; }
+  @media (max-width:980px) { .osr-grid { grid-template-columns:1fr; } }
+  .osr-scan-list { margin-top:10px; display:flex; flex-direction:column; gap:6px; max-height:170px; overflow:auto; }
+  .osr-scan-item { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 10px; border-radius:8px; background:#0c0f15; border:1px solid var(--line); font-size:12px; cursor:pointer; }
+  .osr-scan-item:hover { border-color:var(--accent); }
+  .osr-scan-item.matched { border-color:rgba(75,208,138,.45); }
+  .osr-axis-row { display:grid; grid-template-columns:76px 1fr 42px; align-items:center; gap:10px; margin:7px 0; font-size:13px; }
+  .osr-axis-row input[type=range] { width:100%; accent-color:var(--accent); }
+  .osr-axis-table { width:100%; border-collapse:collapse; font-size:12px; margin-top:8px; }
+  .osr-axis-table th, .osr-axis-table td { padding:5px 6px; border-bottom:1px solid var(--line); }
+  .osr-axis-table input[type=number] { width:62px; background:#0c0f15; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:3px 6px; font-size:12px; }
+  .osr-log-box { background:#0a0d12; border:1px solid var(--line); border-radius:8px; padding:8px 10px; height:160px; overflow:auto; font:11px/1.5 ui-monospace,Consolas,monospace; white-space:pre-wrap; color:#9eb0cc; }
+  .osr-sync-lbl { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--dim); background:#1c222d; border:1px solid var(--line); border-radius:6px; padding:3px 8px; cursor:pointer; user-select:none; white-space:nowrap; }
+  .osr-sync-lbl.on { color:var(--ok); border-color:rgba(75,208,138,.45); }
+
+  /* 独立播放页 */
+  #view-player.active { display:flex; flex-direction:column; position:fixed; top:0; left:220px; right:0; bottom:0; z-index:35; padding:12px 16px; background:var(--bg); gap:10px; }
+  .player-layout { flex:1 1 auto; min-height:0; position:relative; overflow:hidden; }
+  .player-main { height:100%; margin-right:364px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:8px; }
+  .player-layout.drawer-collapsed .player-main { margin-right:28px; }
+  .player-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:8px 12px; flex:0 0 auto; }
+  .player-head-title { flex:1; min-width:120px; font-weight:600; font-size:14px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .drawer-seg { display:inline-flex; gap:2px; background:#0c0f15; padding:2px; border-radius:7px; border:1px solid var(--line); }
+  .drawer-seg button { background:transparent; color:var(--dim); border:0; padding:3px 8px; border-radius:5px; font-size:11px; cursor:pointer; white-space:nowrap; }
+  .drawer-seg button:hover { color:#fff; background:#1c222d; }
+  .drawer-seg button.on { background:var(--accent); color:#fff; }
+  .player-stage { flex:1 1 auto; min-height:0; background:#000; border:1px solid var(--line); border-radius:10px; overflow:hidden; position:relative; display:flex; align-items:center; justify-content:center; contain:strict; }
+  .player-stage .vid-hud-wrap { width:100%; height:100%; display:flex; align-items:center; justify-content:center; }
+  .player-stage video { width:100%; height:100%; object-fit:contain; background:#000; }
+  .player-empty { color:var(--dim); font-size:13px; text-align:center; padding:24px; }
+  .player-foot { display:flex; flex-direction:column; gap:8px; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:9px 12px; flex:0 0 auto; contain:layout style; }
+  .player-ctrl-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .player-axes-strip { display:grid; grid-template-columns:repeat(auto-fit, minmax(115px, 1fr)); gap:8px; }
+  .p-ax { background:#0e1219; border:1px solid var(--line); border-radius:6px; padding:4px 7px; font-size:11px; contain:layout style; }
+  .p-ax-top { display:flex; justify-content:space-between; color:var(--dim); margin-bottom:3px; font-variant-numeric:tabular-nums; }
+  .p-ax-bar { height:5px; background:#1c222d; border-radius:3px; overflow:hidden; }
+  .p-ax-fill { width:100%; height:100%; background:var(--accent); transform-origin:left center; transform:scaleX(0.5); will-change:transform; }
+  .player-drawer { position:absolute; top:0; right:0; bottom:0; z-index:15; display:flex; align-items:stretch; contain:layout style; }
+  .player-drawer-handle { width:22px; flex:0 0 22px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; margin-right:6px; }
+  .player-drawer-handle button { width:22px; height:48px; padding:0; border-radius:6px; background:var(--panel); border:1px solid var(--line); color:var(--dim); font-size:11px; line-height:1; display:flex; align-items:center; justify-content:center; cursor:pointer; }
+  .player-drawer-handle button:hover:not(:disabled) { background:#1e2636; color:#fff; border-color:var(--accent); }
+  .player-drawer-handle button:disabled { opacity:.25; cursor:default; }
+  .player-side { width:330px; min-width:0; min-height:0; display:flex; flex-direction:column; background:var(--panel); border:1px solid var(--line); border-radius:10px; overflow:hidden; contain:layout paint style; }
+  .player-layout.drawer-wide .player-side { width:clamp(540px, calc((100vw - 260px) * 0.62), 880px); box-shadow:-14px 0 36px rgba(0,0,0,.62); border-color:#323c4e; }
+  .player-layout.drawer-collapsed .player-drawer-handle { margin-right:0; }
+  .player-layout.drawer-collapsed .player-side { display:none; }
+  .player-side-head { padding:10px 10px 8px; border-bottom:1px solid var(--line); display:flex; flex-direction:column; gap:7px; flex:0 0 auto; }
+  .player-group-bar { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 8px; border-radius:7px; background:rgba(91,140,255,.14); border:1px solid rgba(91,140,255,.45); font-size:12px; }
+  .player-group-lbl { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#c8d9ff; font-weight:600; }
+  .player-side-head input[type=text], .player-side-head select { background:#0c0f15; color:var(--text); border:1px solid var(--line); border-radius:7px; padding:5px 8px; font-size:12px; }
+  .player-list { flex:1 1 auto; min-height:0; overflow-y:auto; padding:6px; position:relative; contain:strict; }
+  .pl-spacer { position:relative; width:100%; }
+  .pl-win { position:absolute; left:0; right:0; top:0; display:grid; gap:6px; will-change:transform; }
+  .pl-item { height:54px; box-sizing:border-box; display:flex; align-items:center; gap:8px; padding:6px 7px; border-radius:8px; border:1px solid transparent; cursor:pointer; background:#11151e; overflow:hidden; }
+  .pl-item:hover { border-color:#344056; background:#171d29; }
+  .pl-item.active { border-color:var(--accent); background:rgba(91,140,255,.15); }
+  .pl-idx { width:26px; text-align:right; font-size:11px; color:var(--dim); flex-shrink:0; font-variant-numeric:tabular-nums; }
+  .pl-thumb { width:64px; height:36px; border-radius:5px; object-fit:cover; background:#090c11; flex-shrink:0; }
+  .pl-info { flex:1; min-width:0; }
+  .pl-name { font-size:12px; line-height:1.3; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pl-meta { font-size:11px; color:var(--dim); margin-top:2px; display:flex; gap:6px; align-items:center; white-space:nowrap; overflow:hidden; }
+  .pl-fs { color:var(--ok); }
 </style>
 </head>
 <body>
@@ -2298,13 +2606,19 @@ INDEX_HTML = r"""<!doctype html>
     <div class="brand">DanceCluster<small>舞蹈视频自动分组</small></div>
     <nav>
       <button class="nav active" data-view="library"><span class="n">▤</span>原文件</button>
+      <button class="nav" data-view="player"><span class="n">▶</span>播放</button>
       <button class="nav" data-view="music"><span class="n">♪</span>音频分组</button>
       <button class="nav" data-view="dance"><span class="n">✣</span>动作分组</button>
       <button class="nav" data-view="tasks"><span class="n">📋</span>任务</button>
       <button class="nav" data-view="test"><span class="n">🧪</span>测试</button>
       <button class="nav" data-view="funscript"><span class="n">✎</span>脚本编辑器</button>
+      <button class="nav" data-view="osr"><span class="n">🔌</span>OSR 设备<span class="osr-dot" id="osr-nav-dot"></span></button>
     </nav>
     <div class="foot">
+      <div class="osr-mini" id="osr-mini-bar">
+        <span class="osr-mini-txt" id="osr-mini-txt" title="点击进入 OSR 设备控制">OSR：未连接</span>
+        <button id="osr-mini-estop" class="btn-danger small" style="display:none;padding:2px 7px;font-size:11px">急停</button>
+      </div>
       <div style="padding:0 10px 8px"><button id="anim-btn" class="ghost small" style="width:100%">缩略图：动图</button></div>
       <button id="btn-settings">⚙ 设置</button>
     </div>
@@ -2435,6 +2749,7 @@ INDEX_HTML = r"""<!doctype html>
           <button id="test-play" class="ghost small">▶ 播放</button>
           <input type="range" id="test-seek" min="0" max="100" value="0" style="flex:1;min-width:120px">
           <span id="test-time" class="muted" style="width:48px">0.0s</span>
+          <label class="osr-sync-lbl" title="将测试页实时 6 轴信号同步输出到已连接的 OSR 真机"><input type="checkbox" id="test-osr-sync"> 输出到 OSR</label>
           <label class="muted" style="white-space:nowrap"><input type="checkbox" id="test-3d-auto" checked> 3D自动旋转</label>
         </div>
       </div>
@@ -2500,7 +2815,6 @@ INDEX_HTML = r"""<!doctype html>
       </div>
     </div>
 
-    </div>
     <div class="view fs-view" id="view-funscript">
       <div class="fs-bar">
         <button class="ghost small" id="funscript-tool-back" style="display:none">← 返回</button>
@@ -2511,6 +2825,262 @@ INDEX_HTML = r"""<!doctype html>
         <button class="ghost small" id="funscript-tool-reload">重新加载</button>
       </div>
       <iframe id="funscript-tool-frame" class="fs-frame" src="about:blank"></iframe>
+    </div>
+
+    <!-- 独立播放页 -->
+    <div class="view" id="view-player">
+      <div class="player-layout" id="player-layout">
+        <div class="player-main">
+          <div class="player-head">
+            <span class="badge" id="player-pos-badge">0 / 0</span>
+            <span class="player-head-title" id="player-title">未选择视频</span>
+            <span class="badge" id="player-script-badge">无脚本</span>
+            <label class="osr-sync-lbl" title="默认关闭；勾选后在播放时同步关联脚本到已连接的 OSR 设备"><input type="checkbox" id="player-osr-sync"> 联动 OSR</label>
+            <button class="ghost small" id="player-osr-link" title="前往 OSR 设备连接页">设备</button>
+            <button class="ghost small" id="player-osr-center" style="display:none" title="OSR 平滑回中">回中</button>
+            <button class="btn-danger small" id="player-osr-estop" style="display:none" title="OSR 急停 (DSTOP)">急停</button>
+            <select id="player-speed" class="speed-sel" title="播放速度（0.25x ~ 1x）">
+              <option value="0.25">0.25x</option>
+              <option value="0.5">0.5x</option>
+              <option value="0.75">0.75x</option>
+              <option value="1" selected>1x</option>
+            </select>
+            <button class="ghost small" id="player-edit-script" title="在脚本编辑器中打开当前视频">✎ 编辑脚本</button>
+            <button class="ghost small" id="player-open-drawer-btn" style="display:none" title="展开右侧播放列表">◀ 播放列表</button>
+          </div>
+          <div class="player-stage" id="player-stage">
+            <video id="player-video" controls playsinline preload="metadata"></video>
+            <div class="player-empty" id="player-empty" style="display:none">暂无可播放的视频，请先在「原文件」中导入视频。</div>
+          </div>
+          <div class="player-foot">
+            <div class="player-ctrl-row">
+              <button class="ghost small" id="player-prev" title="上一个视频 (PageUp)">⏮ 上一个</button>
+              <button class="small" id="player-playpause" title="播放 / 暂停 (空格)">▶ 播放</button>
+              <button class="ghost small" id="player-next" title="下一个视频 (PageDown)">⏭ 下一个</button>
+              <select id="player-mode" class="speed-sel" title="连续播放模式">
+                <option value="seq" selected>列表顺序</option>
+                <option value="loop-one">单曲循环</option>
+                <option value="shuffle">随机播放</option>
+                <option value="stop">播完暂停</option>
+              </select>
+              <span class="muted" style="font-size:12px;margin-left:auto">脚本偏移</span>
+              <input type="range" id="player-offset" min="-500" max="500" step="10" value="0" style="width:100px;accent-color:var(--accent)">
+              <span class="muted" id="player-offset-val" style="font-size:11px;min-width:44px;font-family:monospace">0ms</span>
+            </div>
+            <div class="player-axes-strip" id="player-axes-strip" style="display:none"></div>
+          </div>
+        </div>
+
+        <div class="player-drawer" id="player-drawer">
+          <div class="player-drawer-handle">
+            <button type="button" id="player-drawer-left" title="向左展开播放列表">◀</button>
+            <button type="button" id="player-drawer-right" title="向右收起播放列表">▶</button>
+          </div>
+          <div class="player-side">
+            <div class="player-side-head">
+              <div class="row" style="justify-content:space-between;gap:6px">
+                <b style="font-size:12px">播放列表</b>
+                <div class="drawer-seg" id="player-drawer-seg" title="切换右侧播放列表抽屉形态">
+                  <button type="button" data-dstate="wide" title="向左展开播放列表">◀ 展开</button>
+                  <button type="button" data-dstate="normal" class="on" title="标准侧边列表">标准</button>
+                  <button type="button" data-dstate="collapsed" title="向右完全收起">收起 ▶</button>
+                </div>
+              </div>
+              <div id="player-group-bar" class="player-group-bar" style="display:none">
+                <span id="player-group-label" class="player-group-lbl"></span>
+                <button class="ghost small" id="player-group-clear" style="padding:2px 7px;font-size:11px;flex-shrink:0">退出分组</button>
+              </div>
+              <input type="text" id="player-search" placeholder="搜索播放列表视频名…">
+              <div class="row" style="gap:6px">
+                <select id="player-sort" style="flex:1" title="视频排序方式">
+                  <option value="import_desc" selected>导入时间倒序</option>
+                  <option value="import_asc">导入时间正序</option>
+                  <option value="name_asc">名称 A-Z</option>
+                </select>
+                <select id="player-cat" style="flex:1" title="按分类筛选">
+                  <option value="">全部分类</option>
+                </select>
+              </div>
+              <div class="row" style="justify-content:space-between;font-size:12px">
+                <label style="display:inline-flex;align-items:center;gap:5px;color:var(--dim);cursor:pointer">
+                  <input type="checkbox" id="player-only-fs"> 仅看有脚本
+                </label>
+                <span class="muted" id="player-list-count">共 0 个</span>
+                <button class="ghost small" id="player-locate" style="padding:2px 7px;font-size:11px">定位当前</button>
+              </div>
+            </div>
+            <div class="player-list" id="player-list"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- OSR 设备连接与运动控制 -->
+    <div class="view" id="view-osr">
+      <h2>OSR / SR6 设备控制</h2>
+      <p class="sub">支持 Wi-Fi（UDP / WebSocket / TCP）、USB 串口与蓝牙 BLE 连接；连接后可在脚本编辑器、视频播放、对比与测试页实时联动真机运动。</p>
+
+      <div class="panel">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px">
+          <div class="row" style="gap:8px">
+            <b>连接方式</b>
+            <span class="badge" id="osr-status-badge">未连接</span>
+            <span class="muted" id="osr-status-detail"></span>
+          </div>
+          <div class="row" style="gap:6px">
+            <button id="osr-btn-connect">连接设备</button>
+            <button id="osr-btn-disconnect" class="ghost" style="display:none">断开连接</button>
+            <button id="osr-btn-center" class="ghost small" disabled>平滑归中 50%</button>
+            <button id="osr-btn-hold" class="ghost small" disabled>保持暂停</button>
+            <button id="osr-btn-estop" class="btn-danger small" disabled>紧急停止 (DSTOP)</button>
+          </div>
+        </div>
+
+        <div class="osr-tabs" id="osr-conn-tabs">
+          <button type="button" class="osr-tab on" data-mode="wifi">Wi-Fi（UDP / WS / TCP）</button>
+          <button type="button" class="osr-tab" data-mode="serial">USB 串口 / 蓝牙串口</button>
+          <button type="button" class="osr-tab" data-mode="ble">蓝牙 BLE</button>
+        </div>
+
+        <!-- Wi-Fi 面板 -->
+        <div id="osr-pane-wifi">
+          <div class="row">
+            <select id="osr-wifi-proto" style="background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 9px">
+              <option value="udp">UDP（推荐 · 默认 8000）</option>
+              <option value="ws">WebSocket（/ws）</option>
+              <option value="tcp">TCP</option>
+            </select>
+            <input type="text" id="osr-host" placeholder="设备 IP 或 tcode.local，如 192.168.1.100" style="flex:1;min-width:180px">
+            <label class="muted">端口 <input type="number" id="osr-port" value="8000" min="1" max="65535" style="width:82px;background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 8px"></label>
+            <label class="muted">HTTP <input type="number" id="osr-http-port" value="80" min="1" max="65535" style="width:70px;background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 8px"></label>
+            <button type="button" id="osr-scan-wifi" class="ghost small">扫描局域网</button>
+            <button type="button" id="osr-probe-http" class="ghost small">探测固件信息</button>
+          </div>
+          <div class="osr-scan-list" id="osr-wifi-list"></div>
+        </div>
+
+        <!-- USB 串口面板 -->
+        <div id="osr-pane-serial" style="display:none">
+          <div class="row">
+            <select id="osr-serial-port" style="flex:1;min-width:220px;background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 9px">
+              <option value="">请先点击「扫描串口」…</option>
+            </select>
+            <label class="muted">波特率
+              <select id="osr-baud" style="background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 9px">
+                <option value="115200" selected>115200（默认）</option>
+                <option value="230400">230400</option>
+                <option value="250000">250000</option>
+                <option value="57600">57600</option>
+              </select>
+            </label>
+            <button type="button" id="osr-scan-serial" class="ghost small">刷新串口</button>
+          </div>
+          <p class="muted" style="margin:8px 0 0">提示：支持 USB 直连（ESP32 / CH340 / CP210x）以及已配对的 Windows 蓝牙标准串口（SPP COM 口）。</p>
+        </div>
+
+        <!-- 蓝牙 BLE 面板 -->
+        <div id="osr-pane-ble" style="display:none">
+          <div class="row">
+            <input type="text" id="osr-ble-addr" placeholder="已选蓝牙地址（点击扫描选择）" style="flex:1;min-width:180px" readonly>
+            <input type="text" id="osr-ble-name" placeholder="设备名称" style="width:180px" readonly>
+            <label class="muted"><input type="checkbox" id="osr-ble-all"> 显示全部 BLE 设备</label>
+            <button type="button" id="osr-scan-ble" class="ghost small">扫描蓝牙 (4s)</button>
+          </div>
+          <p class="muted" style="margin:6px 0 0">自动按优先级匹配 Nordic UART (NUS) / FFE0 / 机械纪元 BLE 特征，并按 20 字节安全分片下发 TCode。</p>
+          <div class="osr-scan-list" id="osr-ble-list"></div>
+        </div>
+      </div>
+
+      <div class="osr-grid">
+        <!-- 左：手动控制与内置测试动作 -->
+        <div class="panel">
+          <div class="row" style="justify-content:space-between;margin-bottom:8px">
+            <b>六轴手动控制</b>
+            <span class="muted" id="osr-live-cmd" style="font-family:monospace"></span>
+          </div>
+          <div id="osr-manual-wrap">
+            <div class="osr-axis-row"><span>L0 上下</span><input type="range" data-osr-slider="L0" min="0" max="100" value="50"><b id="osr-sl-L0">50</b></div>
+            <div class="osr-axis-row"><span>L1 前后</span><input type="range" data-osr-slider="L1" min="0" max="100" value="50"><b id="osr-sl-L1">50</b></div>
+            <div class="osr-axis-row"><span>L2 左右</span><input type="range" data-osr-slider="L2" min="0" max="100" value="50"><b id="osr-sl-L2">50</b></div>
+            <div class="osr-axis-row"><span>R0 扭转</span><input type="range" data-osr-slider="R0" min="0" max="100" value="50"><b id="osr-sl-R0">50</b></div>
+            <div class="osr-axis-row"><span>R1 侧倾</span><input type="range" data-osr-slider="R1" min="0" max="100" value="50"><b id="osr-sl-R1">50</b></div>
+            <div class="osr-axis-row"><span>R2 俯仰</span><input type="range" data-osr-slider="R2" min="0" max="100" value="50"><b id="osr-sl-R2">50</b></div>
+          </div>
+
+          <div style="border-top:1px solid var(--line);margin-top:12px;padding-top:12px">
+            <b>内置测试动作</b>
+            <div class="row" style="margin-top:8px;gap:8px">
+              <select id="osr-pat-kind" style="background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 8px">
+                <option value="sine">正弦平滑</option>
+                <option value="stroke">三角往返</option>
+                <option value="circle">六轴环绕</option>
+              </select>
+              <select id="osr-pat-axis" style="background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 8px">
+                <option value="L0">L0</option><option value="L1">L1</option><option value="L2">L2</option>
+                <option value="R0">R0</option><option value="R1">R1</option><option value="R2">R2</option>
+              </select>
+              <label class="muted">范围 <input type="number" id="osr-pat-low" value="15" min="0" max="100" style="width:54px;background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px"> ~ <input type="number" id="osr-pat-high" value="85" min="0" max="100" style="width:54px;background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px"></label>
+              <label class="muted">频率 <input type="number" id="osr-pat-hz" value="0.6" min="0.1" max="4" step="0.1" style="width:58px;background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px"> Hz</label>
+              <label class="muted">时长 <input type="number" id="osr-pat-sec" value="8" min="1" max="120" style="width:54px;background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px"> s</label>
+            </div>
+            <div class="row" style="margin-top:8px">
+              <button type="button" id="osr-pat-start" class="small" disabled>▶ 运行测试动作</button>
+              <button type="button" id="osr-pat-stop" class="ghost small" disabled>■ 停止保持</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 右：安全限幅与轴参数 -->
+        <div class="panel">
+          <div class="row" style="justify-content:space-between;margin-bottom:8px">
+            <b>安全限幅与轴映射</b>
+            <button type="button" id="osr-save-cfg" class="ghost small">保存参数</button>
+          </div>
+          <div class="row" style="gap:10px;margin-bottom:8px">
+            <label class="muted">TCode 精度
+              <select id="osr-legacy" style="background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 7px">
+                <option value="0">4 位 0000~9999（SR6 / TCode v0.3）</option>
+                <option value="1">3 位 000~999（旧版 OSR2）</option>
+              </select>
+            </label>
+            <label class="muted">发送周期
+              <select id="osr-interval" style="background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 7px">
+                <option value="10">10ms (100Hz)</option>
+                <option value="15" selected>15ms (66Hz)</option>
+                <option value="20">20ms (50Hz)</option>
+                <option value="30">30ms (33Hz)</option>
+              </select>
+            </label>
+          </div>
+          <div class="row" style="gap:10px;margin-bottom:8px">
+            <label class="muted" style="flex:1">全局行程幅度 <input type="range" id="osr-gscale" min="0" max="150" value="100" style="width:120px;vertical-align:middle"> <b id="osr-gscale-v">100%</b></label>
+            <label class="muted"><input type="checkbox" id="osr-ratelimit"> 速率限幅</label>
+            <label class="muted"><input type="number" id="osr-maxsps" value="4" min="0.5" max="10" step="0.5" style="width:54px;background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:3px 5px"> 次/秒</label>
+          </div>
+          <table class="osr-axis-table">
+            <thead><tr><th>轴</th><th>启用</th><th>反向</th><th>下限</th><th>上限</th><th>缩放%</th></tr></thead>
+            <tbody id="osr-axis-cfg-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 原始 TCode 终端与通信日志 -->
+      <div class="panel">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px">
+          <b>原始 TCode 终端与设备日志</b>
+          <div class="row" style="gap:6px">
+            <button type="button" class="ghost small" data-osr-quick="D0">D0 查设备</button>
+            <button type="button" class="ghost small" data-osr-quick="D1">D1 查版本</button>
+            <button type="button" class="ghost small" data-osr-quick="#ME-ZERO-GET">#ME-ZERO-GET 查零位</button>
+            <button type="button" class="ghost small" id="osr-refresh-status">刷新状态</button>
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:8px">
+          <input type="text" id="osr-raw-input" placeholder="输入原始指令，如 L05000I300 R05000I300 或 D1" style="flex:1">
+          <button type="button" id="osr-raw-send" class="small">发送</button>
+        </div>
+        <div class="osr-log-box" id="osr-log-box">尚未连接设备。</div>
+      </div>
     </div>
   </main>
 
@@ -2553,6 +3123,7 @@ INDEX_HTML = r"""<!doctype html>
     <div class="modal-head">
       <b id="detail-name"></b>
       <div class="modal-head-right">
+        <label class="osr-sync-lbl" title="播放详情视频时同步关联脚本到 OSR 设备"><input type="checkbox" id="detail-osr-sync"> 联动 OSR</label>
         <select id="detail-speed" class="speed-sel" title="播放速度（0.25x ~ 1x）">
           <option value="0.25">0.25x</option>
           <option value="0.5">0.5x</option>
@@ -2617,6 +3188,7 @@ INDEX_HTML = r"""<!doctype html>
     <div class="modal-head">
       <b id="compare-name"></b>
       <div class="modal-head-right">
+        <label class="osr-sync-lbl" title="对比播放时将源脚本 6 轴实时输出到 OSR 设备"><input type="checkbox" id="cmp-osr-sync"> 联动 OSR</label>
         <select id="cmp-speed" class="speed-sel" title="同步播放速度（0.25x ~ 1x）">
           <option value="0.25">0.25x</option>
           <option value="0.5">0.5x</option>
@@ -2652,6 +3224,7 @@ INDEX_HTML = r"""<!doctype html>
     <div class="modal-head">
       <b id="play-name"></b>
       <div class="modal-head-right">
+        <label class="osr-sync-lbl" title="播放原片时自动同步关联 funscript 到 OSR 设备"><input type="checkbox" id="play-osr-sync"> 联动 OSR</label>
         <select id="play-speed" class="speed-sel" title="播放速度（0.25x ~ 1x）">
           <option value="0.25">0.25x</option>
           <option value="0.5">0.5x</option>
@@ -2884,11 +3457,11 @@ function funscriptBadge(v) {
 }
 
 // ---- 导航与页面滚动位置记忆 ----
-const _VIEW_LABELS = { library:"原文件", music:"音频分组", dance:"动作分组", tasks:"任务", test:"测试", settings:"设置" };
+const _VIEW_LABELS = { library:"原文件", player:"播放", music:"音频分组", dance:"动作分组", tasks:"任务", test:"测试", osr:"OSR 设备", settings:"设置" };
 const _mainEl = document.querySelector("main");
 if (_mainEl) {
   _mainEl.addEventListener("scroll", () => {
-    if (st.activeView && st.activeView !== "funscript" && !st._restoringScroll) {
+    if (st.activeView && st.activeView !== "funscript" && st.activeView !== "player" && !st._restoringScroll) {
       st.scrollByView[st.activeView] = _mainEl.scrollTop;
     }
     if (st.activeView === "library") _vlistScheduleUpdate();
@@ -2897,15 +3470,16 @@ if (_mainEl) {
 }
 window.addEventListener("resize", () => {
   if (st.activeView === "library") _vlistScheduleUpdate(true);
+  if (st.activeView === "player" && typeof _playerScheduleWindow === "function") _playerScheduleWindow(true);
   _scheduleThumbSync();
 }, { passive: true });
 function _saveCurrentScroll() {
-  if (_mainEl && st.activeView && st.activeView !== "funscript" && !st._restoringScroll) {
+  if (_mainEl && st.activeView && st.activeView !== "funscript" && st.activeView !== "player" && !st._restoringScroll) {
     st.scrollByView[st.activeView] = _mainEl.scrollTop;
   }
 }
 function _restoreViewScroll(name) {
-  if (!_mainEl || !name || name === "funscript" || st.activeView !== name) {
+  if (!_mainEl || !name || name === "funscript" || name === "player" || st.activeView !== name) {
     st._restoringScroll = false;
     return;
   }
@@ -2965,7 +3539,7 @@ async function switchView(name, opts) {
   document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
   document.getElementById("view-"+name).classList.add("active");
   _updateFsBackBtn();
-  if (_mainEl && name !== "funscript") {
+  if (_mainEl && name !== "funscript" && name !== "player") {
     _mainEl.scrollTop = Number(st.scrollByView[name] || 0);
   }
   syncTest3dTimer();
@@ -2974,8 +3548,13 @@ async function switchView(name, opts) {
     if (name==="music" && (force || st.dirty.music || !st.loaded.music)) await loadGroups("music");
     if (name==="dance" && (force || st.dirty.dance || !st.loaded.dance)) await loadGroups("dance");
     if (name==="library" && (force || st.dirty.library || !st.loaded.library)) await refreshLibrary();
+    if (name==="player") {
+      if (!st.videos.length || st.dirty.library) await refreshLibrary();
+      playerEnsureReady(opts || null, oldView === "funscript");
+    }
     if (name==="settings") await refreshConfig();
     if (name==="tasks") await loadTasks();
+    if (name==="osr") await osrRefreshUI(true);
     if (name==="test") {
       if (!st.videos.length || st.dirty.library) await refreshLibrary();
       testPopulate();
@@ -2990,7 +3569,7 @@ async function switchView(name, opts) {
     }
   } finally {
     if (st.activeView === name) {
-      if (name !== "funscript") _restoreViewScroll(name);
+      if (name !== "funscript" && name !== "player") _restoreViewScroll(name);
       else st._restoringScroll = false;
     }
     syncMediaPlayback();
@@ -3051,7 +3630,7 @@ async function refreshConfig() {
   applyGate();
 }
 function applyGate() {
-  document.querySelectorAll(".nav").forEach(b => { if (b.dataset.view!=="settings") b.disabled = !st.configured; });
+  document.querySelectorAll(".nav").forEach(b => { if (b.dataset.view!=="settings" && b.dataset.view!=="osr") b.disabled = !st.configured; });
   applyRunUI(false);
   if (!st.configured) switchView("settings");
 }
@@ -3326,10 +3905,12 @@ function playOne(id, kind, name) {
   $("#play-video").src = base + id;
   $("#play-modal").style.display = "flex";
   syncMediaPlayback();
+  if (typeof _playOsrSync !== "undefined") _playOsrSync.load(kind === "orig" ? id : null);
 }
 function closePlay() {
   const v = $("#play-video");
   try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {}
+  if (typeof _playOsrSync !== "undefined") _playOsrSync.stop();
   $("#play-modal").style.display = "none";
   syncMediaPlayback();
 }
@@ -3818,6 +4399,13 @@ function emuWrite(idx) {
   } catch (e) {
     if (hint) hint.textContent = "写入错误：" + (e && e.message ? e.message : e);
   }
+  const testOsrChk = document.getElementById("test-osr-sync");
+  if (testOsrChk && testOsrChk.checked && typeof OSR_BRIDGE !== "undefined" && OSR_BRIDGE.connected) {
+    OSR_BRIDGE.pushAxes({
+      L0: v.L0 / 99.99, L1: v.L1 / 99.99, L2: v.L2 / 99.99,
+      R0: v.R0 / 99.99, R1: v.R1 / 99.99, R2: v.R2 / 99.99,
+    }, "test");
+  }
 }
 
 function testDrawOsr6(idx) { emuWrite(idx); }
@@ -3848,6 +4436,7 @@ function testTogglePlay() {
     TEST.playing = false; try { v.pause(); } catch(e){}
     document.getElementById("test-play").textContent = "▶ 播放";
     if (TEST.raf) { cancelAnimationFrame(TEST.raf); TEST.raf = null; }
+    if (typeof OSR_BRIDGE !== "undefined" && OSR_BRIDGE.connected) OSR_BRIDGE.hold();
   } else {
     emuReset();                       // 播放前先回正
     TEST.playing = true;
@@ -3965,6 +4554,7 @@ async function showDetail(id) {
   if (!d.ok) { alert(d.error || "获取详情失败"); closeDetail(); return; }
   $("#detail-name").textContent = d.name;
   $("#detail-video").src = "/api/video/" + id;
+  if (typeof _detailOsrSync !== "undefined") _detailOsrSync.load(id);
   const fsLines = (d.funscript_axes || []).map(a =>
     `<div class="di-row"><span>${esc(a.axis)}</span><b>${a.count} 动作 · ${(a.duration_ms/1000).toFixed(1)}s · 速度 ${a.speed}</b></div>`
   ).join("");
@@ -3987,6 +4577,7 @@ async function showDetail(id) {
 function closeDetail() {
   const v = $("#detail-video");
   try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {}
+  if (typeof _detailOsrSync !== "undefined") _detailOsrSync.stop();
   $("#detail-modal").style.display = "none";
   syncMediaPlayback();
 }
@@ -4339,6 +4930,10 @@ async function openCompare(srcId) {
       // 模拟器每帧写，动作才平滑
       const vals = sampleCmpAxes(t);
       writeCmpEmu(vals);
+      const cmpOsrChk = document.getElementById("cmp-osr-sync");
+      if (!v1.paused && !v1.ended && cmpOsrChk && cmpOsrChk.checked && typeof OSR_BRIDGE !== "undefined" && OSR_BRIDGE.connected) {
+        OSR_BRIDGE.pushAxes(vals, "compare");
+      }
       // 进度条/状态行限流到 ~10fps，减少 DOM 开销
       if (!tick._uiLast || now - tick._uiLast >= 100) {
         tick._uiLast = now;
@@ -4441,6 +5036,7 @@ function drawCmpAxes(vals) {
 function closeCompare() {
   if (cmpRafId) { cancelAnimationFrame(cmpRafId); cmpRafId = null; }
   _releaseVid($("#cmp-v1")); _releaseVid($("#cmp-v2"));
+  if (typeof OSR_BRIDGE !== "undefined" && OSR_BRIDGE.connected) OSR_BRIDGE.hold();
   $("#compare-modal").style.display = "none";
   syncMediaPlayback();
 }
@@ -4518,6 +5114,12 @@ window.addEventListener("message", e => {
     if (st.activeView === "library") refreshLibrary();
     else if (st.activeView === "music") loadGroups("music");
     else if (st.activeView === "dance") loadGroups("dance");
+  } else if (msg.type === "osr-status-req") {
+    OSR_BRIDGE.notifyEditor();
+  } else if (msg.type === "osr-estop") {
+    OSR_BRIDGE.estop();
+  } else if (msg.type === "osr-open-panel") {
+    switchView("osr");
   }
 });
 $("#script-select-close").addEventListener("click", closeScriptSelect);
@@ -4985,6 +5587,15 @@ function gridCard(v) {
     markDataDirty("library");
   });
   box.addEventListener("click", e => {
+    const playGrpBtn = e.target.closest(".group-play-btn");
+    if (playGrpBtn) {
+      const gkey = parseInt(playGrpBtn.dataset.gkey, 10);
+      const head = playGrpBtn.closest(".group-head");
+      const nameInp = head ? head.querySelector("input[data-gkey]") : null;
+      const gname = (nameInp ? nameInp.value : playGrpBtn.dataset.gname) || ((type === "music" ? "音乐组 " : "动作组 ") + gkey);
+      switchView("player", { groupFilter: { type, key: gkey, name: gname }, autoplay: true });
+      return;
+    }
     const btn = e.target.closest(".hover-btns button");
     if (btn) {
       const item = btn.closest("[data-vid]");
@@ -5020,6 +5631,14 @@ async function loadGroups(type) {
     const inp=document.createElement("input"); inp.type="text"; inp.value=g.name; inp.dataset.gkey=String(g.key);
     head.appendChild(inp);
     const cnt=document.createElement("span"); cnt.className="muted"; cnt.textContent=g.members.length+" 个"; head.appendChild(cnt);
+    const playBtn=document.createElement("button");
+    playBtn.className="ghost small group-play-btn";
+    playBtn.dataset.gtype=type;
+    playBtn.dataset.gkey=String(g.key);
+    playBtn.dataset.gname=g.name || "";
+    playBtn.textContent="▶ 播放当前分组";
+    playBtn.style.marginLeft="auto";
+    head.appendChild(playBtn);
     div.appendChild(head);
     const body = document.createElement("div"); body.className = "group-body";
     const rep = g.members[0];
@@ -5098,7 +5717,7 @@ function attachAutoHideVideo(v) {
   ["loadedmetadata", "timeupdate", "seeked", "emptied", "play", "pause"].forEach(ev => v.addEventListener(ev, syncHud));
   syncHud();
 }
-["play-video", "detail-video", "cmp-v1", "cmp-v2", "pv-video", "pv-clip", "skel-video"].forEach(id => {
+["play-video", "player-video", "detail-video", "cmp-v1", "cmp-v2", "pv-video", "pv-clip", "skel-video"].forEach(id => {
   attachAutoHideVideo(document.getElementById(id));
 });
 
@@ -5123,6 +5742,7 @@ function bindSpeedControl(selectId, videoIds) {
   });
 }
 bindSpeedControl("play-speed", ["play-video"]);
+bindSpeedControl("player-speed", ["player-video"]);
 bindSpeedControl("detail-speed", ["detail-video"]);
 bindSpeedControl("cmp-speed", ["cmp-v1", "cmp-v2"]);
 
@@ -5165,6 +5785,20 @@ document.addEventListener("keydown", e => {
       return;
     }
   }
+  // 独立播放页快捷键：左右快退/快进 5 秒，PageUp/PageDown 切上下集
+  if (!top && document.getElementById("view-player")?.classList.contains("active")) {
+    const pv = document.getElementById("player-video");
+    if ((e.code === "ArrowLeft" || e.code === "ArrowRight") && !e.ctrlKey && !e.altKey && !e.metaKey && pv && (pv.currentSrc || pv.getAttribute("src"))) {
+      e.preventDefault();
+      pv.currentTime = Math.max(0, Math.min(isFinite(pv.duration) ? pv.duration : 1e9, (pv.currentTime || 0) + (e.code === "ArrowRight" ? 5 : -5)));
+      return;
+    }
+    if ((e.code === "PageUp" || e.code === "PageDown") && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      if (typeof playerStep === "function") playerStep(e.code === "PageDown" ? 1 : -1);
+      return;
+    }
+  }
   if ((e.code !== "Space" && e.key !== " ") || e.ctrlKey || e.altKey || e.metaKey) return;
   let handled = false;
   if (top) {
@@ -5172,6 +5806,8 @@ document.addEventListener("keydown", e => {
     else if (top.id === "compare-modal") handled = _toggleVidEl($("#cmp-v1")) || _toggleVidEl($("#cmp-v2"));
     else if (top.id === "preview-modal") handled = _toggleVidEl($("#skel-video")) || _toggleVidEl($("#pv-video"));
     else if (top.id === "detail-modal") handled = _toggleVidEl($("#detail-video"));
+  } else if (document.getElementById("view-player")?.classList.contains("active")) {
+    handled = _toggleVidEl($("#player-video"));
   } else if (document.getElementById("view-funscript")?.classList.contains("active")) {
     const f = document.getElementById("funscript-tool-frame");
     if (f && f.contentWindow) {
@@ -5192,8 +5828,924 @@ document.addEventListener("keyup", e => {
   }
 });
 
+// ================= OSR / SR6 硬件连接、设备控制页与全站播放联动 =================
+const OSR_AXES = ["L0", "L1", "L2", "R0", "R1", "R2"];
+const OSR_AXIS_LABELS = { L0:"L0 上下", L1:"L1 前后", L2:"L2 左右", R0:"R0 扭转", R1:"R1 侧倾", R2:"R2 俯仰" };
+
+const OSR_BRIDGE = {
+  connected: false,
+  label: "",
+  mode: "disconnected",
+  inFlight: false,
+  pending: null,
+  lastSentAt: 0,
+  minGapMs: 18,
+  applyStatus(s) {
+    if (!s) return;
+    this.connected = !!s.connected;
+    this.label = s.label || "";
+    this.mode = s.mode || (this.connected ? "idle" : "disconnected");
+    const dot = $("#osr-nav-dot");
+    if (dot) dot.classList.toggle("on", this.connected);
+    const mt = $("#osr-mini-txt");
+    if (mt) {
+      mt.textContent = this.connected ? ("OSR：" + (this.label || "已连接")) : "OSR：未连接";
+      mt.classList.toggle("on", this.connected);
+    }
+    const me = $("#osr-mini-estop");
+    if (me) me.style.display = this.connected ? "" : "none";
+    const pc = $("#player-osr-center");
+    if (pc) pc.style.display = this.connected ? "" : "none";
+    const pe = $("#player-osr-estop");
+    if (pe) pe.style.display = this.connected ? "" : "none";
+    document.querySelectorAll(".osr-sync-lbl").forEach(el => {
+      const cb = el.querySelector("input[type=checkbox]");
+      el.classList.toggle("on", this.connected && (!cb || cb.checked));
+    });
+    this.notifyEditor();
+  },
+  notifyEditor() {
+    const f = document.getElementById("funscript-tool-frame");
+    if (!f || !f.contentWindow) return;
+    try {
+      f.contentWindow.postMessage({ type: "osr-status", connected: this.connected, label: this.label }, "*");
+    } catch (e) {}
+  },
+  async refresh() {
+    try {
+      const s = await api("/api/osr/status");
+      this.applyStatus(s);
+      return s;
+    } catch (e) {
+      return null;
+    }
+  },
+  pushAxes(axes, source, immediate) {
+    if (!this.connected) return;
+    this.pending = { axes, source: source || "sync", immediate: !!immediate };
+    this._flush();
+  },
+  _flush() {
+    if (this.inFlight || !this.pending || !this.connected) return;
+    const now = performance.now();
+    const wait = this.minGapMs - (now - this.lastSentAt);
+    if (wait > 2 && !this.pending.immediate) {
+      setTimeout(() => this._flush(), wait);
+      return;
+    }
+    const payload = this.pending;
+    this.pending = null;
+    this.inFlight = true;
+    this.lastSentAt = performance.now();
+    post("/api/osr/axes", payload).then(r => {
+      if (r && r.connected === false) {
+        this.connected = false;
+        this.refresh();
+      }
+    }).catch(() => {}).finally(() => {
+      this.inFlight = false;
+      if (this.pending && this.connected) this._flush();
+    });
+  },
+  hold() {
+    this.pending = null;
+    if (!this.connected) return;
+    post("/api/osr/hold", {}).catch(() => {});
+  },
+  async estop() {
+    this.pending = null;
+    const s = await post("/api/osr/stop", {}).catch(() => null);
+    if (s) { this.applyStatus(s); if (st.activeView === "osr") osrRenderStatus(s); }
+  }
+};
+
+function sampleFunscriptAxes(axesList, tMs) {
+  const vals = { L0: 50, L1: 50, L2: 50, R0: 50, R1: 50, R2: 50 };
+  for (const a of (axesList || [])) {
+    const ax = (a.axis || "").toUpperCase();
+    if (!(ax in vals)) continue;
+    const acts = a.actions;
+    if (!acts || !acts.length) continue;
+    let lo = 0, hi = acts.length - 1, idx = 0;
+    while (lo <= hi) { const m = (lo + hi) >> 1; if (acts[m][0] <= tMs) { idx = m; lo = m + 1; } else hi = m - 1; }
+    if (idx >= acts.length - 1) {
+      vals[ax] = acts[idx][1];
+    } else {
+      const t0 = acts[idx][0], p0 = acts[idx][1];
+      const t1 = acts[idx + 1][0], p1 = acts[idx + 1][1];
+      const span = t1 - t0;
+      const r = span > 0 ? Math.max(0, Math.min(1, (tMs - t0) / span)) : 0;
+      vals[ax] = p0 + (p1 - p0) * r;
+    }
+  }
+  return vals;
+}
+
+function createVideoOsrSync(videoId, checkboxId, sourceName, opts) {
+  const v = document.getElementById(videoId);
+  const cb = document.getElementById(checkboxId);
+  const getOffsetMs = (opts && typeof opts.getOffsetMs === "function") ? opts.getOffsetMs : (() => 0);
+  const onSample = (opts && typeof opts.onSample === "function") ? opts.onSample : null;
+  const onAxesLoaded = (opts && typeof opts.onAxesLoaded === "function") ? opts.onAxesLoaded : null;
+  let axes = [];
+  let rafId = null;
+  let loadSeq = 0;
+  let simT = 0, prevNow = 0;
+
+  function canPush() {
+    return !!OSR_BRIDGE.connected && (!cb || cb.checked);
+  }
+  function needLoop() {
+    return !!(v && !v.paused && !v.ended && axes.length && (onSample || canPush()));
+  }
+  function stopLoop(sendHold) {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    prevNow = 0;
+    if (sendHold && OSR_BRIDGE.connected) OSR_BRIDGE.hold();
+  }
+  function emitAt(tSec, immediate) {
+    if (!axes.length) return;
+    const tMs = Math.max(0, tSec * 1000 + (getOffsetMs() || 0));
+    const vals = sampleFunscriptAxes(axes, tMs);
+    if (onSample) onSample(vals, axes);
+    if (canPush()) OSR_BRIDGE.pushAxes(vals, sourceName, !!immediate);
+  }
+  function tick(now) {
+    rafId = null;
+    if (!needLoop()) return;
+    const dt = prevNow ? Math.min((now - prevNow) / 1000, 0.1) : 0;
+    prevNow = now;
+    simT += dt * (v.playbackRate || 1);
+    const drift = Math.abs(simT - (v.currentTime || 0));
+    if (drift > 0.25) simT = v.currentTime || 0;
+    emitAt(simT, false);
+    rafId = requestAnimationFrame(tick);
+  }
+  function startLoop() {
+    if (!needLoop()) return;
+    simT = v.currentTime || 0;
+    prevNow = 0;
+    if (!rafId) rafId = requestAnimationFrame(tick);
+  }
+  if (v) {
+    v.addEventListener("play", startLoop);
+    v.addEventListener("pause", () => stopLoop(true));
+    v.addEventListener("ended", () => stopLoop(true));
+    v.addEventListener("seeked", () => {
+      simT = v.currentTime || 0;
+      emitAt(simT, true);
+    });
+  }
+  if (cb) {
+    cb.addEventListener("change", () => {
+      OSR_BRIDGE.applyStatus({ connected: OSR_BRIDGE.connected, label: OSR_BRIDGE.label, mode: OSR_BRIDGE.mode });
+      if (cb.checked) startLoop();
+      else {
+        if (OSR_BRIDGE.connected) OSR_BRIDGE.hold();
+        if (!onSample) stopLoop(false);
+      }
+    });
+  }
+  return {
+    async load(vid) {
+      const seq = ++loadSeq;
+      stopLoop(false);
+      axes = [];
+      if (onAxesLoaded) onAxesLoaded([]);
+      if (!vid) return;
+      try {
+        const d = await api("/api/funscript/" + vid);
+        if (seq !== loadSeq) return;
+        axes = (d.axes || []).filter(a => a.actions && a.actions.length);
+        if (onAxesLoaded) onAxesLoaded(axes);
+        if (v && !v.paused && !v.ended) startLoop();
+        else if (axes.length && onSample) onSample(sampleFunscriptAxes(axes, 0), axes);
+      } catch (e) {}
+    },
+    stop() {
+      loadSeq++;
+      axes = [];
+      if (onAxesLoaded) onAxesLoaded([]);
+      stopLoop(true);
+    }
+  };
+}
+const _playOsrSync = createVideoOsrSync("play-video", "play-osr-sync", "player");
+const _detailOsrSync = createVideoOsrSync("detail-video", "detail-osr-sync", "detail");
+["cmp-osr-sync", "test-osr-sync"].forEach(id => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener("change", () => {
+    OSR_BRIDGE.applyStatus({ connected: OSR_BRIDGE.connected, label: OSR_BRIDGE.label, mode: OSR_BRIDGE.mode });
+    if (!el.checked && OSR_BRIDGE.connected) OSR_BRIDGE.hold();
+  });
+});
+
+// ---- 独立播放页（默认按导入时间倒序，默认不自动联动 OSR，虚拟列表+零缩放抽屉）----
+const PL_ROW_H = 60;
+const PL_OVERSCAN = 4;
+const PLAYER = {
+  items: [],
+  curId: null,
+  curIdx: -1,
+  offsetMs: 0,
+  groupFilter: null,
+  drawerState: "normal",
+  visibleAxes: new Set(),
+  lastAxisInt: {},
+  barBoxes: {},
+  barFills: {},
+  barVals: {},
+  vStart: -1,
+  vEnd: -1,
+  vCols: 0,
+  vRaf: null,
+  vForce: false,
+};
+(function initPlayerAxisStrip() {
+  const strip = $("#player-axes-strip");
+  if (!strip) return;
+  const colors = { L0:"#5b8cff", L1:"#4bd08a", L2:"#ffb454", R0:"#c084fc", R1:"#38bdf8", R2:"#fb7185" };
+  strip.innerHTML = OSR_AXES.map(a => `
+    <div class="p-ax" id="p-ax-box-${a}" style="display:none">
+      <div class="p-ax-top"><span>${OSR_AXIS_LABELS[a]}</span><span id="p-ax-v-${a}">50</span></div>
+      <div class="p-ax-bar"><div class="p-ax-fill" id="p-ax-f-${a}" style="background:${colors[a]};transform:scaleX(0.5)"></div></div>
+    </div>`).join("");
+  OSR_AXES.forEach(a => {
+    PLAYER.barBoxes[a] = $("#p-ax-box-" + a);
+    PLAYER.barFills[a] = $("#p-ax-f-" + a);
+    PLAYER.barVals[a] = $("#p-ax-v-" + a);
+  });
+})();
+function _playerUpdateAxesUI(vals) {
+  for (const a of PLAYER.visibleAxes) {
+    const v = Math.max(0, Math.min(100, Number(vals && vals[a] != null ? vals[a] : 50)));
+    if (PLAYER.barFills[a]) PLAYER.barFills[a].style.transform = `scaleX(${(v / 100).toFixed(3)})`;
+    const iv = Math.round(v);
+    if (PLAYER.lastAxisInt[a] !== iv) {
+      PLAYER.lastAxisInt[a] = iv;
+      if (PLAYER.barVals[a]) PLAYER.barVals[a].textContent = iv;
+    }
+  }
+}
+const _dedicatedPlayerSync = createVideoOsrSync("player-video", "player-osr-sync", "dedicated-player", {
+  getOffsetMs: () => PLAYER.offsetMs,
+  onSample: vals => _playerUpdateAxesUI(vals),
+  onAxesLoaded: axes => {
+    const b = $("#player-script-badge");
+    const strip = $("#player-axes-strip");
+    const present = new Set((axes || []).map(a => (a.axis || "").toUpperCase()).filter(ax => OSR_AXES.includes(ax)));
+    PLAYER.visibleAxes = present;
+    PLAYER.lastAxisInt = {};
+    if (strip) strip.style.display = present.size ? "grid" : "none";
+    for (const a of OSR_AXES) {
+      if (PLAYER.barBoxes[a]) PLAYER.barBoxes[a].style.display = present.has(a) ? "" : "none";
+    }
+    if (!b) return;
+    if (present.size) {
+      b.textContent = `${present.size} 轴脚本`;
+      b.className = "badge done";
+    } else {
+      b.textContent = "无脚本";
+      b.className = "badge dim";
+    }
+  }
+});
+
+function _playerSyncCats() {
+  const sel = $("#player-cat");
+  if (!sel) return;
+  const prev = sel.value;
+  sel.innerHTML = '<option value="">全部分类</option>' + (st.cats || []).map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+  if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev;
+}
+
+function _playerUpdateGroupBar() {
+  const bar = $("#player-group-bar");
+  const lbl = $("#player-group-label");
+  if (!bar || !lbl) return;
+  if (PLAYER.groupFilter) {
+    const kind = PLAYER.groupFilter.type === "music" ? "音频分组" : "动作分组";
+    const text = `${kind}：${PLAYER.groupFilter.name}`;
+    lbl.textContent = text;
+    lbl.title = text;
+    bar.style.display = "flex";
+  } else {
+    bar.style.display = "none";
+  }
+}
+
+function playerRebuildList() {
+  _playerSyncCats();
+  _playerUpdateGroupBar();
+  const q = ($("#player-search")?.value || "").trim().toLowerCase();
+  const sortBy = $("#player-sort")?.value || "import_desc";
+  const catId = $("#player-cat")?.value ? Number($("#player-cat").value) : null;
+  const onlyFs = !!$("#player-only-fs")?.checked;
+  const gf = PLAYER.groupFilter;
+
+  let list = (st.videos || []).filter(v => {
+    if (gf) {
+      const gval = gf.type === "music" ? v.music_group : v.dance_group;
+      if (gval !== gf.key) return false;
+    }
+    if (q && !(v.name || "").toLowerCase().includes(q)) return false;
+    if (catId != null && !(v.cats || []).includes(catId)) return false;
+    if (onlyFs && !(v.funscript_count > 0)) return false;
+    return true;
+  });
+
+  if (sortBy === "import_desc") {
+    list.sort((a, b) => (b.id - a.id));
+  } else if (sortBy === "import_asc") {
+    list.sort((a, b) => (a.id - b.id));
+  } else if (sortBy === "name_asc") {
+    list.sort((a, b) => (a.name || "").localeCompare(b.name || "", "zh-CN"));
+  }
+
+  PLAYER.items = list;
+  PLAYER.curIdx = PLAYER.curId != null ? list.findIndex(v => v.id === PLAYER.curId) : -1;
+  PLAYER.vStart = -1;
+  PLAYER.vEnd = -1;
+  PLAYER.vCols = 0;
+
+  const cntEl = $("#player-list-count");
+  if (cntEl) cntEl.textContent = `共 ${list.length} 个`;
+  const box = $("#player-list");
+  if (!box) return;
+  if (!list.length) {
+    box.innerHTML = '<div class="muted" style="padding:18px;text-align:center;font-size:12px">没有符合条件的视频</div>';
+    _playerUpdateHeader();
+    return;
+  }
+  box.innerHTML = '<div class="pl-spacer" id="player-list-spacer"><div class="pl-win" id="player-list-win"></div></div>';
+  _playerRenderWindow(true);
+  _playerUpdateHeader();
+}
+
+function _playerCalcCols(box) {
+  if (PLAYER.drawerState !== "wide") return 1;
+  const w = Math.max(0, (box ? box.clientWidth : 540) - 12);
+  return Math.max(2, Math.floor((w + 6) / 256));
+}
+
+function _playerRenderWindow(force) {
+  const box = $("#player-list");
+  if (!box || PLAYER.drawerState === "collapsed" || !PLAYER.items.length) return;
+  const spacer = $("#player-list-spacer");
+  const win = $("#player-list-win");
+  if (!spacer || !win) return;
+
+  const cols = _playerCalcCols(box);
+  const totalRows = Math.ceil(PLAYER.items.length / cols);
+  spacer.style.height = (totalRows * PL_ROW_H) + "px";
+
+  const viewH = box.clientHeight || 600;
+  const scrollTop = box.scrollTop || 0;
+  const startRow = Math.max(0, Math.floor(scrollTop / PL_ROW_H) - PL_OVERSCAN);
+  const endRow = Math.min(totalRows, Math.ceil((scrollTop + viewH) / PL_ROW_H) + PL_OVERSCAN);
+  const startIdx = startRow * cols;
+  const endIdx = Math.min(PLAYER.items.length, endRow * cols);
+
+  if (!force && startIdx === PLAYER.vStart && endIdx === PLAYER.vEnd && cols === PLAYER.vCols) return;
+  PLAYER.vStart = startIdx;
+  PLAYER.vEnd = endIdx;
+  PLAYER.vCols = cols;
+
+  win.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+  win.style.transform = `translate3d(0, ${startRow * PL_ROW_H}px, 0)`;
+
+  const parts = [];
+  for (let i = startIdx; i < endIdx; i++) {
+    const v = PLAYER.items[i];
+    const active = v.id === PLAYER.curId ? " active" : "";
+    const dur = _fmtVidTime(v.duration || 0);
+    const fsTag = v.funscript_count > 0 ? `<span class="pl-fs">${v.funscript_count}轴</span>` : `<span>无脚本</span>`;
+    const dt = (v.created_at || "").slice(5, 16).replace("T", " ");
+    parts.push(`<div class="pl-item${active}" data-idx="${i}" data-vid="${v.id}">
+      <span class="pl-idx">${i + 1}</span>
+      <img class="pl-thumb" src="/api/thumb/${v.id}" loading="lazy" decoding="async" alt="">
+      <div class="pl-info">
+        <div class="pl-name" title="${esc(v.name)}">${esc(v.name)}</div>
+        <div class="pl-meta"><span>${dur}</span>${fsTag}${dt ? `<span>${esc(dt)}</span>` : ""}</div>
+      </div>
+    </div>`);
+  }
+  win.innerHTML = parts.join("");
+}
+
+function _playerScheduleWindow(force) {
+  if (force) PLAYER.vForce = true;
+  if (PLAYER.vRaf) return;
+  PLAYER.vRaf = requestAnimationFrame(() => {
+    PLAYER.vRaf = null;
+    const f = PLAYER.vForce;
+    PLAYER.vForce = false;
+    _playerRenderWindow(f);
+  });
+}
+
+function _playerUpdateHeader() {
+  const total = PLAYER.items.length;
+  const pos = PLAYER.curIdx >= 0 ? (PLAYER.curIdx + 1) : 0;
+  const badge = $("#player-pos-badge");
+  if (badge) badge.textContent = `${pos} / ${total}`;
+  const cur = PLAYER.curIdx >= 0 ? PLAYER.items[PLAYER.curIdx] : (PLAYER.curId != null ? st.videoMap.get(PLAYER.curId) : null);
+  const titleEl = $("#player-title");
+  if (titleEl) {
+    titleEl.textContent = cur ? cur.name : "未选择视频";
+    titleEl.title = cur ? cur.name : "";
+  }
+}
+
+function _playerHighlightCurrent(scrollIntoView) {
+  const box = $("#player-list");
+  if (!box) return;
+  if (scrollIntoView && PLAYER.curIdx >= 0 && PLAYER.drawerState !== "collapsed") {
+    const cols = _playerCalcCols(box);
+    const row = Math.floor(PLAYER.curIdx / cols);
+    const top = row * PL_ROW_H;
+    const viewH = box.clientHeight || 600;
+    if (top < box.scrollTop || top + PL_ROW_H > box.scrollTop + viewH) {
+      box.scrollTop = Math.max(0, top - Math.floor((viewH - PL_ROW_H) / 2));
+    }
+    _playerRenderWindow(false);
+  }
+  box.querySelectorAll(".pl-item.active").forEach(el => el.classList.remove("active"));
+  if (PLAYER.curId == null) return;
+  const item = box.querySelector(`.pl-item[data-vid="${PLAYER.curId}"]`);
+  if (item) item.classList.add("active");
+}
+
+function playerLoadIndex(idx, autoplay) {
+  if (!PLAYER.items.length) {
+    PLAYER.curId = null;
+    PLAYER.curIdx = -1;
+    const v = $("#player-video");
+    if (v) { v.pause(); v.removeAttribute("src"); v.load(); }
+    if ($("#player-empty")) $("#player-empty").style.display = "";
+    _dedicatedPlayerSync.stop();
+    _playerUpdateHeader();
+    return;
+  }
+  const safeIdx = ((idx % PLAYER.items.length) + PLAYER.items.length) % PLAYER.items.length;
+  const item = PLAYER.items[safeIdx];
+  PLAYER.curIdx = safeIdx;
+  PLAYER.curId = item.id;
+  if ($("#player-empty")) $("#player-empty").style.display = "none";
+  const v = $("#player-video");
+  if (v) {
+    v.src = "/api/video/" + item.id;
+    const spd = parseFloat($("#player-speed")?.value || "1") || 1;
+    try { v.playbackRate = spd; } catch (e) {}
+    if (autoplay) v.play().catch(() => {});
+  }
+  _dedicatedPlayerSync.load(item.id);
+  _playerUpdateHeader();
+  _playerHighlightCurrent(true);
+  // 后台预热下一集脚本到服务端 LRU 缓存，切下一集零等待
+  if (PLAYER.items.length > 1) {
+    const nextItem = PLAYER.items[(safeIdx + 1) % PLAYER.items.length];
+    if (nextItem && nextItem.funscript_count > 0) {
+      fetch("/api/funscript/" + nextItem.id).catch(() => {});
+    }
+  }
+}
+
+function playerStep(delta) {
+  if (!PLAYER.items.length) return;
+  const mode = $("#player-mode")?.value || "seq";
+  if (mode === "shuffle" && PLAYER.items.length > 1) {
+    let next = Math.floor(Math.random() * PLAYER.items.length);
+    if (next === PLAYER.curIdx) next = (next + 1) % PLAYER.items.length;
+    playerLoadIndex(next, true);
+    return;
+  }
+  const base = PLAYER.curIdx >= 0 ? PLAYER.curIdx : 0;
+  playerLoadIndex(base + delta, true);
+}
+
+function playerEnsureReady(opts, reloadScript) {
+  const o = opts || {};
+  const hasGroup = !!(o.groupFilter && o.groupFilter.type != null && o.groupFilter.key != null);
+  if (hasGroup) {
+    PLAYER.groupFilter = o.groupFilter;
+    if ($("#player-search")) $("#player-search").value = "";
+    if ($("#player-cat")) $("#player-cat").value = "";
+    if ($("#player-only-fs")) $("#player-only-fs").checked = false;
+  }
+  playerRebuildList();
+  if (hasGroup) {
+    playerLoadIndex(0, !!o.autoplay);
+    return;
+  }
+  if (o.videoId != null) {
+    const idx = PLAYER.items.findIndex(v => v.id === o.videoId);
+    if (idx >= 0) { playerLoadIndex(idx, !!o.autoplay); return; }
+  }
+  if (PLAYER.curId == null && PLAYER.items.length) {
+    playerLoadIndex(0, !!o.autoplay);
+  } else if (PLAYER.curId != null) {
+    if (reloadScript) _dedicatedPlayerSync.load(PLAYER.curId);
+    _playerHighlightCurrent(false);
+    if (o.autoplay) { const v = $("#player-video"); if (v) v.play().catch(() => {}); }
+  }
+}
+
+(function bindPlayerEvents() {
+  const v = $("#player-video");
+  const playBtn = $("#player-playpause");
+  const syncPlayBtn = () => {
+    if (!playBtn || !v) return;
+    playBtn.textContent = (v.paused || v.ended) ? "▶ 播放" : "⏸ 暂停";
+  };
+  if (v) {
+    v.addEventListener("play", syncPlayBtn);
+    v.addEventListener("pause", syncPlayBtn);
+    v.addEventListener("ended", () => {
+      syncPlayBtn();
+      const mode = $("#player-mode")?.value || "seq";
+      if (!PLAYER.items.length) return;
+      if (mode === "loop-one") {
+        v.currentTime = 0;
+        v.play().catch(() => {});
+      } else if (mode === "seq") {
+        playerLoadIndex((PLAYER.curIdx >= 0 ? PLAYER.curIdx : 0) + 1, true);
+      } else if (mode === "shuffle") {
+        playerStep(1);
+      }
+    });
+  }
+  $("#player-playpause")?.addEventListener("click", () => _toggleVidEl($("#player-video")));
+  $("#player-prev")?.addEventListener("click", () => playerStep(-1));
+  $("#player-next")?.addEventListener("click", () => playerStep(1));
+  $("#player-list")?.addEventListener("scroll", () => _playerScheduleWindow(false), { passive: true });
+  $("#player-list")?.addEventListener("click", e => {
+    const row = e.target.closest(".pl-item");
+    if (!row) return;
+    const idx = Number(row.dataset.idx);
+    if (Number.isFinite(idx)) playerLoadIndex(idx, true);
+  });
+  let _plSearchTimer = null;
+  $("#player-search")?.addEventListener("input", () => {
+    if (_plSearchTimer) clearTimeout(_plSearchTimer);
+    _plSearchTimer = setTimeout(playerRebuildList, 120);
+  });
+  $("#player-sort")?.addEventListener("change", playerRebuildList);
+  $("#player-cat")?.addEventListener("change", playerRebuildList);
+  $("#player-only-fs")?.addEventListener("change", playerRebuildList);
+  $("#player-group-clear")?.addEventListener("click", () => {
+    PLAYER.groupFilter = null;
+    playerRebuildList();
+  });
+  $("#player-locate")?.addEventListener("click", () => _playerHighlightCurrent(true));
+  const _drawerOrder = ["collapsed", "normal", "wide"];
+  function setPlayerDrawerState(nextState) {
+    const state = _drawerOrder.includes(nextState) ? nextState : "normal";
+    PLAYER.drawerState = state;
+    const lay = $("#player-layout");
+    if (lay) {
+      lay.classList.toggle("drawer-wide", state === "wide");
+      lay.classList.toggle("drawer-collapsed", state === "collapsed");
+    }
+    const leftBtn = $("#player-drawer-left");
+    const rightBtn = $("#player-drawer-right");
+    if (leftBtn) {
+      leftBtn.disabled = (state === "wide");
+      leftBtn.title = state === "collapsed" ? "打开播放列表（标准）" : (state === "normal" ? "继续向左展开播放列表" : "已展开到最大");
+    }
+    if (rightBtn) {
+      rightBtn.disabled = (state === "collapsed");
+      rightBtn.title = state === "wide" ? "还原为标准侧边列表" : (state === "normal" ? "向右完全收起播放列表" : "已收起");
+    }
+    const openBtn = $("#player-open-drawer-btn");
+    if (openBtn) openBtn.style.display = (state === "collapsed") ? "" : "none";
+    document.querySelectorAll("#player-drawer-seg button[data-dstate]").forEach(b => {
+      b.classList.toggle("on", b.dataset.dstate === state);
+    });
+    if (state !== "collapsed") {
+      _playerScheduleWindow(true);
+    }
+  }
+  $("#player-open-drawer-btn")?.addEventListener("click", () => setPlayerDrawerState("normal"));
+  $("#player-drawer-left")?.addEventListener("click", () => {
+    const cur = _drawerOrder.indexOf(PLAYER.drawerState || "normal");
+    setPlayerDrawerState(_drawerOrder[Math.min(_drawerOrder.length - 1, cur + 1)]);
+  });
+  $("#player-drawer-right")?.addEventListener("click", () => {
+    const cur = _drawerOrder.indexOf(PLAYER.drawerState || "normal");
+    setPlayerDrawerState(_drawerOrder[Math.max(0, cur - 1)]);
+  });
+  $("#player-drawer-seg")?.addEventListener("click", e => {
+    const b = e.target.closest("button[data-dstate]");
+    if (b) setPlayerDrawerState(b.dataset.dstate);
+  });
+  setPlayerDrawerState("normal");
+  $("#player-offset")?.addEventListener("input", e => {
+    PLAYER.offsetMs = parseInt(e.target.value, 10) || 0;
+    const el = $("#player-offset-val");
+    if (el) el.textContent = (PLAYER.offsetMs >= 0 ? "+" : "") + PLAYER.offsetMs + "ms";
+  });
+  $("#player-osr-link")?.addEventListener("click", () => switchView("osr"));
+  $("#player-osr-center")?.addEventListener("click", async () => {
+    const s = await post("/api/osr/center", { duration_ms: 450 }).catch(() => null);
+    if (s) OSR_BRIDGE.applyStatus(s);
+  });
+  $("#player-osr-estop")?.addEventListener("click", () => OSR_BRIDGE.estop());
+  $("#player-edit-script")?.addEventListener("click", () => {
+    if (PLAYER.curId == null) return;
+    loadFunscriptTool(PLAYER.curId);
+    switchView("funscript", { skipLoad: true });
+  });
+})();
+
+// ---- OSR 设备控制页逻辑 ----
+let _osrConnTab = "wifi";
+let _osrStatusTimer = null;
+let _osrSerialScanned = false;
+
+function _osrBuildAxisCfgTable(axesCfg) {
+  const tb = $("#osr-axis-cfg-body");
+  if (!tb) return;
+  tb.innerHTML = OSR_AXES.map(a => {
+    const c = (axesCfg && axesCfg[a]) || { enabled:true, invert:false, min:0, max:100, scale:100 };
+    return `<tr data-ax="${a}">
+      <td><b>${OSR_AXIS_LABELS[a]}</b></td>
+      <td><input type="checkbox" data-f="enabled" ${c.enabled !== false ? "checked" : ""}></td>
+      <td><input type="checkbox" data-f="invert" ${c.invert ? "checked" : ""}></td>
+      <td><input type="number" data-f="min" min="0" max="100" value="${Math.round(c.min ?? 0)}"></td>
+      <td><input type="number" data-f="max" min="0" max="100" value="${Math.round(c.max ?? 100)}"></td>
+      <td><input type="number" data-f="scale" min="0" max="200" value="${Math.round(c.scale ?? 100)}"></td>
+    </tr>`;
+  }).join("");
+}
+function _osrReadConfigForm() {
+  const axes = {};
+  document.querySelectorAll("#osr-axis-cfg-body tr[data-ax]").forEach(tr => {
+    const a = tr.dataset.ax;
+    axes[a] = {
+      enabled: !!tr.querySelector('[data-f="enabled"]').checked,
+      invert: !!tr.querySelector('[data-f="invert"]').checked,
+      min: Number(tr.querySelector('[data-f="min"]').value) || 0,
+      max: Number(tr.querySelector('[data-f="max"]').value) || 100,
+      scale: Number(tr.querySelector('[data-f="scale"]').value) || 100,
+    };
+  });
+  let transport = "udp";
+  if (_osrConnTab === "wifi") transport = $("#osr-wifi-proto").value || "udp";
+  else if (_osrConnTab === "serial") transport = "serial";
+  else transport = "ble";
+  return {
+    transport,
+    host: ($("#osr-host").value || "").trim(),
+    port: parseInt($("#osr-port").value, 10) || 8000,
+    http_port: parseInt($("#osr-http-port").value, 10) || 80,
+    serial_port: $("#osr-serial-port").value || "",
+    baud: parseInt($("#osr-baud").value, 10) || 115200,
+    ble_address: ($("#osr-ble-addr").value || "").trim(),
+    ble_name: ($("#osr-ble-name").value || "").trim(),
+    legacy: $("#osr-legacy").value === "1",
+    interval_ms: parseInt($("#osr-interval").value, 10) || 15,
+    global_scale: parseFloat($("#osr-gscale").value) || 100,
+    rate_limit: !!$("#osr-ratelimit").checked,
+    max_strokes_per_sec: parseFloat($("#osr-maxsps").value) || 4,
+    axes,
+  };
+}
+function _osrSetTab(mode) {
+  _osrConnTab = mode;
+  document.querySelectorAll("#osr-conn-tabs .osr-tab").forEach(b => b.classList.toggle("on", b.dataset.mode === mode));
+  $("#osr-pane-wifi").style.display = mode === "wifi" ? "" : "none";
+  $("#osr-pane-serial").style.display = mode === "serial" ? "" : "none";
+  $("#osr-pane-ble").style.display = mode === "ble" ? "" : "none";
+  if (mode === "serial" && !_osrSerialScanned) osrScanSerial();
+}
+function osrRenderStatus(s, fillForm) {
+  if (!s) return;
+  OSR_BRIDGE.applyStatus(s);
+  const on = !!s.connected;
+  const badge = $("#osr-status-badge");
+  if (badge) {
+    badge.textContent = on ? ("已连接 · " + (s.mode || "idle")) : "未连接";
+    badge.className = "badge " + (on ? "done" : "");
+  }
+  const det = $("#osr-status-detail");
+  if (det) {
+    const info = s.device_info || {};
+    const extra = [s.label, info.friendly_name, info.tcode_version].filter(Boolean).join(" · ");
+    det.textContent = on ? extra : (s.last_error ? ("最近错误：" + s.last_error) : "");
+  }
+  $("#osr-btn-connect").style.display = on ? "none" : "";
+  $("#osr-btn-disconnect").style.display = on ? "" : "none";
+  ["osr-btn-center", "osr-btn-hold", "osr-btn-estop", "osr-pat-start", "osr-pat-stop"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !on;
+  });
+  const lc = $("#osr-live-cmd");
+  if (lc) lc.textContent = s.last_cmd ? (`帧#${s.sent_frames} · ${s.last_cmd}`) : "";
+  const lb = $("#osr-log-box");
+  if (lb && Array.isArray(s.logs)) {
+    lb.textContent = s.logs.length ? s.logs.join("\n") : "暂无日志。";
+    lb.scrollTop = lb.scrollHeight;
+  }
+  if (fillForm && s.config) {
+    const c = s.config;
+    const t = c.transport || "udp";
+    if (t === "serial") _osrSetTab("serial");
+    else if (t === "ble") _osrSetTab("ble");
+    else { _osrSetTab("wifi"); $("#osr-wifi-proto").value = t; }
+    $("#osr-host").value = c.host || "192.168.1.1";
+    $("#osr-port").value = c.port || 8000;
+    $("#osr-http-port").value = c.http_port || 80;
+    $("#osr-baud").value = String(c.baud || 115200);
+    $("#osr-ble-addr").value = c.ble_address || "";
+    $("#osr-ble-name").value = c.ble_name || "";
+    $("#osr-legacy").value = c.legacy ? "1" : "0";
+    $("#osr-interval").value = String(c.interval_ms || 15);
+    $("#osr-gscale").value = String(Math.round(c.global_scale ?? 100));
+    $("#osr-gscale-v").textContent = Math.round(c.global_scale ?? 100) + "%";
+    $("#osr-ratelimit").checked = !!c.rate_limit;
+    $("#osr-maxsps").value = String(c.max_strokes_per_sec ?? 4);
+    _osrBuildAxisCfgTable(c.axes);
+    if (c.serial_port) {
+      const sel = $("#osr-serial-port");
+      if (![...sel.options].some(o => o.value === c.serial_port)) {
+        const o = document.createElement("option");
+        o.value = c.serial_port; o.textContent = c.serial_port;
+        sel.appendChild(o);
+      }
+      sel.value = c.serial_port;
+    }
+  }
+}
+async function osrRefreshUI(fillForm) {
+  const s = await OSR_BRIDGE.refresh();
+  if (s) osrRenderStatus(s, !!fillForm);
+  if (!_osrSerialScanned) osrScanSerial();
+}
+async function osrScanSerial() {
+  _osrSerialScanned = true;
+  const sel = $("#osr-serial-port");
+  const prev = sel.value;
+  const r = await api("/api/osr/scan/serial");
+  const ports = (r && r.ports) || [];
+  sel.innerHTML = ports.length
+    ? ports.map(p => `<option value="${esc(p.port)}">${p.likely ? "★ " : ""}${esc(p.port)} — ${esc(p.description)}${p.vid ? ` (${p.vid}:${p.pid})` : ""}</option>`).join("")
+    : '<option value="">未检测到可用串口</option>';
+  if (prev && ports.some(p => p.port === prev)) sel.value = prev;
+}
+
+document.querySelectorAll("#osr-conn-tabs .osr-tab").forEach(b => b.addEventListener("click", () => _osrSetTab(b.dataset.mode)));
+$("#osr-mini-txt").addEventListener("click", () => switchView("osr"));
+$("#osr-mini-estop").addEventListener("click", () => OSR_BRIDGE.estop());
+$("#osr-gscale").addEventListener("input", e => { $("#osr-gscale-v").textContent = e.target.value + "%"; });
+$("#osr-scan-serial").addEventListener("click", osrScanSerial);
+$("#osr-scan-wifi").addEventListener("click", async () => {
+  const btn = $("#osr-scan-wifi");
+  btn.disabled = true; btn.textContent = "扫描中…";
+  $("#osr-wifi-list").innerHTML = '<div class="muted">正在局域网广播探测 + 解析 mDNS…</div>';
+  try {
+    const r = await post("/api/osr/scan/wifi", { port: parseInt($("#osr-port").value, 10) || 8000 });
+    const devs = (r && r.devices) || [];
+    if (!devs.length) {
+      $("#osr-wifi-list").innerHTML = '<div class="muted">未发现响应设备（SR6 可直接手动输入设备 IP 或 tcode.local，再点「探测固件信息」）。</div>';
+      return;
+    }
+    $("#osr-wifi-list").innerHTML = devs.map(d => `
+      <div class="osr-scan-item matched" data-ip="${esc(d.host)}" data-port="${d.udp_port || d.port || 8000}">
+        <div><b>${esc(d.host)}:${d.udp_port || d.port || 8000}</b> <span class="muted">${esc(d.friendly_name || d.reply || d.source || "")}</span></div>
+        <span class="badge done">选用</span>
+      </div>`).join("");
+    $("#osr-wifi-list").querySelectorAll(".osr-scan-item").forEach(el => {
+      el.addEventListener("click", () => {
+        $("#osr-host").value = el.dataset.ip;
+        $("#osr-port").value = el.dataset.port;
+      });
+    });
+  } finally {
+    btn.disabled = false; btn.textContent = "扫描局域网";
+  }
+});
+$("#osr-probe-http").addEventListener("click", async () => {
+  const host = ($("#osr-host").value || "").trim();
+  if (!host) { alert("请先输入设备 IP 或主机名"); return; }
+  const r = await post("/api/osr/probe_http", { host, http_port: parseInt($("#osr-http-port").value, 10) || 80 });
+  if (!r.ok) { alert("HTTP 探测失败：" + (r.info_error || r.settings_error || "无法访问")); return; }
+  if (r.udp_port) $("#osr-port").value = r.udp_port;
+  const zeros = Object.entries(r.zero || {}).map(([k, v]) => `${k}: ${v}us`).join("\n");
+  alert(`探测成功：${r.friendly_name || host}\nTCode版本：${r.tcode_version || "-"}\nUDP端口：${r.udp_port || 8000}` + (zeros ? ("\n\n舵机零位：\n" + zeros) : ""));
+});
+$("#osr-scan-ble").addEventListener("click", async () => {
+  const btn = $("#osr-scan-ble");
+  btn.disabled = true; btn.textContent = "扫描中 (4s)…";
+  $("#osr-ble-list").innerHTML = '<div class="muted">正在扫描周边蓝牙 BLE 设备…</div>';
+  try {
+    const r = await post("/api/osr/scan/ble", { timeout: 4.0, show_all: !!$("#osr-ble-all").checked });
+    if (!r.ok) { $("#osr-ble-list").innerHTML = `<div class="muted">扫描失败：${esc(r.error || "")}</div>`; return; }
+    const devs = r.devices || [];
+    const total = r.total_scanned || devs.length;
+    const filt = r.filtered_out || 0;
+    const summary = `<div class="muted" style="margin-bottom:4px">共扫到 ${total} 个 BLE 信号，已自动过滤 ${filt} 个非目标设备（手机/耳机/键鼠/匿名广播等）</div>`;
+    if (!devs.length) {
+      $("#osr-ble-list").innerHTML = summary + '<div class="muted">未发现匹配的目标设备（名称含 机械纪元/OSR/SR6/TCode/ESP32 或含串口 GATT UUID）；若设备改过自定义名，可勾选「显示全部 BLE 设备」再扫。</div>';
+      return;
+    }
+    $("#osr-ble-list").innerHTML = summary + devs.map(d => `
+      <div class="osr-scan-item ${d.matched ? "matched" : ""}" style="${d.excluded ? "opacity:.55" : ""}" data-addr="${esc(d.address)}" data-name="${esc(d.name)}">
+        <div>${d.matched ? `<span class="badge done">${esc(d.reason || "匹配")}</span> ` : (d.excluded ? '<span class="badge">消费电子</span> ' : "")}<b>${esc(d.name)}</b> <span class="muted">${esc(d.address)} · RSSI ${d.rssi > -999 ? d.rssi + "dBm" : "-"}</span></div>
+        <span class="badge">选中</span>
+      </div>`).join("");
+    $("#osr-ble-list").querySelectorAll(".osr-scan-item").forEach(el => {
+      el.addEventListener("click", () => {
+        $("#osr-ble-addr").value = el.dataset.addr;
+        $("#osr-ble-name").value = el.dataset.name;
+      });
+    });
+  } finally {
+    btn.disabled = false; btn.textContent = "扫描蓝牙 (4s)";
+  }
+});
+$("#osr-btn-connect").addEventListener("click", async () => {
+  const btn = $("#osr-btn-connect");
+  btn.disabled = true; btn.textContent = "连接中…";
+  try {
+    const r = await post("/api/osr/connect", _osrReadConfigForm());
+    osrRenderStatus(r, false);
+    if (!r.ok) alert("连接失败：" + (r.error || "未知错误"));
+  } finally {
+    btn.disabled = false; btn.textContent = "连接设备";
+  }
+});
+$("#osr-btn-disconnect").addEventListener("click", async () => {
+  const r = await post("/api/osr/disconnect", {});
+  osrRenderStatus(r, false);
+});
+$("#osr-btn-center").addEventListener("click", async () => {
+  document.querySelectorAll("[data-osr-slider]").forEach(sl => {
+    sl.value = "50";
+    const lbl = document.getElementById("osr-sl-" + sl.dataset.osrSlider);
+    if (lbl) lbl.textContent = "50";
+  });
+  const r = await post("/api/osr/center", { duration_ms: 600 });
+  osrRenderStatus(r, false);
+});
+$("#osr-btn-hold").addEventListener("click", async () => {
+  const r = await post("/api/osr/hold", {});
+  osrRenderStatus(r, false);
+});
+$("#osr-btn-estop").addEventListener("click", () => OSR_BRIDGE.estop());
+$("#osr-save-cfg").addEventListener("click", async () => {
+  const r = await post("/api/osr/config", _osrReadConfigForm());
+  osrRenderStatus(r, false);
+  alert("OSR 参数已保存");
+});
+$("#osr-manual-wrap").addEventListener("input", e => {
+  const sl = e.target.closest("[data-osr-slider]");
+  if (!sl) return;
+  const ax = sl.dataset.osrSlider;
+  const val = parseFloat(sl.value);
+  const lbl = document.getElementById("osr-sl-" + ax);
+  if (lbl) lbl.textContent = String(Math.round(val));
+  if (OSR_BRIDGE.connected) {
+    const axes = {};
+    document.querySelectorAll("[data-osr-slider]").forEach(el => { axes[el.dataset.osrSlider] = parseFloat(el.value); });
+    OSR_BRIDGE.pushAxes(axes, "manual");
+  }
+});
+$("#osr-pat-start").addEventListener("click", async () => {
+  const r = await post("/api/osr/pattern", {
+    kind: $("#osr-pat-kind").value,
+    axis: $("#osr-pat-axis").value,
+    low: parseFloat($("#osr-pat-low").value) || 15,
+    high: parseFloat($("#osr-pat-high").value) || 85,
+    hz: parseFloat($("#osr-pat-hz").value) || 0.6,
+    seconds: parseFloat($("#osr-pat-sec").value) || 8,
+  });
+  osrRenderStatus(r, false);
+  if (!r.ok) alert(r.error || "启动失败");
+});
+$("#osr-pat-stop").addEventListener("click", async () => {
+  const r = await post("/api/osr/hold", {});
+  osrRenderStatus(r, false);
+});
+$("#osr-raw-send").addEventListener("click", async () => {
+  const cmd = ($("#osr-raw-input").value || "").trim();
+  if (!cmd) return;
+  const r = await post("/api/osr/raw", { command: cmd });
+  if (!r.ok) alert(r.error || "发送失败");
+  await osrRefreshUI(false);
+});
+$("#osr-raw-input").addEventListener("keydown", e => { if (e.key === "Enter") $("#osr-raw-send").click(); });
+document.querySelectorAll("[data-osr-quick]").forEach(btn => {
+  btn.addEventListener("click", async () => {
+    const r = await post("/api/osr/raw", { command: btn.dataset.osrQuick });
+    if (!r.ok) alert(r.error || "发送失败");
+    await osrRefreshUI(false);
+  });
+});
+$("#osr-refresh-status").addEventListener("click", () => osrRefreshUI(false));
+
 // ---- 启动 ----
-(async function init(){ await refreshConfig(); if (st.configured) { switchView("library"); } })();
+(async function init(){ await refreshConfig(); OSR_BRIDGE.refresh(); if (st.configured) { switchView("library"); } })();
 </script>
 </body>
 </html>

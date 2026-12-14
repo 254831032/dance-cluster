@@ -6,12 +6,12 @@
   <title>脚本编辑器</title>
   <style>
     :root {
-      --bg: #0b1120;
-      --card: #151f32;
-      --panel: #0f172a;
-      --border: #283548;
+      --bg: #07080a;
+      --card: #101216;
+      --panel: #08090c;
+      --border: #20242c;
       --text: #f1f5f9;
-      --muted: #94a3b8;
+      --muted: #8b94a3;
       --primary: #3b82f6;
       --primary-hover: #2563eb;
       --accent: #10b981;
@@ -24,7 +24,7 @@
     .container { width: 100%; max-width: 1260px; margin: 0 auto; }
     header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; flex-wrap: wrap; gap: 10px; }
     h1 { font-size: 1.32rem; margin: 0; }
-    .badge { font-size: 0.78rem; padding: 4px 10px; border-radius: 999px; background: #1e293b; color: var(--muted); border: 1px solid var(--border); }
+    .badge { font-size: 0.78rem; padding: 4px 10px; border-radius: 999px; background: #14171d; color: var(--muted); border: 1px solid var(--border); }
 
     .grid-2 { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 14px; margin-bottom: 14px; }
     @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }
@@ -36,7 +36,7 @@
     .dropzone {
       border: 2px dashed var(--border); border-radius: 8px; padding: 14px;
       text-align: center; cursor: pointer; transition: border-color .2s, background .2s;
-      background: rgba(15, 23, 42, 0.45);
+      background: #0a0b0e;
     }
     .dropzone:hover, .dropzone.dragover { border-color: var(--primary); background: rgba(59, 130, 246, 0.08); }
     .dropzone .title { font-weight: 600; font-size: 0.94rem; }
@@ -58,11 +58,11 @@
     .axis-swatch { width: 10px; height: 10px; border-radius: 2px; }
     .dof-select {
       padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border);
-      background: #1e293b; color: var(--text); font-size: 0.75rem;
+      background: #14171d; color: var(--text); font-size: 0.75rem;
     }
     .edit-pill {
       padding: 2px 7px; border-radius: 4px; font-size: 0.72rem; cursor: pointer;
-      background: #1e293b; border: 1px solid var(--border); color: var(--muted);
+      background: #14171d; border: 1px solid var(--border); color: var(--muted);
     }
     .axis-chip.editing .edit-pill {
       background: #f59e0b; color: #1c1917; border-color: #f59e0b; font-weight: 700;
@@ -112,9 +112,9 @@
     .speed-group span { color: var(--muted); margin-right: 2px; }
     .speed-btn {
       padding: 2px 6px; font-size: 0.72rem; border-radius: 4px;
-      background: #1e293b; border: 1px solid var(--border); color: var(--muted); font-weight: 600;
+      background: #14171d; border: 1px solid var(--border); color: var(--muted); font-weight: 600;
     }
-    .speed-btn:hover { color: var(--text); background: #283548; }
+    .speed-btn:hover { color: var(--text); background: #20242c; }
     .speed-btn.active { background: var(--primary); border-color: var(--primary); color: #fff; }
 
     .sim-box {
@@ -127,7 +127,7 @@
     }
     .sim-controls-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .render-switch {
-      display: inline-flex; background: #1e293b; border: 1px solid var(--border);
+      display: inline-flex; background: #14171d; border: 1px solid var(--border);
       border-radius: 5px; padding: 2px; gap: 2px;
     }
     .render-switch button {
@@ -140,13 +140,13 @@
     .view-btns { display: flex; gap: 3px; }
     .view-btns button {
       padding: 2px 6px; font-size: 0.71rem; border-radius: 4px;
-      background: #1e293b; border: 1px solid var(--border); color: var(--text); font-weight: 500;
+      background: #14171d; border: 1px solid var(--border); color: var(--text); font-weight: 500;
     }
-    .view-btns button:hover { background: #334155; }
+    .view-btns button:hover { background: #222630; }
     .sim-canvas-wrap {
       position: relative; width: 100%; height: 245px; border-radius: 6px;
-      background: radial-gradient(circle at 50% 45%, #16233b 0%, #070b14 100%);
-      border: 1px solid #1e293b; overflow: hidden;
+      background: radial-gradient(circle at 50% 45%, #12141a 0%, #050608 100%);
+      border: 1px solid #1d2028; overflow: hidden;
     }
     #sim3dCanvas { width: 100%; height: 100%; display: block; cursor: grab; }
     #sim3dCanvas:active { cursor: grabbing; }
@@ -160,7 +160,7 @@
       margin-top: 6px; font-size: 0.74rem; font-variant-numeric: tabular-nums;
     }
     .osr-cell {
-      background: #131c2e; border: 1px solid #1e293b; border-radius: 4px;
+      background: #0d0f13; border: 1px solid #1d2028; border-radius: 4px;
       padding: 3px 6px; display: flex; justify-content: space-between;
     }
     .osr-cell span:first-child { color: var(--muted); }
@@ -179,19 +179,39 @@
     .tool-tab.active { background: var(--primary); color: #fff; }
     .tool-tab.select-mode.active { background: var(--warn); color: #1c1917; }
 
+    .heatmap-container {
+      position: relative; width: 100%; height: 28px; background: #050608;
+      border: 1px solid var(--border); border-bottom: 0; border-radius: 8px 8px 0 0; overflow: hidden;
+    }
+    #heatmapCanvas { width: 100%; height: 100%; display: block; cursor: pointer; }
     .canvas-container {
-      position: relative; width: 100%; height: 230px; background: var(--panel);
-      border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
+      position: relative; width: 100%; height: 245px; background: #050608;
+      border: 1px solid var(--border); border-radius: 0 0 8px 8px; overflow: hidden;
     }
     #waveCanvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
+    .speed-legend {
+      display: inline-flex; align-items: center; gap: 6px; font-size: 0.75rem; color: var(--muted);
+    }
+    .speed-legend-bar {
+      width: 68px; height: 7px; border-radius: 999px;
+      background: linear-gradient(90deg, #3b82f6 0%, #06b6d4 22%, #22c55e 45%, #eab308 68%, #f97316 84%, #ef4444 100%);
+    }
+    .wave-toggle-lbl {
+      display: inline-flex; align-items: center; gap: 4px; font-size: 0.78rem; color: var(--muted);
+      background: #14171d; border: 1px solid var(--border); border-radius: 5px; padding: 3px 8px; cursor: pointer; margin: 0; user-select: none;
+    }
+    .point-info-pill {
+      font-size: 0.76rem; color: #38bdf8; font-family: ui-monospace, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+    }
     .canvas-tip {
       margin-top: 8px; font-size: 0.79rem; color: var(--muted);
-      display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+      display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; align-items: center;
     }
 
     /* 分轨范围扩展面板 */
     .range-panel {
-      background: rgba(15, 23, 42, 0.75); border: 1px solid rgba(245, 158, 11, 0.35);
+      background: #0d0f13; border: 1px solid rgba(245, 158, 11, 0.35);
       border-radius: 8px; padding: 14px; margin-bottom: 14px;
     }
     .range-header {
@@ -205,10 +225,17 @@
     @media (max-width: 960px) { .range-grid { grid-template-columns: 1fr 1fr; } }
     @media (max-width: 600px) { .range-grid { grid-template-columns: 1fr; } }
 
+    .ref-pills { display: inline-flex; background: #08090c; border: 1px solid var(--border); border-radius: 6px; padding: 2px; gap: 3px; }
+    .ref-pill {
+      padding: 3px 9px; border-radius: 4px; font-size: 0.75rem; font-weight: 600;
+      background: transparent; color: var(--muted); cursor: pointer; user-select: none; border: 1px solid transparent;
+    }
+    .ref-pill:hover { color: var(--text); }
+    .ref-pill.active { background: rgba(56, 189, 248, 0.18); border-color: rgba(56, 189, 248, 0.55); color: #7dd3fc; }
     .mode-pills { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
     .mode-pill {
       padding: 7px 8px; border-radius: 6px; font-size: 0.8rem; font-weight: 600;
-      background: #1e293b; border: 1px solid var(--border); color: var(--text); cursor: pointer; text-align: center;
+      background: #14171d; border: 1px solid var(--border); color: var(--text); cursor: pointer; text-align: center;
     }
     .mode-pill.active {
       background: rgba(245, 158, 11, 0.22); border-color: #f59e0b; color: #fcd34d;
@@ -217,6 +244,20 @@
     .slider-row { display: flex; align-items: center; gap: 10px; }
     input[type="range"] { flex: 1; accent-color: #f59e0b; cursor: pointer; }
     .range-val-input { width: 78px !important; text-align: center; font-weight: 700; }
+    .range-limit-bar {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
+      margin-top: 10px; padding-top: 10px; border-top: 1px dashed #252a35;
+      font-size: 0.78rem; color: var(--muted);
+    }
+    .range-limit-group { display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .range-limit-group label { display: inline-flex; align-items: center; gap: 4px; margin: 0; color: var(--text); font-size: 0.78rem; }
+    .range-limit-group input[type="number"] {
+      width: 60px; padding: 3px 6px; font-size: 0.8rem; text-align: center; background: #14171d;
+    }
+    .range-lock-lbl {
+      display: inline-flex; align-items: center; gap: 6px; margin: 0; cursor: pointer;
+      color: #cbd5e1; user-select: none;
+    }
 
     /* 通用表单 */
     .controls-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
@@ -233,7 +274,7 @@
     .ext-suffix {
       display: inline-flex; align-items: center; padding: 0 10px;
       border: 1px solid var(--border); border-left: 0; border-radius: 0 6px 6px 0;
-      background: #1e293b; color: var(--muted); font-size: 0.85rem; user-select: none; white-space: nowrap;
+      background: #14171d; color: var(--muted); font-size: 0.85rem; user-select: none; white-space: nowrap;
     }
     .nudge-group { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; align-items: center; }
     button {
@@ -243,8 +284,8 @@
     }
     button:hover:not(:disabled) { background: var(--primary-hover); }
     button:disabled { opacity: 0.4; cursor: not-allowed; }
-    button.ghost { background: #1e293b; border: 1px solid var(--border); color: var(--text); font-weight: 500; }
-    button.ghost:hover:not(:disabled) { background: #283548; }
+    button.ghost { background: #14171d; border: 1px solid var(--border); color: var(--text); font-weight: 500; }
+    button.ghost:hover:not(:disabled) { background: #20242c; }
     button.accent { background: var(--accent); color: #052e16; }
     button.accent:hover:not(:disabled) { background: #059669; color: #fff; }
     button.warn { background: rgba(245, 158, 11, 0.18); border: 1px solid rgba(245, 158, 11, 0.45); color: #fcd34d; }
@@ -256,7 +297,7 @@
     .save-mode-bar {
       display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
       padding: 8px 12px; border-radius: 7px; margin-bottom: 12px; font-size: 0.82rem;
-      border: 1px solid var(--border); background: rgba(15, 23, 42, 0.7);
+      border: 1px solid var(--border); background: #0d0f13;
     }
     .save-mode-bar.writeback {
       border-color: rgba(16, 185, 129, 0.45); background: rgba(16, 185, 129, 0.1);
@@ -284,20 +325,118 @@
     .history-files { color: var(--muted); font-size: 0.75rem; margin-top: 4px; word-break: break-all; }
     .htag {
       display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 0.72rem; font-weight: 600;
-      background: #1e293b; color: var(--muted); margin-right: 4px;
+      background: #14171d; color: var(--muted); margin-right: 4px;
     }
     .htag.backup { color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.4); }
     .htag.save { color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.4); }
     .htag.rollback { color: #c084fc; border: 1px solid rgba(192, 132, 252, 0.4); }
     .htag.source { color: #60a5fa; border: 1px solid rgba(96, 165, 250, 0.4); }
     .htag.cur { color: #34d399; border: 1px solid rgba(16, 185, 129, 0.5); background: rgba(16, 185, 129, 0.14); }
+    .osr-hdr-bar { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .osr-sync-pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+      background: #14171d; border: 1px solid var(--border); font-size: 0.78rem; color: var(--muted); cursor: pointer; user-select: none;
+    }
+    .osr-sync-pill.on { color: #34d399; border-color: rgba(16, 185, 129, 0.55); background: rgba(16, 185, 129, 0.12); }
+    .osr-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #64748b; }
+    .osr-sync-pill.on .osr-dot { background: #34d399; box-shadow: 0 0 6px #34d399; }
+    button.danger { background: rgba(239, 68, 68, 0.22); border: 1px solid #ef4444; color: #fca5a5; padding: 4px 9px; font-size: 0.76rem; }
+    button.danger:hover:not(:disabled) { background: #ef4444; color: #fff; }
+
+    /* 脚本诊断与清理（Funscript Doctor） */
+    .doctor-card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 10px; padding: 12px 16px; margin-bottom: 14px;
+    }
+    .doctor-head {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+    }
+    .doctor-title-group { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .doctor-title { font-weight: 700; font-size: 0.94rem; color: #f8fafc; }
+    .doctor-pill {
+      font-size: 0.74rem; padding: 2px 9px; border-radius: 999px; font-weight: 600;
+      border: 1px solid var(--border); background: #14171d; color: var(--muted);
+    }
+    .doctor-pill.ok { color: #34d399; border-color: rgba(16, 185, 129, 0.45); background: rgba(16, 185, 129, 0.12); }
+    .doctor-pill.warn { color: #fbbf24; border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.12); }
+    .doctor-pill.err { color: #f87171; border-color: rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.12); }
+    .doctor-tracks-bar {
+      display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; padding-bottom: 8px;
+      border-bottom: 1px solid #1a1e26;
+    }
+    .doc-tr-chip {
+      font-size: 0.73rem; padding: 3px 8px; border-radius: 6px; cursor: pointer;
+      background: #0b0d11; border: 1px solid var(--border); color: var(--muted);
+      display: inline-flex; align-items: center; gap: 5px;
+    }
+    .doc-tr-chip:hover { border-color: #3b82f6; color: var(--text); }
+    .doc-tr-chip.active { border-color: #f59e0b; color: #fcd34d; background: rgba(245, 158, 11, 0.12); }
+    .doc-tr-dot { width: 7px; height: 7px; border-radius: 50%; background: #34d399; }
+    .doc-tr-dot.warn { background: #fbbf24; }
+    .doc-tr-dot.err { background: #ef4444; }
+    .doctor-body { margin-top: 10px; display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px; }
+    @media (max-width: 920px) { .doctor-body { grid-template-columns: 1fr; } }
+    .doctor-issues { display: flex; flex-direction: column; gap: 6px; }
+    .doctor-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 6px 10px; border-radius: 7px; background: #0a0b0e; border: 1px solid #1c2028; font-size: 0.8rem;
+    }
+    .doctor-row.sev-err { border-left: 3px solid #ef4444; }
+    .doctor-row.sev-warn { border-left: 3px solid #f59e0b; }
+    .doctor-row.sev-info { border-left: 3px solid #38bdf8; }
+    .doctor-row-name { font-weight: 600; color: var(--text); }
+    .doctor-row-desc { font-size: 0.72rem; color: var(--muted); margin-left: 6px; }
+    .doctor-row-right { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .doctor-cnt { font-family: ui-monospace, Consolas, monospace; font-weight: 700; color: #fbbf24; }
+    .doctor-row.sev-err .doctor-cnt { color: #f87171; }
+    .doctor-ok-box {
+      padding: 14px; border-radius: 8px; background: rgba(16, 185, 129, 0.08);
+      border: 1px solid rgba(16, 185, 129, 0.35); color: #34d399; font-size: 0.83rem; font-weight: 600;
+    }
+    .doctor-controls {
+      display: flex; flex-direction: column; gap: 10px;
+      background: #0a0b0e; border: 1px solid #1c2028; border-radius: 8px; padding: 10px 12px;
+    }
+    .doctor-thresh-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+    @media (max-width: 720px) { .doctor-thresh-grid { grid-template-columns: repeat(2, 1fr); } }
+    .doctor-opt-row {
+      display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center;
+      font-size: 0.76rem; color: #cbd5e1;
+    }
+    .doctor-opt-row label { display: inline-flex; align-items: center; gap: 4px; margin: 0; cursor: pointer; color: #cbd5e1; user-select: none; }
+    .doctor-opt-row label.muted-opt { color: var(--muted); }
+    .doctor-thresh-item label { font-size: 0.72rem; color: var(--muted); margin-bottom: 3px; }
+    .doctor-thresh-item input[type="number"] { padding: 5px 7px; font-size: 0.8rem; background: #12141a; }
+    .doctor-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .doctor-actions button { padding: 5px 10px; font-size: 0.78rem; }
+    .doctor-subtools {
+      display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+      padding-top: 8px; border-top: 1px dashed #20242c; font-size: 0.76rem; color: var(--muted);
+    }
+    .doctor-subtools input[type="number"] { width: 54px; padding: 3px 6px; font-size: 0.76rem; background: #12141a; }
+    .doctor-preview-bar {
+      display: none; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+      margin-top: 10px; padding: 8px 12px; border-radius: 8px;
+      background: rgba(56, 189, 248, 0.10); border: 1px solid rgba(56, 189, 248, 0.45); font-size: 0.8rem;
+    }
+    .doctor-preview-bar.show { display: flex; }
+    .doctor-preview-text { color: #bae6fd; font-weight: 600; }
   </style>
 </head>
 <body>
 <div class="container">
   <header>
     <h1>脚本编辑器</h1>
-    <span class="badge">实体/透视双渲染 · 分轨框选扩展 · 媒体编码与帧率监控</span>
+    <div class="osr-hdr-bar">
+      <label class="osr-sync-pill" id="osrSyncPill" title="开启后播放或拖动时间轴时实时驱动已连接的 OSR 真机">
+        <span class="osr-dot"></span>
+        <input type="checkbox" id="osrSyncToggle" />
+        <span id="osrSyncText">OSR 未连接</span>
+      </label>
+      <button type="button" class="ghost" id="osrOpenPanelBtn" style="padding:4px 9px; font-size:0.76rem;">设备连接</button>
+      <button type="button" class="danger" id="osrEstopBtn" style="display:none;">急停</button>
+      <span class="badge">实体/透视双渲染 · 分轨框选扩展 · 媒体编码与帧率监控</span>
+    </div>
   </header>
 
   <div class="grid-2">
@@ -390,27 +529,114 @@
   <!-- 交互式 Canvas 波形图（含框选模式） -->
   <div class="card">
     <div class="canvas-header">
-      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
         <div class="tool-tabs">
-          <button type="button" class="tool-tab active" id="modePanBtn">平移 / 点击定位</button>
+          <button type="button" class="tool-tab active" id="modePanBtn">平移 / 点编辑</button>
           <button type="button" class="tool-tab select-mode" id="modeSelectBtn">滑动框选动作点</button>
         </div>
         <button type="button" class="ghost" id="selectAllBtn" style="padding:4px 9px; font-size:0.78rem;">全选当前轨</button>
         <button type="button" class="ghost" id="clearSelectBtn" style="padding:4px 9px; font-size:0.78rem;">清除选区</button>
+        <button type="button" class="ghost" id="deletePointsBtn" style="padding:4px 9px; font-size:0.78rem;" disabled title="删除选中的动作点 (Del)">删点</button>
+        <button type="button" class="ghost" id="undoPointBtn" style="padding:4px 9px; font-size:0.78rem;" disabled title="撤回上一步修改 (Ctrl+Z)">撤回</button>
+        <label class="wave-toggle-lbl" title="按瞬时速度(0~400+ pos/s)为当前编辑轨道波形着色">
+          <input type="checkbox" id="speedColorToggle" checked /> 速度着色
+        </label>
       </div>
-      <div style="display:flex; gap:6px; align-items:center;">
-        <span id="cursorTimeLabel" style="font-variant-numeric:tabular-nums; color:var(--muted); margin-right:6px;">0.000 s</span>
+      <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+        <span class="speed-legend" title="波形及热力图速度着色标尺：蓝(慢)→绿(中)→黄→橙→红(快)">
+          <span>0</span><span class="speed-legend-bar"></span><span>400+ pos/s</span>
+        </span>
+        <span id="cursorTimeLabel" style="font-variant-numeric:tabular-nums; color:var(--muted); margin:0 4px;">0.000 s</span>
         <button type="button" class="ghost" id="zoomInBtn" style="padding:4px 10px;">放大 +</button>
         <button type="button" class="ghost" id="zoomOutBtn" style="padding:4px 10px;">缩小 -</button>
         <button type="button" class="ghost" id="resetViewBtn" style="padding:4px 10px;">重置视野</button>
       </div>
     </div>
+    <div class="heatmap-container" title="全局速度热力图总览：点击或拖拽可快速跳转缩放视野">
+      <canvas id="heatmapCanvas"></canvas>
+    </div>
     <div class="canvas-container">
       <canvas id="waveCanvas"></canvas>
     </div>
     <div class="canvas-tip">
-      <span>提示：鼠标悬停波形图时按住 <b>Ctrl + 拖拽</b> 可快速框选（也支持 <b>Alt + 拖拽</b>）；<b>Shift + 拖拽</b> 调整整体偏移；<b>空格</b> 播放/暂停；<b>← / → 或小键盘 4 / 6</b> 平滑移动视频</span>
-      <span id="selectionInfoLabel" style="color:#fbbf24; font-weight:600;">当前选区：未框选（默认作用于整条轨道）</span>
+      <span>提示：<b>点击/拖拽动作点</b>直接编辑（拖拽时按 <b>Shift</b> 锁定时间仅调高度，<b>Ctrl+点击</b>多选，<b>双击空白</b>插点，<b>↑/↓</b>微调，<b>Del</b>删点，<b>Ctrl+Z</b>撤回）；<b>Ctrl+拖拽空白</b>快速框选；<b>Shift+拖拽空白</b>整体偏移</span>
+      <span style="display:inline-flex; gap:10px; align-items:center; flex-wrap:wrap;">
+        <span id="pointInfoLabel" class="point-info-pill"></span>
+        <span id="selectionInfoLabel" style="color:#fbbf24; font-weight:600;">当前选区：未框选（默认作用于整条轨道）</span>
+      </span>
+    </div>
+  </div>
+
+  <!-- 脚本诊断与清理（Funscript Doctor） -->
+  <div class="doctor-card" id="doctorCard">
+    <div class="doctor-head">
+      <div class="doctor-title-group">
+        <span class="doctor-title">🩺 脚本诊断与清理（Funscript Doctor）</span>
+        <span id="doctorStatusPill" class="doctor-pill">未加载脚本</span>
+        <span id="doctorTrackLabel" style="font-size:0.78rem; color:var(--muted);"></span>
+      </div>
+      <div style="display:flex; gap:6px; align-items:center;">
+        <button type="button" class="ghost" id="doctorToggleBtn" style="padding:3px 9px; font-size:0.75rem;">收起面板</button>
+      </div>
+    </div>
+
+    <div id="doctorPreviewBar" class="doctor-preview-bar">
+      <span id="doctorPreviewText" class="doctor-preview-text"></span>
+      <div style="display:flex; gap:6px;">
+        <button type="button" class="accent" id="doctorApplyPreviewBtn" style="padding:4px 12px; font-size:0.78rem;">✓ 应用此修改</button>
+        <button type="button" class="ghost" id="doctorCancelPreviewBtn" style="padding:4px 10px; font-size:0.78rem;">✕ 取消预览 (Esc)</button>
+      </div>
+    </div>
+
+    <div id="doctorCollapseBody">
+      <div id="doctorTracksBar" class="doctor-tracks-bar" style="display:none;"></div>
+      <div class="doctor-body">
+        <div id="doctorIssuesBox" class="doctor-issues">
+          <div style="color:var(--muted); font-size:0.8rem;">加载脚本后自动执行 10 项结构与运动质量体检（超速跳变、过密时间点、微小抖动、长静止段等）。</div>
+        </div>
+        <div class="doctor-controls">
+          <div class="doctor-thresh-grid">
+            <div class="doctor-thresh-item">
+              <label for="doctorSpeedLimit">速度上限 (pos/s)</label>
+              <input type="number" id="doctorSpeedLimit" value="500" min="50" max="5000" step="25" />
+            </div>
+            <div class="doctor-thresh-item">
+              <label for="doctorMinGapMs">最小间隔 (ms)</label>
+              <input type="number" id="doctorMinGapMs" value="30" min="5" max="200" step="5" />
+            </div>
+            <div class="doctor-thresh-item">
+              <label for="doctorTimingRun" title="连续至少多少段相邻间隔小于最小间隔才判定为连续过密（孤立单点不误报）">连续过密段数</label>
+              <input type="number" id="doctorTimingRun" value="3" min="1" max="20" step="1" />
+            </div>
+            <div class="doctor-thresh-item">
+              <label for="doctorGapSec">静止死区 (秒)</label>
+              <input type="number" id="doctorGapSec" value="5" min="1" max="60" step="1" />
+            </div>
+          </div>
+          <div class="doctor-opt-row" title="勾选「一键清理 / 批量清理」要执行的步骤；微小抖动默认不勾选以免误删震颤设计">
+            <label><input type="checkbox" id="docOptRepair" checked /> 结构修复</label>
+            <label><input type="checkbox" id="docOptLimit" checked /> 限速削峰</label>
+            <label><input type="checkbox" id="docOptTiming" checked /> 清理连续过密</label>
+            <label class="muted-opt" title="微小抖动可能是震颤/静止锚点设计，默认不处理；勾选后将按下方抽稀容限清理"><input type="checkbox" id="docOptJitter" /> 清理微小抖动(默认关)</label>
+          </div>
+          <div class="doctor-actions">
+            <button type="button" class="warn" id="doctorPreviewCleanBtn" disabled title="按上方勾选项预览清理效果（不破坏原数据，波形虚线对比）">🔍 预览一键清理</button>
+            <button type="button" class="ghost" id="doctorLimitOnlyBtn" disabled title="不删点，仅按速度上限压平超速跳变（防 OSR 舵机超速）">仅限速削峰</button>
+            <button type="button" class="ghost" id="doctorCleanAllBtn" disabled title="按上方勾选项批量清理全部已加载轨道（每轨支持 Ctrl+Z 撤回）">批量清理全部轨道</button>
+          </div>
+          <div class="doctor-subtools">
+            <span>进阶清理（支持选区或整轨，均先预览）：</span>
+            <label style="display:inline-flex;align-items:center;gap:4px;margin:0;">
+              抽稀容限 <input type="number" id="doctorSimplifyTol" value="2" min="0.5" max="15" step="0.5" />
+            </label>
+            <button type="button" class="ghost" id="doctorSimplifyBtn" disabled style="padding:3px 8px;font-size:0.75rem;" title="Douglas-Peucker 抽稀：去除冗余共线点与微小抖动">预览抽稀</button>
+            <label style="display:inline-flex;align-items:center;gap:4px;margin:0;">
+              平滑半径 <input type="number" id="doctorSmoothRad" value="2" min="1" max="8" step="1" />
+            </label>
+            <button type="button" class="ghost" id="doctorSmoothBtn" disabled style="padding:3px 8px;font-size:0.75rem;" title="邻域滑动平均平滑曲线，保留首尾点">预览平滑</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -420,6 +646,10 @@
       <div class="range-title">
         <span>分轨运动范围扩展（加运动值）</span>
         <span id="editingTrackBadge" class="badge" style="background:rgba(245,158,11,0.2); color:#fcd34d; border-color:#f59e0b;">当前轨道：未加载</span>
+        <div class="ref-pills" title="选择判断提升/降低方向的基准方式">
+          <div class="ref-pill active" data-ref-mode="mid50">基准：固定中立位 50</div>
+          <div class="ref-pill" data-ref-mode="slope" title="按相邻点斜率与波峰波谷自动识别运动方向：低于50的波峰也能提升，高于50的波谷也能降低，斜坡按比例平滑过渡">基准：相邻斜率/波峰波谷</div>
+        </div>
       </div>
       <div style="display:flex; gap:8px;">
         <button type="button" class="ghost" id="resetTrackRangeBtn" style="padding:5px 10px; font-size:0.78rem;">重置当前轨扩展</button>
@@ -429,11 +659,11 @@
 
     <div class="range-grid">
       <div>
-        <label>1. 扩展方向模式（以中立位 50 为基准）</label>
+        <label id="expandDirModeLabel">1. 扩展方向模式（以中立位 50 为基准）</label>
         <div class="mode-pills">
-          <div class="mode-pill" data-exp-mode="pos">1. 正轴 (&gt;50)</div>
-          <div class="mode-pill" data-exp-mode="neg">2. 负轴 (&lt;50)</div>
-          <div class="mode-pill active" data-exp-mode="both">3. 范围 (正负同扩)</div>
+          <div class="mode-pill" data-exp-mode="pos" id="expModePosPill">1. 正轴 (&gt;50)</div>
+          <div class="mode-pill" data-exp-mode="neg" id="expModeNegPill">2. 负轴 (&lt;50)</div>
+          <div class="mode-pill active" data-exp-mode="both" id="expModeBothPill">3. 范围 (正负同扩)</div>
         </div>
       </div>
 
@@ -456,6 +686,20 @@
       <div style="font-size:0.78rem; color:var(--muted); padding-bottom:6px;" id="rangePreviewStat">
         受影响点数：0
       </div>
+    </div>
+
+    <div class="range-limit-bar">
+      <div class="range-limit-group">
+        <span>上下限限制（作用于扩展 / 拖拽 / ↑↓ 微调）：</span>
+        <label>下限 <input type="number" id="expandMinLimit" min="0" max="99" step="1" value="0" /></label>
+        <span>~</span>
+        <label>上限 <input type="number" id="expandMaxLimit" min="1" max="100" step="1" value="100" /></label>
+        <button type="button" class="ghost" id="resetLimitBtn" style="padding:2px 8px; font-size:0.74rem;" title="恢复默认 0 ~ 100">重置 0~100</button>
+      </div>
+      <label class="range-lock-lbl" title="开启后，框选多组波峰/波谷加减运动值时，某一组上升波段的最大点触顶后该波段停止继续加值，其余未触顶波段继续增加（下降触底同理）">
+        <input type="checkbox" id="lockStrokeAtLimit" checked />
+        <span>触顶/触底锁定该波段（不再继续加减，仅调整未触限波段）</span>
+      </label>
     </div>
   </div>
 
@@ -567,10 +811,62 @@
   let isDragging = false;
   let dragAction = "pan";
   let dragStartX = 0;
+  let dragStartY = 0;
   let dragStartViewMs = 0;
   let dragStartOffsetMs = 0;
   let dragAnchorTimeMs = 0;
   let didDragMove = false;
+  let hoveredBaseIdx = -1;
+  let dragPointLeadBaseIdx = -1;
+  let dragPointOriginals = null; // Map<baseIdx, { at, pos, minAt, maxAt }>
+  let dragUndoSnapshot = null;
+  let dragPointShiftLock = false;
+  let isHeatmapDragging = false;
+  let heatmapDirty = true;
+  let heatmapOffscreen = document.createElement("canvas");
+  let heatmapOffCtx = heatmapOffscreen.getContext("2d");
+  let heatmapCachedKey = "";
+  let heatmapCachedTotalMs = 0;
+  let heatmapLastBuildAt = 0;
+
+  // Funscript Doctor 诊断与非破坏性预览状态
+  let doctorPreview = null; // { trackKey, label, baseActions, processedActions, beforeDiag, afterDiag }
+  let doctorLocateCursor = {}; // { issueKey: number }
+  let doctorLastDiag = null;
+  let doctorRefreshTimer = null;
+
+  // 64 级速度着色查找表（0 ~ 450 pos/s：蓝 → 青 → 绿 → 黄 → 橙 → 红）
+  const SPEED_MAX_REF = 450;
+  const SPEED_LUT = (() => {
+    const stops = [
+      [0.00, [59, 130, 246]],   // #3b82f6 蓝（慢/静止）
+      [0.20, [6, 182, 212]],    // #06b6d4 青
+      [0.42, [34, 197, 94]],    // #22c55e 绿（舒适）
+      [0.65, [234, 179, 8]],    // #eab308 黄（偏快）
+      [0.82, [249, 115, 22]],   // #f97316 橙（快）
+      [1.00, [239, 68, 68]],    // #ef4444 红（极快）
+    ];
+    const lut = new Array(64);
+    for (let i = 0; i < 64; i++) {
+      const t = i / 63;
+      let s0 = stops[0], s1 = stops[stops.length - 1];
+      for (let k = 0; k < stops.length - 1; k++) {
+        if (t >= stops[k][0] && t <= stops[k + 1][0]) {
+          s0 = stops[k]; s1 = stops[k + 1]; break;
+        }
+      }
+      const f = s1[0] > s0[0] ? (t - s0[0]) / (s1[0] - s0[0]) : 0;
+      const r = Math.round(s0[1][0] + (s1[1][0] - s0[1][0]) * f);
+      const g = Math.round(s0[1][1] + (s1[1][1] - s0[1][1]) * f);
+      const b = Math.round(s0[1][2] + (s1[1][2] - s0[1][2]) * f);
+      lut[i] = `rgb(${r},${g},${b})`;
+    }
+    return lut;
+  })();
+  function speedToLutIdx(spd) {
+    if (!isFinite(spd) || spd <= 0) return 0;
+    return Math.min(63, Math.floor((spd / SPEED_MAX_REF) * 63));
+  }
 
   // 3D 渲染模式: "solid" (实体光照) | "xray" (半透明透视)
   let simRenderStyle = "solid";
@@ -623,8 +919,14 @@
   const soloCheckbox = document.getElementById("soloActiveTrack");
   const summaryLine = document.getElementById("summaryLine");
 
+  const heatmapCanvas = document.getElementById("heatmapCanvas");
+  const hCtx = heatmapCanvas ? heatmapCanvas.getContext("2d") : null;
   const waveCanvas = document.getElementById("waveCanvas");
   const wCtx = waveCanvas.getContext("2d");
+  const speedColorToggle = document.getElementById("speedColorToggle");
+  const deletePointsBtn = document.getElementById("deletePointsBtn");
+  const undoPointBtn = document.getElementById("undoPointBtn");
+  const pointInfoLabel = document.getElementById("pointInfoLabel");
   const sim3dCanvas = document.getElementById("sim3dCanvas");
   const sCtx = sim3dCanvas.getContext("2d");
 
@@ -639,6 +941,9 @@
   const expandAmountLabel = document.getElementById("expandAmountLabel");
   const expandAmountSlider = document.getElementById("expandAmountSlider");
   const expandAmountInput = document.getElementById("expandAmountInput");
+  const expandMinLimitInput = document.getElementById("expandMinLimit");
+  const expandMaxLimitInput = document.getElementById("expandMaxLimit");
+  const lockStrokeAtLimitChk = document.getElementById("lockStrokeAtLimit");
   const rangePreviewStat = document.getElementById("rangePreviewStat");
 
   const cursorTimeLabel = document.getElementById("cursorTimeLabel");
@@ -898,15 +1203,142 @@
 
   function makeTrackObj(base) {
     return {
+      refMode: "mid50",
       expMode: "both",
       calcType: "add",
       expAmount: 0,
+      minLimit: 0,
+      maxLimit: 100,
+      lockAtLimit: true,
       selStartMs: null,
       selEndMs: null,
+      selectedPointIdxs: new Set(),
+      processedBaseMap: [],
+      undoStack: [],
+      _baseRev: 0,
+      _procRev: 0,
+      _slopeCache: null,
+      _lobeCache: null,
+      _docCacheKey: "",
+      _docCacheDiag: null,
       visible: true,
       processedActions: [],
       ...base
     };
+  }
+
+  function _bumpBaseRev(tr) {
+    if (!tr) return;
+    tr._baseRev = (tr._baseRev || 0) + 1;
+    tr._slopeCache = null;
+    tr._lobeCache = null;
+  }
+
+  function _getTrackLimits(tr) {
+    let minL = Math.max(0, Math.min(99, Math.round(Number(tr && tr.minLimit != null ? tr.minLimit : 0))));
+    let maxL = Math.max(1, Math.min(100, Math.round(Number(tr && tr.maxLimit != null ? tr.maxLimit : 100))));
+    if (minL >= maxL) {
+      if (maxL > 0) minL = maxL - 1;
+      else maxL = Math.min(100, minL + 1);
+    }
+    return { minLimit: minL, maxLimit: maxL };
+  }
+
+  function _cloneActions(list) {
+    return (list || []).map(a => ({ ...a }));
+  }
+
+  function _pushTrackUndo(tr, snapshot) {
+    if (!tr) return;
+    if (!Array.isArray(tr.undoStack)) tr.undoStack = [];
+    tr.undoStack.push(snapshot || _cloneActions(tr.baseActions));
+    if (tr.undoStack.length > 40) tr.undoStack.shift();
+    updatePointActionButtons();
+  }
+
+  function updatePointActionButtons() {
+    const tr = getActiveTrack();
+    if (deletePointsBtn) {
+      deletePointsBtn.disabled = !(tr && tr.selectedPointIdxs && tr.selectedPointIdxs.size > 0);
+    }
+    if (undoPointBtn) {
+      undoPointBtn.disabled = !(tr && tr.undoStack && tr.undoStack.length > 0);
+    }
+  }
+
+  function _bakeTrackExpIfNeeded(tr) {
+    if (!tr || tr.expAmount === 0) return;
+    const offset = Math.round(Number(offsetInput.value) || 0);
+    const hasSelection = tr.selStartMs !== null && tr.selEndMs !== null && Math.abs(tr.selEndMs - tr.selStartMs) >= 1;
+    const selMin = hasSelection ? Math.min(tr.selStartMs, tr.selEndMs) : -Infinity;
+    const selMax = hasSelection ? Math.max(tr.selStartMs, tr.selEndMs) : Infinity;
+    const expCtx = buildExpansionContext(tr);
+    tr.baseActions = tr.baseActions.map((act, idx) => {
+      const shiftedAt = Math.round(Number(act.at) - offset);
+      if (shiftedAt >= selMin && shiftedAt <= selMax) {
+        return { ...act, pos: expandTrackPointPos(act.pos, tr, expCtx, idx, null) };
+      }
+      return act;
+    });
+    _bumpBaseRev(tr);
+    tr.expAmount = 0;
+    syncRangeControlsFromActiveTrack();
+  }
+
+  function undoActiveTrack() {
+    const tr = getActiveTrack();
+    if (!tr || !tr.undoStack || !tr.undoStack.length) return;
+    tr.baseActions = tr.undoStack.pop();
+    _bumpBaseRev(tr);
+    tr.selectedPointIdxs.clear();
+    hoveredBaseIdx = -1;
+    heatmapDirty = true;
+    processActiveTrackOnly();
+    updatePointActionButtons();
+  }
+
+  function deleteSelectedPoints() {
+    const tr = getActiveTrack();
+    if (!tr || !tr.selectedPointIdxs || !tr.selectedPointIdxs.size) return;
+    if (tr.baseActions.length - tr.selectedPointIdxs.size < 1) return;
+    _bakeTrackExpIfNeeded(tr);
+    _pushTrackUndo(tr);
+    tr.baseActions = tr.baseActions.filter((_, idx) => !tr.selectedPointIdxs.has(idx));
+    _bumpBaseRev(tr);
+    tr.selectedPointIdxs.clear();
+    hoveredBaseIdx = -1;
+    heatmapDirty = true;
+    processActiveTrackOnly();
+    updatePointActionButtons();
+  }
+
+  function nudgeSelectedPointsPos(deltaPos) {
+    const tr = getActiveTrack();
+    if (!tr || !tr.selectedPointIdxs || !tr.selectedPointIdxs.size || !deltaPos) return;
+    _bakeTrackExpIfNeeded(tr);
+    const { minLimit, maxLimit } = _getTrackLimits(tr);
+    const updates = [];
+    for (const idx of tr.selectedPointIdxs) {
+      const a = tr.baseActions[idx];
+      if (!a) continue;
+      const cur = Math.round(Number(a.pos));
+      if (deltaPos > 0 && cur >= maxLimit) continue;
+      if (deltaPos < 0 && cur <= minLimit) continue;
+      const next = deltaPos > 0
+        ? Math.min(maxLimit, Math.min(100, cur + deltaPos))
+        : Math.max(minLimit, Math.max(0, cur + deltaPos));
+      if (next !== cur) updates.push([idx, next]);
+    }
+    // 已触顶或触底时直接停止，不再越限也不写入多余撤回记录
+    if (!updates.length) return;
+    _pushTrackUndo(tr);
+    for (const [idx, next] of updates) {
+      tr.baseActions[idx].pos = next;
+    }
+    _bumpBaseRev(tr);
+    heatmapDirty = true;
+    processActiveTrackOnly();
+    updatePointActionButtons();
   }
 
   setupDropzone(scriptDrop, scriptInput, async fileList => {
@@ -1141,9 +1573,15 @@
         activeTrackKey = el.getAttribute("data-edit");
         const tr = getActiveTrack();
         if (tr) tr.visible = true;
+        if (doctorPreview && doctorPreview.trackKey !== activeTrackKey) clearDoctorPreview(false);
+        doctorLocateCursor = {};
+        hoveredBaseIdx = -1;
+        heatmapDirty = true;
         syncRangeControlsFromActiveTrack();
         renderTrackUI();
         updateSelectionInfo();
+        updatePointActionButtons();
+        refreshDoctorPanel();
         requestRender();
       });
     });
@@ -1175,18 +1613,41 @@
   function syncRangeControlsFromActiveTrack() {
     const tr = getActiveTrack();
     if (!tr) return;
+    const refMode = tr.refMode || "mid50";
     editingTrackBadge.textContent = `当前轨道：${tr.label}`;
+    document.querySelectorAll("[data-ref-mode]").forEach(pill => {
+      pill.classList.toggle("active", pill.getAttribute("data-ref-mode") === refMode);
+    });
+    const dirLbl = document.getElementById("expandDirModeLabel");
+    const posPill = document.getElementById("expModePosPill");
+    const negPill = document.getElementById("expModeNegPill");
+    const bothPill = document.getElementById("expModeBothPill");
+    if (refMode === "slope") {
+      if (dirLbl) dirLbl.textContent = "1. 扩展方向模式（按相邻点斜率自动识别波峰/波谷与局部中心）";
+      if (posPill) posPill.textContent = "1. 抬高波峰 (上冲方向)";
+      if (negPill) negPill.textContent = "2. 拉低波谷 (下冲方向)";
+      if (bothPill) bothPill.textContent = "3. 双向扩幅 (峰升谷降)";
+    } else {
+      if (dirLbl) dirLbl.textContent = "1. 扩展方向模式（以中立位 50 为基准）";
+      if (posPill) posPill.textContent = "1. 正轴 (>50)";
+      if (negPill) negPill.textContent = "2. 负轴 (<50)";
+      if (bothPill) bothPill.textContent = "3. 范围 (正负同扩)";
+    }
     document.querySelectorAll("[data-exp-mode]").forEach(pill => {
       pill.classList.toggle("active", pill.getAttribute("data-exp-mode") === tr.expMode);
     });
     expandCalcType.value = tr.calcType;
-    updateCalcTypeUI(tr.calcType);
+    updateCalcTypeUI(tr.calcType, refMode);
     expandAmountSlider.value = tr.expAmount;
     expandAmountInput.value = tr.expAmount;
+    const { minLimit, maxLimit } = _getTrackLimits(tr);
+    if (expandMinLimitInput) expandMinLimitInput.value = minLimit;
+    if (expandMaxLimitInput) expandMaxLimitInput.value = maxLimit;
+    if (lockStrokeAtLimitChk) lockStrokeAtLimitChk.checked = tr.lockAtLimit !== false;
     updateSelectionInfo();
   }
 
-  function updateCalcTypeUI(calcType) {
+  function updateCalcTypeUI(calcType, refMode = "mid50") {
     if (calcType === "add") {
       expandAmountLabel.textContent = "3. 增加运动值幅度（默认 +0，范围 -40 ~ +50）";
       expandAmountSlider.min = -40;
@@ -1194,7 +1655,9 @@
       expandAmountInput.min = -50;
       expandAmountInput.max = 50;
     } else {
-      expandAmountLabel.textContent = "3. 相对中立位 50 扩大百分比（0% = 原样，+50% = 放大1.5倍）";
+      expandAmountLabel.textContent = refMode === "slope"
+        ? "3. 相对当前波段局部中心扩大百分比（0% = 原样，+50% = 放大1.5倍）"
+        : "3. 相对中立位 50 扩大百分比（0% = 原样，+50% = 放大1.5倍）";
       expandAmountSlider.min = -80;
       expandAmountSlider.max = 150;
       expandAmountInput.min = -90;
@@ -1206,7 +1669,26 @@
     const tr = getActiveTrack();
     if (!tr) {
       selectionInfoLabel.textContent = "当前选区：未加载轨道";
+      if (pointInfoLabel) pointInfoLabel.textContent = "";
+      updatePointActionButtons();
       return;
+    }
+    const selPtCnt = tr.selectedPointIdxs ? tr.selectedPointIdxs.size : 0;
+    if (pointInfoLabel) {
+      if (selPtCnt === 1) {
+        const bIdx = [...tr.selectedPointIdxs][0];
+        const a = tr.baseActions[bIdx];
+        const offset = Math.round(Number(offsetInput.value) || 0);
+        pointInfoLabel.textContent = a ? `已选点 #${bIdx + 1} · ${((Number(a.at) - offset) / 1000).toFixed(3)}s · pos ${Math.round(Number(a.pos))}` : "";
+      } else if (selPtCnt > 1) {
+        pointInfoLabel.textContent = `已选 ${selPtCnt} 个动作点`;
+      } else if (hoveredBaseIdx >= 0 && tr.baseActions[hoveredBaseIdx]) {
+        const a = tr.baseActions[hoveredBaseIdx];
+        const offset = Math.round(Number(offsetInput.value) || 0);
+        pointInfoLabel.textContent = `悬停 #${hoveredBaseIdx + 1} · ${((Number(a.at) - offset) / 1000).toFixed(3)}s · pos ${Math.round(Number(a.pos))}`;
+      } else {
+        pointInfoLabel.textContent = "";
+      }
     }
     if (tr.selStartMs !== null && tr.selEndMs !== null && Math.abs(tr.selEndMs - tr.selStartMs) >= 1) {
       const s = Math.min(tr.selStartMs, tr.selEndMs);
@@ -1219,6 +1701,7 @@
     } else {
       selectionInfoLabel.textContent = `当前选区 [${tr.label}]：未框选（作用于整条轨道共 ${tr.processedActions.length} 个点）`;
     }
+    updatePointActionButtons();
   }
 
   function expandPosValue(origPos, expMode, calcType, amount) {
@@ -1243,15 +1726,294 @@
     return Math.max(0, Math.min(100, Math.round(nextP)));
   }
 
+  // 基于相邻点斜率与拐点（波峰/波谷）计算每个点的局部方向权重 u ∈ [-1, +1]、局部中心以及所属波段的波峰/波谷极值
+  // - 波峰（进段斜率 > 0、出段斜率 < 0）=> u = +1（即使 pos < 50 也能被上冲提升）
+  // - 波谷（进段斜率 < 0、出段斜率 > 0）=> u = -1（即使 pos > 50 也能被下冲降低）
+  // - 同时记录所属波段的 segPeak / segTrough 与分组 ID，用于「触顶/触底锁定该波段」
+  function computeSlopeProfile(actions, minSwing = 2) {
+    const n = actions ? actions.length : 0;
+    const u = new Float32Array(n);
+    const localMid = new Float32Array(n);
+    const localHalf = new Float32Array(n);
+    const segPeak = new Float32Array(n);
+    const segTrough = new Float32Array(n);
+    const peakGroup = new Int32Array(n).fill(-1);
+    const troughGroup = new Int32Array(n).fill(-1);
+    if (n < 2) return { u, localMid, localHalf, segPeak, segTrough, peakGroup, troughGroup };
+
+    const order = new Int32Array(n);
+    for (let i = 0; i < n; i++) order[i] = i;
+    order.sort((a, b) => Number(actions[a].at) - Number(actions[b].at));
+    const posAt = k => Number(actions[order[k]].pos);
+
+    const ext = [];
+    let dir = 0;
+    let minK = 0, minP = posAt(0);
+    let maxK = 0, maxP = posAt(0);
+    let peakK = 0, peakP = posAt(0);
+    let troughK = 0, troughP = posAt(0);
+
+    for (let k = 1; k < n; k++) {
+      const p = posAt(k);
+      if (dir === 0) {
+        if (p <= minP) { minP = p; minK = k; }
+        if (p >= maxP) { maxP = p; maxK = k; }
+        if (p - minP >= minSwing) {
+          ext.push({ k: minK, kind: -1 });
+          dir = 1;
+          peakK = k; peakP = p;
+        } else if (maxP - p >= minSwing) {
+          ext.push({ k: maxK, kind: 1 });
+          dir = -1;
+          troughK = k; troughP = p;
+        }
+      } else if (dir === 1) {
+        if (p > peakP) { peakP = p; peakK = k; }
+        else if (peakP - p >= minSwing) {
+          ext.push({ k: peakK, kind: 1 });
+          dir = -1;
+          troughK = k; troughP = p;
+        }
+      } else {
+        if (p < troughP) { troughP = p; troughK = k; }
+        else if (p - troughP >= minSwing) {
+          ext.push({ k: troughK, kind: -1 });
+          dir = 1;
+          peakK = k; peakP = p;
+        }
+      }
+    }
+    if (dir === 1) ext.push({ k: peakK, kind: 1 });
+    else if (dir === -1) ext.push({ k: troughK, kind: -1 });
+
+    for (let s = 0; s < ext.length - 1; s++) {
+      const k0 = ext[s].k;
+      const k1 = ext[s + 1].k;
+      const p0 = posAt(k0);
+      const p1 = posAt(k1);
+      const mid = (p0 + p1) * 0.5;
+      const half = Math.abs(p1 - p0) * 0.5;
+      const hiPos = Math.max(p0, p1);
+      const loPos = Math.min(p0, p1);
+      const hiId = p0 >= p1 ? s : (s + 1);
+      const loId = p0 <= p1 ? s : (s + 1);
+      for (let k = k0; k <= k1; k++) {
+        const origIdx = order[k];
+        localMid[origIdx] = mid;
+        localHalf[origIdx] = half;
+        segPeak[origIdx] = hiPos;
+        segTrough[origIdx] = loPos;
+        peakGroup[origIdx] = hiId;
+        troughGroup[origIdx] = loId;
+        u[origIdx] = half > 0 ? Math.max(-1, Math.min(1, (posAt(k) - mid) / half)) : 0;
+      }
+    }
+    return { u, localMid, localHalf, segPeak, segTrough, peakGroup, troughGroup };
+  }
+
+  // 固定中立位 50 模式下按连续 >50 / <50 波瓣统计极值，同样支持「触顶/触底锁定该波段」
+  function computeMid50LobeProfile(actions) {
+    const n = actions ? actions.length : 0;
+    const extreme = new Float32Array(n);
+    const groupId = new Int32Array(n).fill(-1);
+    if (!n) return { extreme, groupId };
+
+    const order = new Int32Array(n);
+    for (let i = 0; i < n; i++) order[i] = i;
+    order.sort((a, b) => Number(actions[a].at) - Number(actions[b].at));
+
+    let curId = 0;
+    let i = 0;
+    while (i < n) {
+      const p0 = Number(actions[order[i]].pos);
+      const sign = p0 > 50 ? 1 : (p0 < 50 ? -1 : 0);
+      if (sign === 0) {
+        extreme[order[i]] = 50;
+        i++;
+        continue;
+      }
+      let j = i;
+      let extVal = p0;
+      while (j < n) {
+        const pj = Number(actions[order[j]].pos);
+        const sj = pj > 50 ? 1 : (pj < 50 ? -1 : 0);
+        if (sj !== sign) break;
+        if (sign > 0 ? (pj > extVal) : (pj < extVal)) extVal = pj;
+        j++;
+      }
+      for (let k = i; k < j; k++) {
+        extreme[order[k]] = extVal;
+        groupId[order[k]] = curId;
+      }
+      curId++;
+      i = j;
+    }
+    return { extreme, groupId };
+  }
+
+  function buildExpansionContext(tr) {
+    if (!tr || !tr.expAmount) return null;
+    const { minLimit, maxLimit } = _getTrackLimits(tr);
+    const lockAtLimit = tr.lockAtLimit !== false;
+    const rev = tr._baseRev || 0;
+    if ((tr.refMode || "mid50") === "slope") {
+      if (!tr._slopeCache || tr._slopeCache.rev !== rev) {
+        tr._slopeCache = { rev, data: computeSlopeProfile(tr.baseActions) };
+      }
+      return { mode: "slope", minLimit, maxLimit, lockAtLimit, slope: tr._slopeCache.data };
+    }
+    let lobeData = null;
+    if (lockAtLimit) {
+      if (!tr._lobeCache || tr._lobeCache.rev !== rev) {
+        tr._lobeCache = { rev, data: computeMid50LobeProfile(tr.baseActions) };
+      }
+      lobeData = tr._lobeCache.data;
+    }
+    return {
+      mode: "mid50",
+      minLimit,
+      maxLimit,
+      lockAtLimit,
+      lobe: lobeData,
+    };
+  }
+
+  function expandTrackPointPos(origPos, tr, expCtx, baseIdx, lockedGroups) {
+    const amount = Number(tr.expAmount) || 0;
+    const p = Number(origPos);
+    if (!amount || !expCtx) return p;
+
+    const { minLimit, maxLimit, lockAtLimit } = expCtx;
+
+    if (expCtx.mode === "slope" && expCtx.slope) {
+      const sl = expCtx.slope;
+      const w = sl.u[baseIdx] || 0;
+      const mid = sl.localMid[baseIdx];
+      const half = sl.localHalf[baseIdx];
+      if (half <= 0 || Math.abs(w) < 1e-4) return p;
+
+      if (tr.expMode === "pos" && w <= 0) return p;
+      if (tr.expMode === "neg" && w >= 0) return p;
+
+      if (amount > 0) {
+        if (w > 0) {
+          if (p >= maxLimit) {
+            if (lockedGroups && lockAtLimit && sl.peakGroup[baseIdx] >= 0) lockedGroups.add("P" + sl.peakGroup[baseIdx]);
+            return p;
+          }
+          let eff = amount;
+          if (lockAtLimit) {
+            const headroom = Math.max(0, maxLimit - sl.segPeak[baseIdx]);
+            const maxAllow = tr.calcType === "add" ? headroom : ((headroom / half) * 100);
+            if (amount > maxAllow + 1e-6) {
+              eff = maxAllow;
+              if (lockedGroups && sl.peakGroup[baseIdx] >= 0) lockedGroups.add("P" + sl.peakGroup[baseIdx]);
+            }
+          }
+          if (eff <= 0) return p;
+          const nextP = tr.calcType === "add" ? (p + w * eff) : (p + (w * half) * (eff / 100));
+          return Math.max(0, Math.min(maxLimit, Math.round(nextP)));
+        } else {
+          if (p <= minLimit) {
+            if (lockedGroups && lockAtLimit && sl.troughGroup[baseIdx] >= 0) lockedGroups.add("T" + sl.troughGroup[baseIdx]);
+            return p;
+          }
+          let eff = amount;
+          if (lockAtLimit) {
+            const headroom = Math.max(0, sl.segTrough[baseIdx] - minLimit);
+            const maxAllow = tr.calcType === "add" ? headroom : ((headroom / half) * 100);
+            if (amount > maxAllow + 1e-6) {
+              eff = maxAllow;
+              if (lockedGroups && sl.troughGroup[baseIdx] >= 0) lockedGroups.add("T" + sl.troughGroup[baseIdx]);
+            }
+          }
+          if (eff <= 0) return p;
+          const nextP = tr.calcType === "add" ? (p + w * eff) : (p + (w * half) * (eff / 100));
+          return Math.min(100, Math.max(minLimit, Math.round(nextP)));
+        }
+      } else {
+        let nextP = tr.calcType === "add" ? (p + w * amount) : (p + (w * half) * (amount / 100));
+        if (w > 0) nextP = Math.max(mid, nextP);
+        else if (w < 0) nextP = Math.min(mid, nextP);
+        return Math.max(0, Math.min(100, Math.round(nextP)));
+      }
+    }
+
+    // 固定中立位 50 基准
+    if (p === 50) return p;
+    const isPos = p > 50;
+    if (tr.expMode === "pos" && !isPos) return p;
+    if (tr.expMode === "neg" && isPos) return p;
+
+    if (amount > 0) {
+      if (isPos) {
+        if (p >= maxLimit) {
+          if (lockedGroups && lockAtLimit && expCtx.lobe && expCtx.lobe.groupId[baseIdx] >= 0) {
+            lockedGroups.add("L" + expCtx.lobe.groupId[baseIdx]);
+          }
+          return p;
+        }
+        let eff = amount;
+        if (lockAtLimit && expCtx.lobe) {
+          const lobeMax = expCtx.lobe.extreme[baseIdx];
+          const headroom = Math.max(0, maxLimit - lobeMax);
+          const maxAllow = tr.calcType === "add"
+            ? headroom
+            : (lobeMax > 50 ? Math.max(0, ((maxLimit - 50) / (lobeMax - 50) - 1) * 100) : 0);
+          if (amount > maxAllow + 1e-6) {
+            eff = maxAllow;
+            if (lockedGroups && expCtx.lobe.groupId[baseIdx] >= 0) lockedGroups.add("L" + expCtx.lobe.groupId[baseIdx]);
+          }
+        }
+        if (eff <= 0) return p;
+        const nextP = tr.calcType === "add" ? (p + eff) : (50 + (p - 50) * (1 + eff / 100));
+        return Math.max(0, Math.min(maxLimit, Math.round(nextP)));
+      } else {
+        if (p <= minLimit) {
+          if (lockedGroups && lockAtLimit && expCtx.lobe && expCtx.lobe.groupId[baseIdx] >= 0) {
+            lockedGroups.add("L" + expCtx.lobe.groupId[baseIdx]);
+          }
+          return p;
+        }
+        let eff = amount;
+        if (lockAtLimit && expCtx.lobe) {
+          const lobeMin = expCtx.lobe.extreme[baseIdx];
+          const headroom = Math.max(0, lobeMin - minLimit);
+          const maxAllow = tr.calcType === "add"
+            ? headroom
+            : (lobeMin < 50 ? Math.max(0, ((50 - minLimit) / (50 - lobeMin) - 1) * 100) : 0);
+          if (amount > maxAllow + 1e-6) {
+            eff = maxAllow;
+            if (lockedGroups && expCtx.lobe.groupId[baseIdx] >= 0) lockedGroups.add("L" + expCtx.lobe.groupId[baseIdx]);
+          }
+        }
+        if (eff <= 0) return p;
+        const nextP = tr.calcType === "add" ? (p - eff) : (50 + (p - 50) * (1 + eff / 100));
+        return Math.min(100, Math.max(minLimit, Math.round(nextP)));
+      }
+    } else {
+      let nextP = tr.calcType === "add"
+        ? (isPos ? (p + amount) : (p - amount))
+        : (50 + (p - 50) * (1 + amount / 100));
+      nextP = isPos ? Math.max(50, nextP) : Math.min(50, nextP);
+      return Math.max(0, Math.min(100, Math.round(nextP)));
+    }
+  }
+
   function processSingleTrack(tr, offset, mode, shouldSort, dedupZero) {
     const hasSelection = tr.selStartMs !== null && tr.selEndMs !== null && Math.abs(tr.selEndMs - tr.selStartMs) >= 1;
     const selMin = hasSelection ? Math.min(tr.selStartMs, tr.selEndMs) : -Infinity;
     const selMax = hasSelection ? Math.max(tr.selStartMs, tr.selEndMs) : Infinity;
+    const expCtx = buildExpansionContext(tr);
+    const lockedGroups = new Set();
 
     let affectedCount = 0;
-    const out = [];
+    const pairs = [];
+    let alreadySorted = true;
+    let prevAt = -Infinity;
 
-    for (const act of tr.baseActions) {
+    for (let bi = 0; bi < tr.baseActions.length; bi++) {
+      const act = tr.baseActions[bi];
       const origAt = Number(act.at);
       let newAt = Math.round(origAt - offset);
       if (newAt < 0) {
@@ -1261,25 +2023,38 @@
 
       let newPos = Number(act.pos);
       if (newAt >= selMin && newAt <= selMax) {
-        const expanded = expandPosValue(newPos, tr.expMode, tr.calcType, tr.expAmount);
+        const expanded = expandTrackPointPos(newPos, tr, expCtx, bi, lockedGroups);
         if (expanded !== newPos) affectedCount++;
         newPos = expanded;
       }
 
-      out.push({ ...act, at: newAt, pos: newPos });
+      if (newAt < prevAt) alreadySorted = false;
+      prevAt = newAt;
+      pairs.push({ act: { ...act, at: newAt, pos: newPos }, baseIdx: bi });
     }
 
-    if (shouldSort) out.sort((a, b) => a.at - b.at);
+    if (shouldSort && !alreadySorted) pairs.sort((a, b) => a.act.at - b.act.at);
     if (dedupZero) {
-      while (out.length > 1 && out[0].at === 0 && out[1].at === 0) {
-        out.shift();
+      while (pairs.length > 1 && pairs[0].act.at === 0 && pairs[1].act.at === 0) {
+        pairs.shift();
       }
     }
-    return { actions: out, affectedCount };
+    const out = new Array(pairs.length);
+    const baseMap = new Array(pairs.length);
+    for (let i = 0; i < pairs.length; i++) {
+      out[i] = pairs[i].act;
+      baseMap[i] = pairs[i].baseIdx;
+    }
+    return { actions: out, baseMap, affectedCount, lockedCount: lockedGroups.size };
   }
 
   function _applyTrackResultToData(tr, res) {
     tr.processedActions = res.actions;
+    tr.processedBaseMap = res.baseMap || [];
+    tr._procRev = (tr._procRev || 0) + 1;
+    tr._docCacheKey = "";
+    tr._docCacheDiag = null;
+    if (tr.key === activeTrackKey) heatmapDirty = true;
     if (fileMode === "embedded" && rawData) {
       if (!processedData) processedData = { ...rawData };
       if (tr.key === "root") {
@@ -1311,7 +2086,27 @@
       `时间基准首个运动：${baseTrack ? baseTrack.firstMoveMs : 0} ms → ${afterFirstMove} ms`;
   }
 
-  function processActiveTrackOnly() {
+  function _formatRangeStat(res) {
+    const base = `当前轨道改变量：${res.affectedCount} 个动作点`;
+    return res.lockedCount > 0 ? `${base}（已锁定 ${res.lockedCount} 个触限波段）` : base;
+  }
+
+  function scheduleDoctorRefresh(immediate = false) {
+    if (doctorRefreshTimer) {
+      clearTimeout(doctorRefreshTimer);
+      doctorRefreshTimer = null;
+    }
+    if (immediate) {
+      refreshDoctorPanel();
+      return;
+    }
+    doctorRefreshTimer = setTimeout(() => {
+      doctorRefreshTimer = null;
+      refreshDoctorPanel();
+    }, 140);
+  }
+
+  function processActiveTrackOnly(deferDoctor = false) {
     const tr = getActiveTrack();
     if (!tr) return;
     const offset = Math.round(Number(offsetInput.value) || 0);
@@ -1320,10 +2115,11 @@
     const dedupZero = dedupCheckbox.checked;
     const res = processSingleTrack(tr, offset, mode, shouldSort, dedupZero);
     _applyTrackResultToData(tr, res);
-    rangePreviewStat.textContent = `当前轨道改变量：${res.affectedCount} 个动作点`;
+    rangePreviewStat.textContent = _formatRangeStat(res);
     updateSelectionInfo();
     updateTrackModBadge(tr);
     _updateSummaryLine();
+    scheduleDoctorRefresh(!deferDoctor && !isDragging);
     requestRender();
   }
 
@@ -1342,7 +2138,7 @@
       const res = processSingleTrack(tr, offset, mode, shouldSort, dedupZero);
       _applyTrackResultToData(tr, res);
       if (activeTr && tr.key === activeTr.key) {
-        rangePreviewStat.textContent = `当前轨道改变量：${res.affectedCount} 个动作点`;
+        rangePreviewStat.textContent = _formatRangeStat(res);
       }
     }
 
@@ -1350,6 +2146,7 @@
     if (!skipTrackUI) renderTrackUI();
     else if (activeTr) updateTrackModBadge(activeTr);
     _updateSummaryLine();
+    scheduleDoctorRefresh(!skipTrackUI && !isDragging);
     requestRender();
   }
 
@@ -1361,7 +2158,7 @@
         const m = pendingProcessMode;
         pendingProcessMode = null;
         if (m === "all") processAllTracks(true);
-        else if (m === "active") processActiveTrackOnly();
+        else if (m === "active") processActiveTrackOnly(true);
       });
     }
   }
@@ -1386,13 +2183,16 @@
     const selMin = hasSelection ? Math.min(tr.selStartMs, tr.selEndMs) : -Infinity;
     const selMax = hasSelection ? Math.max(tr.selStartMs, tr.selEndMs) : Infinity;
 
-    tr.baseActions = tr.baseActions.map(act => {
+    const expCtx = buildExpansionContext(tr);
+    _pushTrackUndo(tr);
+    tr.baseActions = tr.baseActions.map((act, idx) => {
       const shiftedAt = Math.round(Number(act.at) - offset);
       if (shiftedAt >= selMin && shiftedAt <= selMax) {
-        return { ...act, pos: expandPosValue(act.pos, tr.expMode, tr.calcType, tr.expAmount) };
+        return { ...act, pos: expandTrackPointPos(act.pos, tr, expCtx, idx, null) };
       }
       return act;
     });
+    _bumpBaseRev(tr);
     tr.expAmount = 0;
     tr.selStartMs = null;
     tr.selEndMs = null;
@@ -1406,6 +2206,16 @@
     tr.expAmount = 0;
     syncRangeControlsFromActiveTrack();
     processActiveTrackOnly();
+  });
+
+  document.querySelectorAll("[data-ref-mode]").forEach(pill => {
+    pill.addEventListener("click", () => {
+      const tr = getActiveTrack();
+      if (!tr) return;
+      tr.refMode = pill.getAttribute("data-ref-mode");
+      syncRangeControlsFromActiveTrack();
+      processActiveTrackOnly();
+    });
   });
 
   document.querySelectorAll("[data-exp-mode]").forEach(pill => {
@@ -1443,6 +2253,39 @@
     scheduleProcess("active");
   });
 
+  function _onTrackLimitChange(isMin) {
+    const tr = getActiveTrack();
+    if (!tr) return;
+    let minL = Math.max(0, Math.min(99, Math.round(Number(expandMinLimitInput?.value) || 0)));
+    let maxL = Math.max(1, Math.min(100, Math.round(Number(expandMaxLimitInput?.value ?? 100))));
+    if (minL >= maxL) {
+      if (isMin) maxL = Math.min(100, minL + 1);
+      else minL = Math.max(0, maxL - 1);
+    }
+    tr.minLimit = minL;
+    tr.maxLimit = maxL;
+    if (expandMinLimitInput) expandMinLimitInput.value = minL;
+    if (expandMaxLimitInput) expandMaxLimitInput.value = maxL;
+    scheduleProcess("active");
+  }
+  expandMinLimitInput?.addEventListener("input", () => _onTrackLimitChange(true));
+  expandMaxLimitInput?.addEventListener("input", () => _onTrackLimitChange(false));
+  document.getElementById("resetLimitBtn")?.addEventListener("click", () => {
+    const tr = getActiveTrack();
+    if (!tr) return;
+    tr.minLimit = 0;
+    tr.maxLimit = 100;
+    if (expandMinLimitInput) expandMinLimitInput.value = 0;
+    if (expandMaxLimitInput) expandMaxLimitInput.value = 100;
+    processActiveTrackOnly();
+  });
+  lockStrokeAtLimitChk?.addEventListener("change", () => {
+    const tr = getActiveTrack();
+    if (!tr) return;
+    tr.lockAtLimit = !!lockStrokeAtLimitChk.checked;
+    processActiveTrackOnly();
+  });
+
   function setToolMode(m) {
     toolMode = m;
     modePanBtn.classList.toggle("active", m === "pan");
@@ -1465,8 +2308,12 @@
     if (!tr) return;
     tr.selStartMs = null;
     tr.selEndMs = null;
+    if (tr.selectedPointIdxs) tr.selectedPointIdxs.clear();
     processActiveTrackOnly();
   });
+  if (deletePointsBtn) deletePointsBtn.addEventListener("click", deleteSelectedPoints);
+  if (undoPointBtn) undoPointBtn.addEventListener("click", undoActiveTrack);
+  if (speedColorToggle) speedColorToggle.addEventListener("change", () => requestRender());
 
   function getInterpolatedPos(actions, tMs) {
     if (!actions || !actions.length) return 50;
@@ -1854,20 +2701,190 @@
     }
   }
 
-  // ================= 波形图绘制与框选交互 =================
+  // ================= 波形图、速度热力图与动作点直接交互 =================
+  const WAVE_PAD_TOP = 18;
+  const WAVE_PAD_BOTTOM = 24;
+
   function syncWaveCanvasSize() {
-    const p = waveCanvas.parentElement;
-    if (!p) return;
-    const rect = p.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
     const dpr = window.devicePixelRatio || 1;
-    const nw = Math.round(rect.width * dpr);
-    const nh = Math.round(rect.height * dpr);
-    if (waveCanvas.width !== nw || waveCanvas.height !== nh) {
-      waveCanvas.width = nw;
-      waveCanvas.height = nh;
-      requestRender();
+    const p = waveCanvas.parentElement;
+    if (p) {
+      const rect = p.getBoundingClientRect();
+      if (rect.width && rect.height) {
+        const nw = Math.round(rect.width * dpr);
+        const nh = Math.round(rect.height * dpr);
+        if (waveCanvas.width !== nw || waveCanvas.height !== nh) {
+          waveCanvas.width = nw;
+          waveCanvas.height = nh;
+          requestRender();
+        }
+      }
     }
+    if (heatmapCanvas && heatmapCanvas.parentElement) {
+      const hRect = heatmapCanvas.parentElement.getBoundingClientRect();
+      if (hRect.width && hRect.height) {
+        const hw = Math.round(hRect.width * dpr);
+        const hh = Math.round(hRect.height * dpr);
+        if (heatmapCanvas.width !== hw || heatmapCanvas.height !== hh) {
+          heatmapCanvas.width = hw;
+          heatmapCanvas.height = hh;
+          heatmapDirty = true;
+          requestRender();
+        }
+      }
+    }
+  }
+  function _getHeatmapTotalMs(tr) {
+    let total = maxTimelineMs || 10000;
+    if (tr && tr.processedActions && tr.processedActions.length) {
+      total = Math.max(total, tr.processedActions[tr.processedActions.length - 1].at + 500);
+    }
+    if (isFinite(mediaPlayer.duration) && mediaPlayer.duration > 0) {
+      total = Math.max(total, mediaPlayer.duration * 1000);
+    }
+    return Math.max(1000, total);
+  }
+  function _fmtHmTime(ms) {
+    const sec = Math.max(0, Math.floor(ms / 1000));
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+  function drawHeatmapBar(activeTr, dpr) {
+    if (!heatmapCanvas || !hCtx || !heatmapCanvas.width || !heatmapCanvas.height) return;
+    const hw = heatmapCanvas.width;
+    const hh = heatmapCanvas.height;
+    const previewActs = (doctorPreview && activeTr && doctorPreview.trackKey === activeTr.key)
+      ? doctorPreview.processedActions : null;
+    const hmActs = previewActs || (activeTr ? activeTr.processedActions : null);
+    const totalMs = _getHeatmapTotalMs(activeTr);
+    const trKey = (activeTr ? activeTr.key : "") + (previewActs ? ":docprev" : "");
+
+    const nowTs = performance.now();
+    const canDeferRebuild = isDragging && heatmapOffscreen.width === hw && heatmapOffscreen.height === hh && heatmapCachedKey === trKey && (nowTs - heatmapLastBuildAt < 140);
+    if (
+      !canDeferRebuild && (
+        heatmapDirty ||
+        heatmapOffscreen.width !== hw ||
+        heatmapOffscreen.height !== hh ||
+        heatmapCachedKey !== trKey ||
+        Math.abs(heatmapCachedTotalMs - totalMs) > 50
+      )
+    ) {
+      heatmapDirty = false;
+      heatmapLastBuildAt = nowTs;
+      heatmapCachedKey = trKey;
+      heatmapCachedTotalMs = totalMs;
+      heatmapOffscreen.width = hw;
+      heatmapOffscreen.height = hh;
+
+      heatmapOffCtx.fillStyle = "#050608";
+      heatmapOffCtx.fillRect(0, 0, hw, hh);
+
+      const rulerH = Math.round(11 * dpr);
+      const barY = rulerH;
+      const barH = Math.max(4, hh - barY);
+
+      if (hmActs && hmActs.length > 1) {
+        const acts = hmActs;
+        const bins = Math.min(hw, 720);
+        const maxSpd = new Float32Array(bins);
+        const hasSeg = new Uint8Array(bins);
+        for (let i = 1; i < acts.length; i++) {
+          const p0 = acts[i - 1], p1 = acts[i];
+          const dt = p1.at - p0.at;
+          if (dt <= 0) continue;
+          const spd = Math.abs(p1.pos - p0.pos) / (dt / 1000);
+          let b0 = Math.floor((p0.at / totalMs) * bins);
+          let b1 = Math.floor((p1.at / totalMs) * bins);
+          if (b1 < 0 || b0 >= bins) continue;
+          b0 = Math.max(0, Math.min(bins - 1, b0));
+          b1 = Math.max(b0, Math.min(bins - 1, b1));
+          for (let b = b0; b <= b1; b++) {
+            hasSeg[b] = 1;
+            if (spd > maxSpd[b]) maxSpd[b] = spd;
+          }
+        }
+        const colW = hw / bins;
+        let runStart = -1;
+        let runColor = "";
+        for (let b = 0; b <= bins; b++) {
+          let c = "";
+          if (b < bins && hasSeg[b]) {
+            c = SPEED_LUT[speedToLutIdx(maxSpd[b])];
+          }
+          if (c !== runColor) {
+            if (runColor && runStart >= 0) {
+              heatmapOffCtx.fillStyle = runColor;
+              const x0 = Math.floor(runStart * colW);
+              const x1 = Math.ceil(b * colW);
+              heatmapOffCtx.fillRect(x0, barY, Math.max(1, x1 - x0), barH);
+            }
+            runStart = b;
+            runColor = c;
+          }
+        }
+      }
+
+      // 顶部时间刻度
+      const rawStep = totalMs / 7;
+      const steps = [5000, 10000, 15000, 30000, 60000, 120000, 300000];
+      const step = steps.find(s => s >= rawStep) || 300000;
+      heatmapOffCtx.fillStyle = "#7c8594";
+      heatmapOffCtx.font = `${9 * dpr}px ui-monospace, Consolas, monospace`;
+      for (let t = 0; t <= totalMs; t += step) {
+        const x = Math.round((t / totalMs) * hw);
+        heatmapOffCtx.fillRect(x, 0, Math.max(1, Math.round(dpr)), rulerH);
+        if (x + 34 * dpr < hw) {
+          heatmapOffCtx.fillText(_fmtHmTime(t), x + 3 * dpr, Math.round(9 * dpr));
+        }
+      }
+    }
+
+    hCtx.clearRect(0, 0, hw, hh);
+    hCtx.drawImage(heatmapOffscreen, 0, 0);
+
+    // 非可视区域微暗遮罩 + 当前视口高亮框
+    const vx1 = Math.max(0, Math.min(hw, (viewStartMs / totalMs) * hw));
+    const vx2 = Math.max(vx1 + 4 * dpr, Math.min(hw, ((viewStartMs + viewDurationMs) / totalMs) * hw));
+    hCtx.fillStyle = "rgba(0, 0, 0, 0.48)";
+    if (vx1 > 0) hCtx.fillRect(0, 0, vx1, hh);
+    if (vx2 < hw) hCtx.fillRect(vx2, 0, hw - vx2, hh);
+
+    hCtx.strokeStyle = "#f59e0b";
+    hCtx.lineWidth = 1.6 * dpr;
+    hCtx.strokeRect(vx1 + 0.8 * dpr, 0.8 * dpr, Math.max(2, vx2 - vx1 - 1.6 * dpr), hh - 1.6 * dpr);
+
+    // 播放头指示线
+    const px = (playheadMs / totalMs) * hw;
+    if (px >= 0 && px <= hw) {
+      hCtx.strokeStyle = "#f43f5e";
+      hCtx.lineWidth = 2 * dpr;
+      hCtx.beginPath();
+      hCtx.moveTo(px, 0);
+      hCtx.lineTo(px, hh);
+      hCtx.stroke();
+    }
+  }
+  function _jumpHeatmapFromClientX(clientX) {
+    if (!heatmapCanvas) return;
+    const rect = heatmapCanvas.getBoundingClientRect();
+    if (!rect.width) return;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const totalMs = _getHeatmapTotalMs(getActiveTrack());
+    const centerMs = ratio * totalMs;
+    viewStartMs = Math.max(0, Math.min(Math.max(0, totalMs - viewDurationMs), centerMs - viewDurationMs / 2));
+    requestRender();
+  }
+  if (heatmapCanvas) {
+    heatmapCanvas.addEventListener("mousedown", e => {
+      isHeatmapDragging = true;
+      _jumpHeatmapFromClientX(e.clientX);
+    });
+    window.addEventListener("mousemove", e => {
+      if (isHeatmapDragging) _jumpHeatmapFromClientX(e.clientX);
+    });
+    window.addEventListener("mouseup", () => { isHeatmapDragging = false; });
   }
   if (typeof ResizeObserver !== "undefined") {
     const _canvasRO = new ResizeObserver(() => {
@@ -1900,6 +2917,96 @@
     }
   }
 
+  const osrSyncToggle = document.getElementById("osrSyncToggle");
+  const osrSyncPill = document.getElementById("osrSyncPill");
+  const osrSyncText = document.getElementById("osrSyncText");
+  const osrEstopBtn = document.getElementById("osrEstopBtn");
+  const osrOpenPanelBtn = document.getElementById("osrOpenPanelBtn");
+
+  const EDITOR_OSR = {
+    connected: false,
+    label: "",
+    inFlight: false,
+    pending: null,
+    lastSentAt: 0,
+    minGapMs: 18,
+    updateUI(connected, label) {
+      this.connected = !!connected;
+      this.label = label || "";
+      const active = this.connected && !!(osrSyncToggle && osrSyncToggle.checked);
+      if (osrSyncPill) osrSyncPill.classList.toggle("on", active);
+      if (osrSyncText) {
+        osrSyncText.textContent = this.connected
+          ? (`联动 OSR：${this.label || "已连接"}`)
+          : "OSR 未连接";
+      }
+      if (osrEstopBtn) osrEstopBtn.style.display = this.connected ? "" : "none";
+    },
+    async refresh() {
+      try {
+        const r = await fetch("/api/osr/status");
+        const d = await r.json();
+        if (d && d.ok) this.updateUI(d.connected, d.label);
+      } catch {}
+    },
+    push(dofValues, immediate = false) {
+      if (!this.connected || !osrSyncToggle || !osrSyncToggle.checked) return;
+      const l0 = invertL0Checkbox.checked ? (100 - dofValues.L0) : dofValues.L0;
+      this.pending = {
+        axes: { L0: l0, L1: dofValues.L1, L2: dofValues.L2, R0: dofValues.R0, R1: dofValues.R1, R2: dofValues.R2 },
+        source: "editor",
+        immediate: !!immediate
+      };
+      this._flush();
+    },
+    _flush() {
+      if (this.inFlight || !this.pending || !this.connected) return;
+      const wait = this.minGapMs - (performance.now() - this.lastSentAt);
+      if (wait > 2 && !this.pending.immediate) {
+        setTimeout(() => this._flush(), wait);
+        return;
+      }
+      const payload = this.pending;
+      this.pending = null;
+      this.inFlight = true;
+      this.lastSentAt = performance.now();
+      fetch("/api/osr/axes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      }).then(r => r.json()).then(d => {
+        if (d && d.connected === false) this.updateUI(false, "");
+      }).catch(() => {}).finally(() => {
+        this.inFlight = false;
+        if (this.pending && this.connected) this._flush();
+      });
+    },
+    hold() {
+      this.pending = null;
+      if (!this.connected) return;
+      fetch("/api/osr/hold", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
+    },
+    estop() {
+      this.pending = null;
+      fetch("/api/osr/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
+      try { if (window.parent && window.parent !== window) window.parent.postMessage({ type: "osr-estop" }, "*"); } catch {}
+    }
+  };
+  if (osrSyncToggle) {
+    osrSyncToggle.addEventListener("change", () => {
+      EDITOR_OSR.updateUI(EDITOR_OSR.connected, EDITOR_OSR.label);
+      if (!osrSyncToggle.checked) EDITOR_OSR.hold();
+    });
+  }
+  if (osrEstopBtn) osrEstopBtn.addEventListener("click", () => EDITOR_OSR.estop());
+  if (osrOpenPanelBtn) {
+    osrOpenPanelBtn.addEventListener("click", () => {
+      try { if (window.parent && window.parent !== window) window.parent.postMessage({ type: "osr-open-panel" }, "*"); } catch {}
+    });
+  }
+  EDITOR_OSR.refresh();
+  try { if (window.parent && window.parent !== window) window.parent.postMessage({ type: "osr-status-req" }, "*"); } catch {}
+
   window.addEventListener("message", e => {
     const msg = e.data;
     if (!msg || typeof msg !== "object") return;
@@ -1907,14 +3014,18 @@
       editorVisible = !!msg.visible;
       if (!editorVisible) {
         try { mediaPlayer.pause(); } catch {}
+        EDITOR_OSR.hold();
         stopRenderLoop();
       } else {
+        EDITOR_OSR.refresh();
         syncWaveCanvasSize();
         requestRender();
         if (simRenderStyle === "solid" && !simOsrEmuFailed) {
           setTimeout(() => { try { window.dispatchEvent(new Event("resize")); } catch {} }, 60);
         }
       }
+    } else if (msg.type === "osr-status") {
+      EDITOR_OSR.updateUI(msg.connected, msg.label);
     } else if (msg.type === "editor-toggle-play") {
       toggleMediaPlay();
     } else if (msg.type === "editor-scrub-start") {
@@ -1926,6 +3037,7 @@
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       try { mediaPlayer.pause(); } catch {}
+      EDITOR_OSR.hold();
       stopRenderLoop();
     } else {
       requestRender();
@@ -1973,6 +3085,9 @@
     } else {
       render3DMotion(dofValues);
     }
+    if (tracks.length && (isPlaying || scrubDir !== 0)) {
+      EDITOR_OSR.push(dofValues, false);
+    }
 
     const cTxt = `${(playheadMs / 1000).toFixed(3)} s (${Math.round(playheadMs)} ms)`;
     if (cTxt !== lastCursorText) {
@@ -1985,6 +3100,8 @@
     const posToY = p => padTop + plotH * (1 - p / 100);
 
     const activeTr = getActiveTrack();
+    drawHeatmapBar(activeTr, dpr);
+
     if (activeTr && activeTr.selStartMs !== null && activeTr.selEndMs !== null) {
       const s = Math.min(activeTr.selStartMs, activeTr.selEndMs);
       const e = Math.max(activeTr.selStartMs, activeTr.selEndMs);
@@ -2008,20 +3125,49 @@
     wCtx.font = `${10 * dpr}px sans-serif`;
     for (const level of [0, 25, 50, 75, 100]) {
       const y = posToY(level);
-      wCtx.strokeStyle = level === 50 ? "rgba(148, 163, 184, 0.35)" : "#1e293b";
-      wCtx.lineWidth = (level === 50 ? 1.3 : 1) * dpr;
+      wCtx.strokeStyle = level === 50 ? "rgba(255, 255, 255, 0.22)" : "#15181f";
+      wCtx.lineWidth = (level === 50 ? 1.2 : 1) * dpr;
       wCtx.beginPath(); wCtx.moveTo(0, y); wCtx.lineTo(w, y); wCtx.stroke();
-      wCtx.fillStyle = level === 50 ? "#cbd5e1" : "#64748b";
+      wCtx.fillStyle = level === 50 ? "#a1aab8" : "#555d6c";
       wCtx.fillText(level === 50 ? "50 (中立)" : String(level), 6 * dpr, y - 3 * dpr);
+    }
+
+    // 自定义上下限参考虚线（仅当用户收窄了 0~100 范围时绘制）
+    if (activeTr) {
+      const { minLimit, maxLimit } = _getTrackLimits(activeTr);
+      if (maxLimit < 100) {
+        const yMax = posToY(maxLimit);
+        wCtx.save();
+        wCtx.strokeStyle = "rgba(251, 146, 60, 0.72)";
+        wCtx.lineWidth = 1.3 * dpr;
+        wCtx.setLineDash([6 * dpr, 4 * dpr]);
+        wCtx.beginPath(); wCtx.moveTo(0, yMax); wCtx.lineTo(w, yMax); wCtx.stroke();
+        wCtx.setLineDash([]);
+        wCtx.fillStyle = "#fdba74";
+        wCtx.fillText(`上限 ${maxLimit}`, w - 54 * dpr, yMax - 4 * dpr);
+        wCtx.restore();
+      }
+      if (minLimit > 0) {
+        const yMin = posToY(minLimit);
+        wCtx.save();
+        wCtx.strokeStyle = "rgba(56, 189, 248, 0.72)";
+        wCtx.lineWidth = 1.3 * dpr;
+        wCtx.setLineDash([6 * dpr, 4 * dpr]);
+        wCtx.beginPath(); wCtx.moveTo(0, yMin); wCtx.lineTo(w, yMin); wCtx.stroke();
+        wCtx.setLineDash([]);
+        wCtx.fillStyle = "#7dd3fc";
+        wCtx.fillText(`下限 ${minLimit}`, w - 54 * dpr, yMin - 4 * dpr);
+        wCtx.restore();
+      }
     }
 
     const rawStep = viewDurationMs / 8;
     const niceSteps = [100, 250, 500, 1000, 2000, 5000, 10000, 30000, 60000];
     const gridStep = niceSteps.find(s => s >= rawStep) || 60000;
     const firstTick = Math.floor(viewStartMs / gridStep) * gridStep;
-    wCtx.strokeStyle = "#1e293b";
+    wCtx.strokeStyle = "#15181f";
     wCtx.lineWidth = 1 * dpr;
-    wCtx.fillStyle = "#64748b";
+    wCtx.fillStyle = "#6b7382";
     wCtx.beginPath();
     for (let t = firstTick; t <= viewStartMs + viewDurationMs; t += gridStep) {
       if (t < 0) continue;
@@ -2036,7 +3182,7 @@
     }
 
     if (audioPeaks) {
-      wCtx.fillStyle = "rgba(16, 185, 129, 0.18)";
+      wCtx.fillStyle = "rgba(16, 185, 129, 0.14)";
       const startIdx = Math.max(0, Math.floor(viewStartMs / PEAK_STEP_MS));
       const endIdx = Math.min(audioPeaks.length - 1, Math.ceil((viewStartMs + viewDurationMs) / PEAK_STEP_MS));
       const barW = Math.max(1.5 * dpr, (PEAK_STEP_MS / viewDurationMs) * w);
@@ -2048,6 +3194,7 @@
     }
 
     const soloMode = soloCheckbox.checked;
+    const useSpeedColor = !speedColorToggle || speedColorToggle.checked;
     const offset = Math.round(Number(offsetInput.value) || 0);
 
     function drawSeries(actions, color, lw, dashed, offsetShift = 0) {
@@ -2072,54 +3219,228 @@
       wCtx.restore();
     }
 
+    function drawSpeedColoredSeries(actions, lw) {
+      if (!actions || actions.length < 2) {
+        if (actions && actions.length === 1) drawSeries(actions, SPEED_LUT[0], lw, false, 0);
+        return;
+      }
+      const startI = Math.max(0, _lowerBoundAt(actions, viewStartMs - 5000, 0) - 1);
+      const endMs = viewStartMs + viewDurationMs + 5000;
+      const endI = Math.min(actions.length, _lowerBoundAt(actions, endMs, 0) + 1);
+      const visCount = endI - startI;
+
+      wCtx.save();
+      wCtx.lineWidth = lw * dpr;
+      wCtx.lineCap = "round";
+      wCtx.lineJoin = "round";
+
+      // 远视野大点数（每像素超过 ~2 个点）时按像素列聚合 min/max/maxSpeed，防止全览 1 万+点时过度重绘
+      if (visCount > w * 1.8 && w > 60) {
+        const cols = Math.min(w, 1800);
+        const colScale = cols / w;
+        const minY = new Float32Array(cols).fill(1e9);
+        const maxY = new Float32Array(cols).fill(-1e9);
+        const maxSpdB = new Int16Array(cols).fill(-1);
+        for (let i = startI + 1; i < endI; i++) {
+          const p0 = actions[i - 1], p1 = actions[i];
+          const dt = p1.at - p0.at;
+          const spd = dt > 0 ? Math.abs(p1.pos - p0.pos) / (dt / 1000) : 0;
+          const bkt = speedToLutIdx(spd);
+          const x0 = timeToX(p0.at), y0 = posToY(p0.pos);
+          const x1 = timeToX(p1.at), y1 = posToY(p1.pos);
+          const c0 = Math.max(0, Math.min(cols - 1, Math.floor(Math.min(x0, x1) * colScale)));
+          const c1 = Math.max(0, Math.min(cols - 1, Math.floor(Math.max(x0, x1) * colScale)));
+          const loY = Math.min(y0, y1), hiY = Math.max(y0, y1);
+          for (let c = c0; c <= c1; c++) {
+            if (loY < minY[c]) minY[c] = loY;
+            if (hiY > maxY[c]) maxY[c] = hiY;
+            if (bkt > maxSpdB[c]) maxSpdB[c] = bkt;
+          }
+        }
+        const invScale = w / cols;
+        let curB = -1;
+        let open = false;
+        for (let c = 0; c < cols; c++) {
+          const b = maxSpdB[c];
+          if (b < 0) continue;
+          const x = (c + 0.5) * invScale;
+          if (b !== curB) {
+            if (open) wCtx.stroke();
+            wCtx.strokeStyle = SPEED_LUT[b];
+            wCtx.beginPath();
+            curB = b;
+            open = true;
+          }
+          wCtx.moveTo(x, minY[c]);
+          wCtx.lineTo(x, Math.max(minY[c] + 1, maxY[c]));
+        }
+        if (open) wCtx.stroke();
+        wCtx.restore();
+        return;
+      }
+
+      let curBucket = -1;
+      let pathOpen = false;
+      let prevX = 0, prevY = 0;
+
+      for (let i = startI + 1; i < endI; i++) {
+        const p0 = actions[i - 1], p1 = actions[i];
+        const dt = p1.at - p0.at;
+        const spd = dt > 0 ? Math.abs(p1.pos - p0.pos) / (dt / 1000) : 0;
+        const bucket = speedToLutIdx(spd);
+        const x0 = timeToX(p0.at), y0 = posToY(p0.pos);
+        const x1 = timeToX(p1.at), y1 = posToY(p1.pos);
+        if (bucket !== curBucket) {
+          if (pathOpen) wCtx.stroke();
+          wCtx.strokeStyle = SPEED_LUT[bucket];
+          wCtx.beginPath();
+          wCtx.moveTo(x0, y0);
+          wCtx.lineTo(x1, y1);
+          curBucket = bucket;
+          pathOpen = true;
+        } else {
+          if (Math.abs(x0 - prevX) > 0.1 || Math.abs(y0 - prevY) > 0.1) wCtx.moveTo(x0, y0);
+          wCtx.lineTo(x1, y1);
+        }
+        prevX = x1; prevY = y1;
+      }
+      if (pathOpen) wCtx.stroke();
+      wCtx.restore();
+    }
+
     for (const tr of tracks) {
       const isEditing = activeTr && tr.key === activeTr.key;
       if (soloMode && !isEditing) continue;
       if (!soloMode && !tr.visible) continue;
 
-      const alpha = isEditing ? 1.0 : 0.42;
-      if (isEditing) {
-        drawSeries(tr.baseActions, "rgba(148, 163, 184, 0.35)", 1.3, true, offset);
+      const alpha = isEditing ? 1.0 : 0.34;
+      const isDocPrev = isEditing && doctorPreview && doctorPreview.trackKey === tr.key;
+      if (isDocPrev) {
+        drawSeries(tr.processedActions, "rgba(203, 213, 225, 0.38)", 1.3, true, 0);
+      } else if (isEditing && tr.expAmount !== 0) {
+        drawSeries(tr.baseActions, "rgba(148, 163, 184, 0.32)", 1.2, true, offset);
       }
+      const mainSeries = isDocPrev ? doctorPreview.processedActions : tr.processedActions;
       wCtx.save();
       wCtx.globalAlpha = alpha;
-      drawSeries(tr.processedActions, tr.color, isEditing ? 2.4 : 1.5, false, 0);
+      if (isEditing && useSpeedColor) {
+        drawSpeedColoredSeries(mainSeries, 2.3);
+      } else {
+        drawSeries(mainSeries, tr.color, isEditing ? 2.3 : 1.4, false, 0);
+      }
       wCtx.restore();
 
-      if (isEditing && viewDurationMs <= 45000) {
+      if (isEditing) {
         const acts = tr.processedActions;
+        const baseMap = tr.processedBaseMap || [];
+        const selPts = tr.selectedPointIdxs || new Set();
         const hasSel = tr.selStartMs !== null && tr.selEndMs !== null && Math.abs(tr.selEndMs - tr.selStartMs) >= 1;
         const sMin = hasSel ? Math.min(tr.selStartMs, tr.selEndMs) : -Infinity;
         const sMax = hasSel ? Math.max(tr.selStartMs, tr.selEndMs) : Infinity;
         const vEnd = viewStartMs + viewDurationMs;
         const iStart = _lowerBoundAt(acts, viewStartMs);
-        const rNorm = 2.3 * dpr;
-        const rSel = 3.8 * dpr;
+        const iEnd = _lowerBoundAt(acts, vEnd + 0.0001);
+        const visibleCount = Math.max(0, iEnd - iStart);
+        const drawAllDots = visibleCount <= 520 || viewDurationMs <= 35000;
 
-        wCtx.fillStyle = tr.color;
-        wCtx.beginPath();
-        for (let i = iStart; i < acts.length; i++) {
-          const a = acts[i];
-          if (a.at > vEnd) break;
-          if (hasSel && a.at >= sMin && a.at <= sMax) continue;
-          const x = timeToX(a.at), y = posToY(a.pos);
-          wCtx.moveTo(x + rNorm, y);
-          wCtx.arc(x, y, rNorm, 0, Math.PI * 2);
-        }
-        wCtx.fill();
+        const rNorm = 2.6 * dpr;
+        const rBoxSel = 3.7 * dpr;
+        const rPtSel = 4.6 * dpr;
 
-        if (hasSel) {
-          wCtx.fillStyle = "#fbbf24";
+        if (drawAllDots) {
+          // 常规动作点（高对比浅灰核，在黑底和速度彩色线上清晰可点）
+          wCtx.fillStyle = "#e2e8f0";
           wCtx.beginPath();
-          for (let i = iStart; i < acts.length; i++) {
+          for (let i = iStart; i < iEnd; i++) {
             const a = acts[i];
-            if (a.at > vEnd) break;
-            if (a.at < sMin || a.at > sMax) continue;
+            const bIdx = baseMap[i];
+            if (selPts.has(bIdx)) continue;
+            if (hasSel && a.at >= sMin && a.at <= sMax) continue;
             const x = timeToX(a.at), y = posToY(a.pos);
-            wCtx.moveTo(x + rSel, y);
-            wCtx.arc(x, y, rSel, 0, Math.PI * 2);
+            wCtx.moveTo(x + rNorm, y);
+            wCtx.arc(x, y, rNorm, 0, Math.PI * 2);
           }
           wCtx.fill();
+        }
+
+        if (hasSel && drawAllDots) {
+          wCtx.fillStyle = "#fbbf24";
+          wCtx.beginPath();
+          for (let i = iStart; i < iEnd; i++) {
+            const a = acts[i];
+            const bIdx = baseMap[i];
+            if (selPts.has(bIdx)) continue;
+            if (a.at < sMin || a.at > sMax) continue;
+            const x = timeToX(a.at), y = posToY(a.pos);
+            wCtx.moveTo(x + rBoxSel, y);
+            wCtx.arc(x, y, rBoxSel, 0, Math.PI * 2);
+          }
+          wCtx.fill();
+        }
+
+        // 悬停点高亮环
+        if (hoveredBaseIdx >= 0 && !selPts.has(hoveredBaseIdx)) {
+          for (let i = iStart; i < iEnd; i++) {
+            if (baseMap[i] === hoveredBaseIdx) {
+              const a = acts[i];
+              const x = timeToX(a.at), y = posToY(a.pos);
+              wCtx.save();
+              wCtx.strokeStyle = "#ffffff";
+              wCtx.fillStyle = "#38bdf8";
+              wCtx.lineWidth = 2 * dpr;
+              wCtx.beginPath();
+              wCtx.arc(x, y, 5.2 * dpr, 0, Math.PI * 2);
+              wCtx.fill();
+              wCtx.stroke();
+              wCtx.restore();
+              break;
+            }
+          }
+        }
+
+        // 直接选中的动作点（高亮青色核心 + 白色描边）
+        if (selPts.size > 0) {
+          wCtx.save();
+          wCtx.fillStyle = "#38bdf8";
+          wCtx.strokeStyle = "#ffffff";
+          wCtx.lineWidth = 2 * dpr;
+          let dragBadgePt = null;
+          for (let i = iStart; i < iEnd; i++) {
+            const bIdx = baseMap[i];
+            if (!selPts.has(bIdx)) continue;
+            const a = acts[i];
+            const x = timeToX(a.at), y = posToY(a.pos);
+            wCtx.beginPath();
+            wCtx.arc(x, y, rPtSel, 0, Math.PI * 2);
+            wCtx.fill();
+            wCtx.stroke();
+            if (isDragging && dragAction === "dragPoint" && bIdx === dragPointLeadBaseIdx) {
+              dragBadgePt = { x, y, at: a.at, pos: a.pos };
+            }
+          }
+          // 拖拽时在节点上方显示实时数值浮标
+          if (dragBadgePt) {
+            const label = `${(dragBadgePt.at / 1000).toFixed(3)}s · pos ${Math.round(dragBadgePt.pos)}${dragPointShiftLock ? " [锁时]" : ""}`;
+            wCtx.font = `600 ${11 * dpr}px ui-monospace, Consolas, monospace`;
+            const tw = wCtx.measureText(label).width;
+            const bw = tw + 12 * dpr;
+            const bh = 20 * dpr;
+            let bx = dragBadgePt.x - bw / 2;
+            let by = dragBadgePt.y - bh - 10 * dpr;
+            if (bx < 4 * dpr) bx = 4 * dpr;
+            if (bx + bw > w - 4 * dpr) bx = w - bw - 4 * dpr;
+            if (by < 4 * dpr) by = dragBadgePt.y + 12 * dpr;
+            wCtx.fillStyle = "rgba(7, 8, 10, 0.92)";
+            wCtx.strokeStyle = "#38bdf8";
+            wCtx.lineWidth = 1.2 * dpr;
+            wCtx.beginPath();
+            wCtx.rect(bx, by, bw, bh);
+            wCtx.fill();
+            wCtx.stroke();
+            wCtx.fillStyle = "#f8fafc";
+            wCtx.fillText(label, bx + 6 * dpr, by + 14 * dpr);
+          }
+          wCtx.restore();
         }
       }
     }
@@ -2155,7 +3476,40 @@
     const effective = (ctrlQuickSelect && waveHovered) ? "select" : toolMode;
     modePanBtn.classList.toggle("active", effective === "pan");
     modeSelectBtn.classList.toggle("active", effective === "select");
-    waveCanvas.style.cursor = effective === "select" ? "text" : "crosshair";
+    if (isDragging && dragAction === "dragPoint") {
+      waveCanvas.style.cursor = "grabbing";
+    } else if (hoveredBaseIdx >= 0 && effective !== "select") {
+      waveCanvas.style.cursor = "grab";
+    } else {
+      waveCanvas.style.cursor = effective === "select" ? "text" : "crosshair";
+    }
+  }
+
+  function hitTestActivePoint(localX, localY, rect) {
+    const tr = getActiveTrack();
+    if (!tr || !tr.processedActions || !tr.processedActions.length || !rect.width || !rect.height) return null;
+    const acts = tr.processedActions;
+    const baseMap = tr.processedBaseMap || [];
+    const plotH = Math.max(1, rect.height - WAVE_PAD_TOP - WAVE_PAD_BOTTOM);
+    const hitRadius = 11;
+    const tolMs = (hitRadius / rect.width) * viewDurationMs;
+    const targetMs = viewStartMs + (localX / rect.width) * viewDurationMs;
+    const iStart = Math.max(0, _lowerBoundAt(acts, targetMs - tolMs) - 1);
+    let best = null;
+    for (let i = iStart; i < acts.length; i++) {
+      const a = acts[i];
+      if (a.at > targetMs + tolMs) break;
+      const px = ((a.at - viewStartMs) / viewDurationMs) * rect.width;
+      const py = WAVE_PAD_TOP + plotH * (1 - a.pos / 100);
+      const dist = Math.hypot(px - localX, py - localY);
+      if (dist <= hitRadius && (!best || dist < best.dist)) {
+        const bIdx = baseMap[i];
+        if (bIdx != null && bIdx >= 0 && bIdx < tr.baseActions.length) {
+          best = { procIdx: i, baseIdx: bIdx, at: a.at, pos: a.pos, dist };
+        }
+      }
+    }
+    return best;
   }
 
   waveCanvas.addEventListener("mouseenter", e => {
@@ -2166,6 +3520,11 @@
   waveCanvas.addEventListener("mouseleave", () => {
     waveHovered = false;
     ctrlQuickSelect = false;
+    if (hoveredBaseIdx !== -1) {
+      hoveredBaseIdx = -1;
+      updateSelectionInfo();
+      requestRender();
+    }
     _syncWaveModeVisual();
   });
 
@@ -2281,6 +3640,47 @@
       _syncWaveModeVisual();
       return;
     }
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "z" || e.key === "Z")) {
+      if (_isEditableEl(document.activeElement)) return;
+      const tr = getActiveTrack();
+      if (tr && tr.undoStack && tr.undoStack.length) {
+        e.preventDefault();
+        undoActiveTrack();
+      }
+      return;
+    }
+    if ((e.key === "Delete" || e.key === "Backspace") && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      if (_isEditableEl(document.activeElement)) return;
+      const tr = getActiveTrack();
+      if (tr && tr.selectedPointIdxs && tr.selectedPointIdxs.size > 0) {
+        e.preventDefault();
+        deleteSelectedPoints();
+      }
+      return;
+    }
+    if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      if (_isEditableEl(document.activeElement)) return;
+      const tr = getActiveTrack();
+      if (tr && tr.selectedPointIdxs && tr.selectedPointIdxs.size > 0) {
+        e.preventDefault();
+        const step = e.shiftKey ? 5 : 1;
+        nudgeSelectedPointsPos(e.key === "ArrowUp" ? step : -step);
+      }
+      return;
+    }
+    if (e.key === "Escape") {
+      if (doctorPreview) {
+        clearDoctorPreview(true);
+        return;
+      }
+      const tr = getActiveTrack();
+      if (tr && tr.selectedPointIdxs && tr.selectedPointIdxs.size > 0) {
+        tr.selectedPointIdxs.clear();
+        updateSelectionInfo();
+        requestRender();
+      }
+      return;
+    }
     if ((e.code === "Space" || e.key === " ") && !e.ctrlKey && !e.altKey && !e.metaKey) {
       if (_isEditableEl(document.activeElement)) return;
       const hasSrc = !!(mediaPlayer.currentSrc || mediaPlayer.getAttribute("src"));
@@ -2312,14 +3712,21 @@
 
   waveCanvas.addEventListener("mousedown", e => {
     const rect = waveCanvas.getBoundingClientRect();
-    const clickRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+    const clickRatio = Math.max(0, Math.min(1, localX / rect.width));
     const clickTimeMs = viewStartMs + clickRatio * viewDurationMs;
 
     isDragging = true;
     didDragMove = false;
     dragStartX = e.clientX;
+    dragStartY = e.clientY;
     dragStartViewMs = viewStartMs;
     dragStartOffsetMs = Math.round(Number(offsetInput.value) || 0);
+    dragPointOriginals = null;
+    dragUndoSnapshot = null;
+    dragPointLeadBaseIdx = -1;
+    dragPointShiftLock = false;
 
     const activeTr = getActiveTrack();
     if (activeTr && activeTr.selStartMs !== null && activeTr.selEndMs !== null) {
@@ -2327,7 +3734,6 @@
       const eMs = Math.max(activeTr.selStartMs, activeTr.selEndMs);
       const x1 = ((s - viewStartMs) / viewDurationMs) * rect.width;
       const x2 = ((eMs - viewStartMs) / viewDurationMs) * rect.width;
-      const localX = e.clientX - rect.left;
       if (Math.abs(localX - x1) <= 8) {
         dragAction = "resizeLeft";
         activeTr.selStartMs = s;
@@ -2338,6 +3744,51 @@
         dragAction = "resizeRight";
         activeTr.selStartMs = s;
         activeTr.selEndMs = eMs;
+        return;
+      }
+    }
+
+    // 命中动作点检测（非 Shift 整体偏移、非 Alt 强制框选时优先响应直接点选/拖拽）
+    if (activeTr && !e.shiftKey && !e.altKey) {
+      const hit = hitTestActivePoint(localX, localY, rect);
+      if (hit) {
+        if (e.ctrlKey) {
+          // Ctrl 点击某点：若不拖动则切换多选；若拖动则转为快速框选
+          dragAction = "ctrlPointOrSelect";
+          dragPointLeadBaseIdx = hit.baseIdx;
+          dragAnchorTimeMs = Math.max(0, Math.round(clickTimeMs));
+          return;
+        }
+        if (doctorPreview) clearDoctorPreview(false);
+        _bakeTrackExpIfNeeded(activeTr);
+        if (!activeTr.selectedPointIdxs.has(hit.baseIdx)) {
+          activeTr.selectedPointIdxs.clear();
+          activeTr.selectedPointIdxs.add(hit.baseIdx);
+        }
+        dragAction = "dragPoint";
+        dragPointLeadBaseIdx = hit.baseIdx;
+        dragUndoSnapshot = _cloneActions(activeTr.baseActions);
+        dragPointOriginals = new Map();
+        const single = activeTr.selectedPointIdxs.size === 1;
+        for (const bIdx of activeTr.selectedPointIdxs) {
+          const a = activeTr.baseActions[bIdx];
+          if (!a) continue;
+          let minAt = 0;
+          let maxAt = Infinity;
+          if (single) {
+            if (bIdx > 0 && activeTr.baseActions[bIdx - 1]) {
+              minAt = Math.round(Number(activeTr.baseActions[bIdx - 1].at)) + 1;
+            }
+            if (bIdx < activeTr.baseActions.length - 1 && activeTr.baseActions[bIdx + 1]) {
+              maxAt = Math.round(Number(activeTr.baseActions[bIdx + 1].at)) - 1;
+            }
+            if (maxAt < minAt) { minAt = 0; maxAt = Infinity; }
+          }
+          dragPointOriginals.set(bIdx, { at: Number(a.at), pos: Number(a.pos), minAt, maxAt });
+        }
+        updateSelectionInfo();
+        _syncWaveModeVisual();
+        requestRender();
         return;
       }
     }
@@ -2356,15 +3807,81 @@
     }
   });
 
-  window.addEventListener("mousemove", e => {
-    if (!isDragging) return;
+  waveCanvas.addEventListener("dblclick", e => {
+    const activeTr = getActiveTrack();
+    if (!activeTr) return;
     const rect = waveCanvas.getBoundingClientRect();
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+    if (hitTestActivePoint(localX, localY, rect)) return;
+    const plotH = Math.max(1, rect.height - WAVE_PAD_TOP - WAVE_PAD_BOTTOM);
+    const clickRatio = Math.max(0, Math.min(1, localX / rect.width));
+    const offset = Math.round(Number(offsetInput.value) || 0);
+    const newAt = Math.max(0, Math.round(viewStartMs + clickRatio * viewDurationMs + offset));
+    const newPos = Math.max(0, Math.min(100, Math.round((1 - (localY - WAVE_PAD_TOP) / plotH) * 100)));
+
+    _bakeTrackExpIfNeeded(activeTr);
+    _pushTrackUndo(activeTr);
+    const newAct = { at: newAt, pos: newPos };
+    activeTr.baseActions.push(newAct);
+    activeTr.baseActions.sort((a, b) => a.at - b.at);
+    _bumpBaseRev(activeTr);
+    const insertedIdx = activeTr.baseActions.indexOf(newAct);
+    activeTr.selectedPointIdxs.clear();
+    if (insertedIdx >= 0) activeTr.selectedPointIdxs.add(insertedIdx);
+    heatmapDirty = true;
+    processActiveTrackOnly();
+  });
+
+  window.addEventListener("mousemove", e => {
+    const rect = waveCanvas.getBoundingClientRect();
+    if (!isDragging) {
+      if (waveHovered && rect.width && rect.height) {
+        const hit = hitTestActivePoint(e.clientX - rect.left, e.clientY - rect.top, rect);
+        const nextHover = hit ? hit.baseIdx : -1;
+        if (nextHover !== hoveredBaseIdx) {
+          hoveredBaseIdx = nextHover;
+          updateSelectionInfo();
+          _syncWaveModeVisual();
+          requestRender();
+        }
+      }
+      return;
+    }
+
     const dx = e.clientX - dragStartX;
-    if (Math.abs(dx) > 3) didDragMove = true;
+    const dy = e.clientY - dragStartY;
+    if (Math.hypot(dx, dy) > 3) didDragMove = true;
 
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const curTimeMs = Math.max(0, Math.round(viewStartMs + ratio * viewDurationMs));
     const activeTr = getActiveTrack();
+
+    if (dragAction === "ctrlPointOrSelect" && didDragMove && activeTr) {
+      dragAction = "select";
+      activeTr.selStartMs = dragAnchorTimeMs;
+      activeTr.selEndMs = curTimeMs;
+      scheduleProcess("active");
+      return;
+    }
+
+    if (dragAction === "dragPoint" && activeTr && dragPointOriginals && didDragMove) {
+      const plotH = Math.max(1, rect.height - WAVE_PAD_TOP - WAVE_PAD_BOTTOM);
+      const { minLimit, maxLimit } = _getTrackLimits(activeTr);
+      dragPointShiftLock = !!e.shiftKey;
+      const deltaMs = dragPointShiftLock ? 0 : Math.round((dx / rect.width) * viewDurationMs);
+      const deltaPos = Math.round(-(dy / plotH) * 100);
+      for (const [bIdx, orig] of dragPointOriginals.entries()) {
+        const a = activeTr.baseActions[bIdx];
+        if (!a) continue;
+        const loPos = Math.min(orig.pos, minLimit);
+        const hiPos = Math.max(orig.pos, maxLimit);
+        a.at = Math.max(orig.minAt, Math.min(orig.maxAt, Math.round(orig.at + deltaMs)));
+        a.pos = Math.max(loPos, Math.min(hiPos, Math.round(orig.pos + deltaPos)));
+      }
+      scheduleProcess("active");
+      return;
+    }
 
     if (dragAction === "select" && activeTr) {
       activeTr.selStartMs = dragAnchorTimeMs;
@@ -2390,12 +3907,38 @@
   window.addEventListener("mouseup", e => {
     if (!isDragging) return;
     const activeTr = getActiveTrack();
-    if (!didDragMove) {
+    if (dragAction === "ctrlPointOrSelect" && !didDragMove && activeTr && dragPointLeadBaseIdx >= 0) {
+      if (activeTr.selectedPointIdxs.has(dragPointLeadBaseIdx)) {
+        activeTr.selectedPointIdxs.delete(dragPointLeadBaseIdx);
+      } else {
+        activeTr.selectedPointIdxs.add(dragPointLeadBaseIdx);
+      }
+      updateSelectionInfo();
+    } else if (dragAction === "dragPoint" && activeTr) {
+      if (didDragMove) {
+        if (dragUndoSnapshot) _pushTrackUndo(activeTr, dragUndoSnapshot);
+        // 多点拖动跨序时重新排序并保持选中集
+        const selObjs = new Set([...activeTr.selectedPointIdxs].map(i => activeTr.baseActions[i]).filter(Boolean));
+        activeTr.baseActions.sort((a, b) => a.at - b.at);
+        _bumpBaseRev(activeTr);
+        activeTr.selectedPointIdxs.clear();
+        for (let i = 0; i < activeTr.baseActions.length; i++) {
+          if (selObjs.has(activeTr.baseActions[i])) activeTr.selectedPointIdxs.add(i);
+        }
+        heatmapDirty = true;
+        flushPendingProcess();
+        processActiveTrackOnly(false);
+      }
+    } else if (!didDragMove) {
       if (dragAction === "select" && activeTr) {
         activeTr.selStartMs = null;
         activeTr.selEndMs = null;
-        processActiveTrackOnly();
+        processActiveTrackOnly(false);
       } else if (dragAction === "pan") {
+        if (activeTr && activeTr.selectedPointIdxs && activeTr.selectedPointIdxs.size > 0) {
+          activeTr.selectedPointIdxs.clear();
+          updateSelectionInfo();
+        }
         const rect = waveCanvas.getBoundingClientRect();
         const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
         playheadMs = Math.max(0, viewStartMs + ratio * viewDurationMs);
@@ -2404,9 +3947,621 @@
       }
     } else {
       flushPendingProcess();
+      scheduleDoctorRefresh(true);
     }
     isDragging = false;
+    dragPointOriginals = null;
+    dragUndoSnapshot = null;
+    dragPointLeadBaseIdx = -1;
+    dragPointShiftLock = false;
+    _syncWaveModeVisual();
     requestRender();
+  });
+
+  // ================= Funscript Doctor 诊断与非破坏性清理引擎 =================
+  const DOCTOR_META = [
+    { key: "invalid",       name: "无法解析的点", desc: "非数值或字段缺失",           sev: "err"  },
+    { key: "negativeTime",  name: "负时间戳",     desc: "at < 0",                     sev: "err"  },
+    { key: "fractional",    name: "非整数数值",   desc: "at 或 pos 含小数",           sev: "err"  },
+    { key: "outOfRange",    name: "位置越界",     desc: "pos 超出 0~100",             sev: "err"  },
+    { key: "outOfOrder",    name: "时间乱序",     desc: "后一点早于前一点",           sev: "err"  },
+    { key: "duplicate",     name: "重复时间戳",   desc: "同一毫秒存在多个点",         sev: "err"  },
+    { key: "fast",          name: "超速跳变",             desc: "瞬时速度超过上限 (pos/s)",                    sev: "warn" },
+    { key: "timing",        name: "连续过密时间点",       desc: "连续多段间隔小于最小间隔（清理时极值优先保留）", sev: "warn" },
+    { key: "imperceptible", name: "微小抖动（默认不处理）", desc: "相邻高度变化 < 3，可能为震颤/锚点设计",      sev: "info" },
+    { key: "gaps",          name: "长静止段（仅参考）",   desc: "相邻点间隔大于静止死区",                      sev: "info" },
+  ];
+
+  const doctorStatusPill = document.getElementById("doctorStatusPill");
+  const doctorTrackLabel = document.getElementById("doctorTrackLabel");
+  const doctorTracksBar = document.getElementById("doctorTracksBar");
+  const doctorIssuesBox = document.getElementById("doctorIssuesBox");
+  const doctorPreviewBar = document.getElementById("doctorPreviewBar");
+  const doctorPreviewText = document.getElementById("doctorPreviewText");
+  const doctorSpeedLimitInput = document.getElementById("doctorSpeedLimit");
+  const doctorMinGapMsInput = document.getElementById("doctorMinGapMs");
+  const doctorTimingRunInput = document.getElementById("doctorTimingRun");
+  const doctorGapSecInput = document.getElementById("doctorGapSec");
+  const doctorSimplifyTolInput = document.getElementById("doctorSimplifyTol");
+  const doctorSmoothRadInput = document.getElementById("doctorSmoothRad");
+  const docOptRepairChk = document.getElementById("docOptRepair");
+  const docOptLimitChk = document.getElementById("docOptLimit");
+  const docOptTimingChk = document.getElementById("docOptTiming");
+  const docOptJitterChk = document.getElementById("docOptJitter");
+  const doctorPreviewCleanBtn = document.getElementById("doctorPreviewCleanBtn");
+  const doctorLimitOnlyBtn = document.getElementById("doctorLimitOnlyBtn");
+  const doctorCleanAllBtn = document.getElementById("doctorCleanAllBtn");
+  const doctorSimplifyBtn = document.getElementById("doctorSimplifyBtn");
+  const doctorSmoothBtn = document.getElementById("doctorSmoothBtn");
+
+  function _getDoctorConfig() {
+    const speedLimit = Math.max(50, Math.min(10000, Number(doctorSpeedLimitInput?.value) || 500));
+    const minGapMs = Math.max(1, Math.min(1000, Number(doctorMinGapMsInput?.value) || 30));
+    const timingMinRun = Math.max(1, Math.min(50, Math.round(Number(doctorTimingRunInput?.value) || 3)));
+    const gapMs = Math.max(500, Math.min(120000, (Number(doctorGapSecInput?.value) || 5) * 1000));
+    const simplifyTol = Math.max(0.1, Math.min(20, Number(doctorSimplifyTolInput?.value) || 2));
+    return {
+      speedLimit,
+      minGapMs,
+      timingMinRun,
+      gapMs,
+      simplifyTol,
+      doRepair: !docOptRepairChk || docOptRepairChk.checked,
+      doLimit: !docOptLimitChk || docOptLimitChk.checked,
+      doTiming: !docOptTimingChk || docOptTimingChk.checked,
+      doJitter: !!(docOptJitterChk && docOptJitterChk.checked),
+    };
+  }
+
+  function _isValidAction(a) {
+    return !!(
+      a && typeof a === "object" && !Array.isArray(a) &&
+      typeof a.at === "number" && Number.isFinite(a.at) && Math.abs(a.at) <= Number.MAX_SAFE_INTEGER &&
+      typeof a.pos === "number" && Number.isFinite(a.pos)
+    );
+  }
+
+  function diagnoseActions(actions, cfg) {
+    const { speedLimit, minGapMs, timingMinRun = 3, gapMs } = cfg || _getDoctorConfig();
+    const issues = {
+      invalid: 0, negativeTime: 0, fractional: 0, outOfRange: 0, outOfOrder: 0, duplicate: 0,
+      fast: 0, timing: 0, imperceptible: 0, gaps: 0,
+    };
+    const locations = {};
+    for (const k of Object.keys(issues)) locations[k] = [];
+    const rec = (k, idx) => {
+      issues[k]++;
+      if (locations[k].length < 100) locations[k].push(idx);
+    };
+    const seen = new Set();
+    let prev = null;
+    const list = actions || [];
+    let tightRun = [];
+    const flushTightRun = () => {
+      if (tightRun.length >= timingMinRun) {
+        for (const idx of tightRun) rec("timing", idx);
+      }
+      tightRun = [];
+    };
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (!_isValidAction(a)) {
+        flushTightRun();
+        rec("invalid", i);
+        prev = null;
+        continue;
+      }
+      if (a.at < 0) rec("negativeTime", i);
+      if (!Number.isInteger(a.at) || !Number.isInteger(a.pos)) rec("fractional", i);
+      if (a.pos < 0 || a.pos > 100) rec("outOfRange", i);
+      if (seen.has(a.at)) rec("duplicate", i);
+      seen.add(a.at);
+      if (prev) {
+        const dt = a.at - prev.at;
+        if (dt < 0) rec("outOfOrder", i);
+        if (dt > gapMs) rec("gaps", i);
+        if (dt > 0 && dt < minGapMs) {
+          tightRun.push(i);
+        } else {
+          flushTightRun();
+        }
+        if (dt > 0 && Math.abs(a.pos - prev.pos) < 3) rec("imperceptible", i);
+        if (dt > 0 && (Math.abs(a.pos - prev.pos) * 1000) / dt > speedLimit) rec("fast", i);
+      }
+      prev = a;
+    }
+    flushTightRun();
+    const hardErrors = ["invalid", "negativeTime", "fractional", "outOfRange", "outOfOrder", "duplicate"]
+      .reduce((sum, k) => sum + issues[k], 0);
+    const warnKinds = ["invalid", "negativeTime", "fractional", "outOfRange", "outOfOrder", "duplicate", "fast", "timing"]
+      .filter(k => issues[k] > 0).length;
+    const infoKinds = ["imperceptible", "gaps"].filter(k => issues[k] > 0).length;
+    const activeKinds = warnKinds + infoKinds;
+    return { issues, locations, hardErrors, warnKinds, infoKinds, activeKinds, count: list.length };
+  }
+
+  function repairActions(actions) {
+    const map = new Map();
+    for (const a of (actions || [])) {
+      if (_isValidAction(a) && a.at >= 0) {
+        const at = Math.round(a.at);
+        const pos = Math.round(Math.max(0, Math.min(100, a.pos)));
+        map.set(at, { ...a, at, pos });
+      }
+    }
+    const out = [...map.values()].sort((x, y) => x.at - y.at);
+    return out.length ? out : _cloneActions(actions || []);
+  }
+
+  // 极值优先保留的连续过密降密：
+  // 1) 仅处理连续 >= timingMinRun 段的过密区间，孤立短间隔点不动
+  // 2) 段内优先保留波峰/波谷拐点（按振幅/突显度降序），其次保留曲线弯曲偏差最大的点，
+  //    优先删掉斜坡上的共线过渡点，在满足 >= minGapMs 的同时最大程度保住原波峰波谷幅度
+  function _decimateTightSegmentPeakFirst(seg, minGapMs, pinFirst, pinLast, prevOuterAt, nextOuterAt) {
+    const m = seg.length;
+    if (m <= 2) return seg.map(a => ({ ...a }));
+
+    const candidates = [];
+    for (let i = 0; i < m; i++) {
+      const cur = seg[i];
+      const prev = i > 0 ? seg[i - 1] : null;
+      const next = i < m - 1 ? seg[i + 1] : null;
+      const dIn = prev ? (cur.pos - prev.pos) : 0;
+      const dOut = next ? (next.pos - cur.pos) : 0;
+      const isPeakOrTrough = (dIn > 0 && dOut < 0) || (dIn < 0 && dOut > 0);
+      let dev = 0;
+      if (prev && next) {
+        const span = next.at - prev.at;
+        const interp = span > 0 ? (prev.pos + (next.pos - prev.pos) * ((cur.at - prev.at) / span)) : prev.pos;
+        dev = Math.abs(cur.pos - interp);
+      } else {
+        dev = Math.max(Math.abs(dIn), Math.abs(dOut)) * 0.5;
+      }
+      const swing = Math.max(Math.abs(dIn), Math.abs(dOut));
+      // 拐点最高优先级（+1000），其次按折线偏差，端点在同分时略优先
+      const edgeBonus = (i === 0 || i === m - 1) ? 0.5 : 0;
+      const score = (isPeakOrTrough ? (1000 + swing * 2 + dev) : dev) + edgeBonus;
+      candidates.push({ i, at: cur.at, score });
+    }
+
+    const kept = []; // 始终保持按 at 升序
+    const findInsertPos = at => {
+      let lo = 0, hi = kept.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (kept[mid].at < at) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    };
+    const canPlace = at => {
+      if (at - prevOuterAt < minGapMs || nextOuterAt - at < minGapMs) return false;
+      const pos = findInsertPos(at);
+      if (pos > 0 && at - kept[pos - 1].at < minGapMs) return false;
+      if (pos < kept.length && kept[pos].at - at < minGapMs) return false;
+      return true;
+    };
+    const insertKept = idx => {
+      const a = seg[idx];
+      kept.splice(findInsertPos(a.at), 0, { ...a });
+    };
+
+    if (pinFirst) insertKept(0);
+    if (pinLast && m > 1 && (!pinFirst || seg[m - 1].at - seg[0].at >= minGapMs)) {
+      insertKept(m - 1);
+    }
+
+    candidates.sort((a, b) => (b.score - a.score) || (a.i - b.i));
+    for (const c of candidates) {
+      if ((pinFirst && c.i === 0) || (pinLast && c.i === m - 1)) continue;
+      if (canPlace(c.at)) insertKept(c.i);
+    }
+
+    // 兜底：若整个过密段总时长极短导致空集，至少保留得分最高的一个点
+    if (!kept.length && candidates.length) {
+      insertKept(candidates[0].i);
+    }
+    return kept;
+  }
+
+  function cleanTightTiming(actions, minGapMs, timingMinRun = 3) {
+    if (!actions || actions.length <= 2) return _cloneActions(actions || []);
+    const n = actions.length;
+    const runs = [];
+    let start = -1;
+    let len = 0;
+    for (let i = 1; i < n; i++) {
+      const dt = actions[i].at - actions[i - 1].at;
+      if (dt > 0 && dt < minGapMs) {
+        if (start < 0) start = i - 1;
+        len++;
+      } else {
+        if (len >= timingMinRun) runs.push([start, i - 1]);
+        start = -1;
+        len = 0;
+      }
+    }
+    if (len >= timingMinRun) runs.push([start, n - 1]);
+    if (!runs.length) return _cloneActions(actions);
+
+    const out = [];
+    let cursor = 0;
+    for (const [rStart, rEnd] of runs) {
+      while (cursor < rStart) out.push({ ...actions[cursor++] });
+      const seg = actions.slice(rStart, rEnd + 1);
+      const prevOuterAt = out.length ? out[out.length - 1].at : -Infinity;
+      const nextOuterAt = (rEnd + 1 < n) ? actions[rEnd + 1].at : Infinity;
+      const cleaned = _decimateTightSegmentPeakFirst(
+        seg,
+        minGapMs,
+        rStart === 0,
+        rEnd === n - 1,
+        prevOuterAt,
+        nextOuterAt
+      );
+      for (const a of cleaned) out.push(a);
+      cursor = rEnd + 1;
+    }
+    while (cursor < n) out.push({ ...actions[cursor++] });
+    return out;
+  }
+
+  function limitSpeedActions(actions, speedLimit) {
+    if (!actions || actions.length <= 1) return _cloneActions(actions || []);
+    const out = [{ ...actions[0] }];
+    for (let i = 1; i < actions.length; i++) {
+      const a = actions[i];
+      const prev = out[out.length - 1];
+      const dt = Math.max(0, a.at - prev.at);
+      const maxDelta = Math.floor((speedLimit * dt) / 1000);
+      const clampedPos = Math.max(prev.pos - maxDelta, Math.min(prev.pos + maxDelta, a.pos));
+      out.push({ ...a, pos: Math.max(0, Math.min(100, Math.round(clampedPos))) });
+    }
+    return out;
+  }
+
+  // Douglas-Peucker 抽稀简化（保留端点与最大垂直偏差点）
+  function simplifyActions(actions, tolerance) {
+    if (!actions || actions.length <= 2 || tolerance <= 0) return _cloneActions(actions || []);
+    const keep = new Uint8Array(actions.length);
+    keep[0] = 1;
+    keep[actions.length - 1] = 1;
+    const stack = [[0, actions.length - 1]];
+    while (stack.length) {
+      const [s, e] = stack.pop();
+      if (e - s <= 1) continue;
+      const t0 = actions[s].at, p0 = actions[s].pos;
+      const t1 = actions[e].at, p1 = actions[e].pos;
+      const span = t1 - t0;
+      let maxErr = tolerance;
+      let bestIdx = -1;
+      for (let i = s + 1; i < e; i++) {
+        const interp = span > 0 ? (p0 + ((p1 - p0) * (actions[i].at - t0)) / span) : p0;
+        const err = Math.abs(actions[i].pos - interp);
+        if (err > maxErr) {
+          maxErr = err;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx >= 0) {
+        keep[bestIdx] = 1;
+        stack.push([s, bestIdx], [bestIdx, e]);
+      }
+    }
+    const out = [];
+    for (let i = 0; i < actions.length; i++) {
+      if (keep[i]) out.push({ ...actions[i] });
+    }
+    return out;
+  }
+
+  function smoothActions(actions, radius) {
+    const r = Math.max(1, Math.min(10, Math.round(radius) || 2));
+    if (!actions || actions.length <= 2) return _cloneActions(actions || []);
+    const prefix = new Float64Array(actions.length + 1);
+    for (let i = 0; i < actions.length; i++) prefix[i + 1] = prefix[i] + actions[i].pos;
+    return actions.map((a, i) => {
+      if (i === 0 || i === actions.length - 1) return { ...a };
+      const lo = Math.max(0, i - r);
+      const hi = Math.min(actions.length - 1, i + r);
+      const avg = (prefix[hi + 1] - prefix[lo]) / (hi - lo + 1);
+      return { ...a, pos: Math.max(0, Math.min(100, Math.round(avg))) };
+    });
+  }
+
+  function _applyScopedTransform(tr, transformFn, wholeOnly) {
+    const offset = Math.round(Number(offsetInput.value) || 0);
+    const hasSelection = !wholeOnly && tr.selStartMs !== null && tr.selEndMs !== null && Math.abs(tr.selEndMs - tr.selStartMs) >= 1;
+    const baseClean = _cloneActions(tr.baseActions);
+    if (!hasSelection) {
+      return transformFn(baseClean);
+    }
+    const sMin = Math.min(tr.selStartMs, tr.selEndMs) + offset;
+    const sMax = Math.max(tr.selStartMs, tr.selEndMs) + offset;
+    const before = [], mid = [], after = [];
+    for (const a of baseClean) {
+      if (a.at < sMin) before.push(a);
+      else if (a.at > sMax) after.push(a);
+      else mid.push(a);
+    }
+    if (!mid.length) return baseClean;
+    const nextMid = transformFn(mid);
+    return [...before, ...nextMid, ...after].sort((x, y) => x.at - y.at);
+  }
+
+  function runDoctor3StepCleanup(actions, cfg) {
+    let next = cfg.doRepair ? repairActions(actions) : _cloneActions(actions || []);
+    if (cfg.doTiming) {
+      const d1 = diagnoseActions(next, cfg);
+      if (d1.issues.timing > 0) next = cleanTightTiming(next, cfg.minGapMs, cfg.timingMinRun);
+    }
+    if (cfg.doJitter) {
+      next = simplifyActions(next, cfg.simplifyTol || 2);
+    }
+    if (cfg.doLimit) {
+      const d2 = diagnoseActions(next, cfg);
+      if (d2.issues.fast > 0) next = limitSpeedActions(next, cfg.speedLimit);
+    }
+    return next;
+  }
+
+  function clearDoctorPreview(doRender = true) {
+    doctorPreview = null;
+    if (doctorPreviewBar) doctorPreviewBar.classList.remove("show");
+    heatmapDirty = true;
+    if (doRender) requestRender();
+  }
+
+  function startDoctorPreview(label, transformFn, wholeOnly = false) {
+    const tr = getActiveTrack();
+    if (!tr || !tr.baseActions.length) return;
+    _bakeTrackExpIfNeeded(tr);
+    const cfg = _getDoctorConfig();
+    const offset = Math.round(Number(offsetInput.value) || 0);
+    const mode = negativeModeSelect.value;
+    const shouldSort = sortCheckbox.checked;
+    const dedupZero = dedupCheckbox.checked;
+
+    const beforeDiag = diagnoseActions(tr.processedActions, cfg);
+    const nextBase = _applyScopedTransform(tr, transformFn, wholeOnly);
+    const tempTr = { ...tr, baseActions: nextBase, expAmount: 0 };
+    const nextRes = processSingleTrack(tempTr, offset, mode, shouldSort, dedupZero);
+    const afterDiag = diagnoseActions(nextRes.actions, cfg);
+
+    doctorPreview = {
+      trackKey: tr.key,
+      label,
+      baseActions: nextBase,
+      processedActions: nextRes.actions,
+      beforeDiag,
+      afterDiag,
+    };
+    if (doctorPreviewText && doctorPreviewBar) {
+      doctorPreviewText.textContent =
+        `预览 [${label}]（${tr.label}）：点数 ${beforeDiag.count} → ${afterDiag.count} ｜ ` +
+        `超速 ${beforeDiag.issues.fast} → ${afterDiag.issues.fast} ｜ ` +
+        `过密 ${beforeDiag.issues.timing} → ${afterDiag.issues.timing} ｜ ` +
+        `微小抖动 ${beforeDiag.issues.imperceptible} → ${afterDiag.issues.imperceptible}（波形虚线为原曲线）`;
+      doctorPreviewBar.classList.add("show");
+    }
+    heatmapDirty = true;
+    requestRender();
+  }
+
+  function applyDoctorPreview() {
+    if (!doctorPreview) return;
+    const tr = tracks.find(t => t.key === doctorPreview.trackKey);
+    if (!tr) { clearDoctorPreview(true); return; }
+    _pushTrackUndo(tr);
+    tr.baseActions = doctorPreview.baseActions;
+    _bumpBaseRev(tr);
+    tr.selectedPointIdxs.clear();
+    hoveredBaseIdx = -1;
+    clearDoctorPreview(false);
+    heatmapDirty = true;
+    processActiveTrackOnly(false);
+    updatePointActionButtons();
+  }
+
+  function locateDoctorIssue(issueKey) {
+    const tr = getActiveTrack();
+    if (!tr || !doctorLastDiag) return;
+    const locs = doctorLastDiag.locations[issueKey] || [];
+    if (!locs.length) return;
+    const cur = (doctorLocateCursor[issueKey] || 0) % locs.length;
+    doctorLocateCursor[issueKey] = (cur + 1) % locs.length;
+    const procIdx = locs[cur];
+    const act = tr.processedActions[procIdx];
+    if (!act) return;
+
+    if (viewDurationMs > 8000) viewDurationMs = 6000;
+    const totalMs = _getHeatmapTotalMs(tr);
+    viewStartMs = Math.max(0, Math.min(Math.max(0, totalMs - viewDurationMs), act.at - viewDurationMs / 2));
+    playheadMs = Math.max(0, act.at);
+    if (mediaPlayer.src && mediaPlayer.paused) {
+      try { mediaPlayer.currentTime = playheadMs / 1000; } catch {}
+    }
+    const bIdx = (tr.processedBaseMap || [])[procIdx];
+    tr.selectedPointIdxs.clear();
+    if (bIdx != null && bIdx >= 0 && bIdx < tr.baseActions.length) {
+      tr.selectedPointIdxs.add(bIdx);
+    }
+    updateSelectionInfo();
+    updateMediaHud();
+    requestRender();
+
+    const btn = doctorIssuesBox?.querySelector(`button[data-locate="${issueKey}"]`);
+    if (btn) btn.textContent = `🎯 定位 ${cur + 1}/${locs.length}`;
+  }
+
+  function _getTrackDoctorDiag(tr, cfg) {
+    const key = `${cfg.speedLimit}:${cfg.minGapMs}:${cfg.timingMinRun}:${cfg.gapMs}:${tr._procRev || 0}`;
+    if (tr._docCacheKey === key && tr._docCacheDiag) return tr._docCacheDiag;
+    const d = diagnoseActions(tr.processedActions, cfg);
+    tr._docCacheKey = key;
+    tr._docCacheDiag = d;
+    return d;
+  }
+
+  function refreshDoctorPanel() {
+    if (!doctorStatusPill || !doctorIssuesBox) return;
+    const cfg = _getDoctorConfig();
+    const activeTr = getActiveTrack();
+    const hasTracks = tracks.length > 0;
+    [doctorPreviewCleanBtn, doctorLimitOnlyBtn, doctorCleanAllBtn, doctorSimplifyBtn, doctorSmoothBtn].forEach(b => {
+      if (b) b.disabled = !hasTracks;
+    });
+
+    if (!activeTr) {
+      doctorLastDiag = null;
+      doctorStatusPill.textContent = "未加载脚本";
+      doctorStatusPill.className = "doctor-pill";
+      if (doctorTrackLabel) doctorTrackLabel.textContent = "";
+      if (doctorTracksBar) doctorTracksBar.style.display = "none";
+      doctorIssuesBox.innerHTML = '<div style="color:var(--muted); font-size:0.8rem;">加载脚本后自动执行 10 项结构与运动质量体检（超速跳变、过密时间点、微小抖动、长静止段等）。</div>';
+      return;
+    }
+
+    if (doctorTracksBar) {
+      if (tracks.length > 1) {
+        doctorTracksBar.style.display = "flex";
+        doctorTracksBar.innerHTML = tracks.map(t => {
+          const d = _getTrackDoctorDiag(t, cfg);
+          const dotCls = d.hardErrors > 0 ? "err" : (d.warnKinds > 0 ? "warn" : "");
+          const actCls = t.key === activeTr.key ? " active" : "";
+          const badge = d.warnKinds > 0 ? `${d.warnKinds} 项` : "✓";
+          return `<button type="button" class="doc-tr-chip${actCls}" data-doc-track="${t.key}">
+            <span class="doc-tr-dot ${dotCls}"></span><span>${t.label}</span><span style="opacity:.75">${badge}</span>
+          </button>`;
+        }).join("");
+      } else {
+        doctorTracksBar.style.display = "none";
+      }
+    }
+
+    const diag = _getTrackDoctorDiag(activeTr, cfg);
+    doctorLastDiag = diag;
+    if (doctorTrackLabel) {
+      doctorTrackLabel.textContent = `当前轨道：${activeTr.label}（${diag.count} 点）`;
+    }
+    if (diag.hardErrors > 0) {
+      doctorStatusPill.textContent = `${diag.warnKinds} 项待修复（含结构错误）`;
+      doctorStatusPill.className = "doctor-pill err";
+    } else if (diag.warnKinds > 0) {
+      doctorStatusPill.textContent = `${diag.warnKinds} 项运动告警`;
+      doctorStatusPill.className = "doctor-pill warn";
+    } else if (diag.infoKinds > 0) {
+      doctorStatusPill.textContent = `✓ 检测通过（${diag.infoKinds} 项设计参考，默认不处理）`;
+      doctorStatusPill.className = "doctor-pill ok";
+    } else {
+      doctorStatusPill.textContent = "✓ 检测全部通过";
+      doctorStatusPill.className = "doctor-pill ok";
+    }
+
+    const activeRows = DOCTOR_META.filter(m => diag.issues[m.key] > 0);
+    if (!activeRows.length) {
+      doctorIssuesBox.innerHTML = '<div class="doctor-ok-box">✓ 当前轨道结构完整，未检出超速跳变、过密时间点、微小抖动或长静止段。</div>';
+      return;
+    }
+    doctorIssuesBox.innerHTML = activeRows.map(m => {
+      const cnt = diag.issues[m.key];
+      const locs = diag.locations[m.key] || [];
+      return `<div class="doctor-row sev-${m.sev}">
+        <div>
+          <span class="doctor-row-name">${m.name}</span>
+          <span class="doctor-row-desc">${m.desc}</span>
+        </div>
+        <div class="doctor-row-right">
+          <span class="doctor-cnt">${cnt.toLocaleString()}</span>
+          ${locs.length ? `<button type="button" class="ghost" data-locate="${m.key}" style="padding:2px 8px;font-size:0.73rem;">🎯 定位 1/${locs.length}</button>` : ""}
+        </div>
+      </div>`;
+    }).join("");
+  }
+
+  document.getElementById("doctorToggleBtn")?.addEventListener("click", e => {
+    const body = document.getElementById("doctorCollapseBody");
+    if (!body) return;
+    const hide = body.style.display !== "none";
+    body.style.display = hide ? "none" : "";
+    e.target.textContent = hide ? "展开面板" : "收起面板";
+  });
+  doctorTracksBar?.addEventListener("click", e => {
+    const btn = e.target.closest("button[data-doc-track]");
+    if (!btn) return;
+    const key = btn.getAttribute("data-doc-track");
+    if (!key || key === activeTrackKey) return;
+    activeTrackKey = key;
+    const tr = getActiveTrack();
+    if (tr) tr.visible = true;
+    clearDoctorPreview(false);
+    doctorLocateCursor = {};
+    hoveredBaseIdx = -1;
+    heatmapDirty = true;
+    syncRangeControlsFromActiveTrack();
+    renderTrackUI();
+    updateSelectionInfo();
+    updatePointActionButtons();
+    refreshDoctorPanel();
+    requestRender();
+  });
+  doctorIssuesBox?.addEventListener("click", e => {
+    const btn = e.target.closest("button[data-locate]");
+    if (btn) locateDoctorIssue(btn.getAttribute("data-locate"));
+  });
+  [doctorSpeedLimitInput, doctorMinGapMsInput, doctorTimingRunInput, doctorGapSecInput].forEach(inp => {
+    inp?.addEventListener("change", () => {
+      doctorLocateCursor = {};
+      if (doctorPreview) clearDoctorPreview(false);
+      refreshDoctorPanel();
+      requestRender();
+    });
+  });
+  doctorPreviewCleanBtn?.addEventListener("click", () => {
+    const cfg = _getDoctorConfig();
+    startDoctorPreview("一键清理", acts => runDoctor3StepCleanup(acts, cfg), true);
+  });
+  doctorLimitOnlyBtn?.addEventListener("click", () => {
+    const cfg = _getDoctorConfig();
+    startDoctorPreview(`限速 ${cfg.speedLimit} pos/s`, acts => limitSpeedActions(acts, cfg.speedLimit), false);
+  });
+  doctorSimplifyBtn?.addEventListener("click", () => {
+    const tol = Math.max(0.1, Math.min(20, Number(doctorSimplifyTolInput?.value) || 2));
+    startDoctorPreview(`抽稀 容限${tol}`, acts => simplifyActions(acts, tol), false);
+  });
+  doctorSmoothBtn?.addEventListener("click", () => {
+    const rad = Math.max(1, Math.min(10, Number(doctorSmoothRadInput?.value) || 2));
+    startDoctorPreview(`平滑 半径${rad}`, acts => smoothActions(acts, rad), false);
+  });
+  document.getElementById("doctorApplyPreviewBtn")?.addEventListener("click", applyDoctorPreview);
+  document.getElementById("doctorCancelPreviewBtn")?.addEventListener("click", () => clearDoctorPreview(true));
+  doctorCleanAllBtn?.addEventListener("click", () => {
+    if (!tracks.length) return;
+    const cfg = _getDoctorConfig();
+    clearDoctorPreview(false);
+    let touched = 0;
+    for (const tr of tracks) {
+      _bakeTrackExpIfNeeded(tr);
+      const next = runDoctor3StepCleanup(tr.baseActions, cfg);
+      const changed = next.length !== tr.baseActions.length || next.some((a, i) => a.at !== tr.baseActions[i]?.at || a.pos !== tr.baseActions[i]?.pos);
+      if (changed) {
+        _pushTrackUndo(tr);
+        tr.baseActions = next;
+        _bumpBaseRev(tr);
+        tr.selectedPointIdxs.clear();
+        touched++;
+      }
+    }
+    heatmapDirty = true;
+    processAllTracks(false);
+    updatePointActionButtons();
+    if (doctorPreviewText && doctorPreviewBar) {
+      doctorPreviewText.textContent = touched > 0
+        ? `✓ 已批量清理 ${touched} / ${tracks.length} 条轨道（每条轨道均支持 Ctrl+Z 撤回）`
+        : "所有轨道当前均无需基础清理。";
+      doctorPreviewBar.classList.add("show");
+      setTimeout(() => { if (!doctorPreview) doctorPreviewBar.classList.remove("show"); }, 3500);
+    }
   });
 
   const mediaStage = document.getElementById("mediaStage");
@@ -2461,6 +4616,11 @@
   });
   mediaPlayer.addEventListener("pause", () => {
     updatePlaybackQualityStats(performance.now());
+    EDITOR_OSR.hold();
+    requestRender();
+  });
+  mediaPlayer.addEventListener("ended", () => {
+    EDITOR_OSR.hold();
     requestRender();
   });
   mediaPlayer.addEventListener("timeupdate", () => { playheadMs = mediaPlayer.currentTime * 1000; updateMediaHud(); requestRender(); });

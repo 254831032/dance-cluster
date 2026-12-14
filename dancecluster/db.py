@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS videos (
     dance_grouped   INTEGER DEFAULT 0,
     music_state     INTEGER DEFAULT 0,
     dance_state     INTEGER DEFAULT 0,
+    created_at    TEXT,
     updated_at    TEXT
 );
 
@@ -152,6 +153,16 @@ def loads_npz(blob: bytes | None) -> dict:
 
 
 _schema_ready = False
+_tasks_version = 0
+
+
+def tasks_version() -> int:
+    return _tasks_version
+
+
+def _bump_tasks_version() -> None:
+    global _tasks_version
+    _tasks_version += 1
 
 
 class Store:
@@ -183,6 +194,7 @@ class Store:
             ("dance_grouped", "INTEGER DEFAULT 0"),
             ("music_state", "INTEGER DEFAULT 0"),
             ("dance_state", "INTEGER DEFAULT 0"),
+            ("created_at", "TEXT"),
         ):
             if col not in cols:
                 try:
@@ -240,6 +252,7 @@ class Store:
             (kind, _now()),
         )
         self.conn.commit()
+        _bump_tasks_version()
         return int(cur.lastrowid)
 
     def update_task(self, task_id: int, **fields) -> None:
@@ -249,6 +262,7 @@ class Store:
         vals = list(fields.values())
         self.conn.execute(f"UPDATE tasks SET {cols} WHERE id = ?", (*vals, int(task_id)))
         self.conn.commit()
+        _bump_tasks_version()
 
     def get_task(self, task_id: int) -> dict | None:
         row = self.conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
@@ -260,11 +274,34 @@ class Store:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def list_tasks_light(self, limit: int = 50) -> list[dict]:
+        """轻量任务列表：不加载大体积 log 与 detail.videos，仅在 SQLite 层提取 detail.summary。"""
+        try:
+            rows = self.conn.execute(
+                "SELECT id, kind, state, progress, total, stage, name, error, "
+                "created_at, started_at, finished_at, "
+                "json_extract(detail, '$.summary') AS summary_json "
+                "FROM tasks ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        except sqlite3.OperationalError:
+            return self.list_tasks(limit=limit)
+
     def task_by_state(self, state: str) -> list[dict]:
         rows = self.conn.execute(
             "SELECT * FROM tasks WHERE state = ? ORDER BY id", (state,)
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def running_task_light(self) -> dict | None:
+        """只取当前运行中任务的进度与日志（不读 64KB+ detail.videos）。"""
+        row = self.conn.execute(
+            "SELECT id, kind, state, progress, total, stage, name, log, error, "
+            "created_at, started_at, finished_at "
+            "FROM tasks WHERE state = 'running' ORDER BY id LIMIT 1"
+        ).fetchone()
+        return dict(row) if row else None
 
     def close(self) -> None:
         self.conn.commit()
@@ -284,6 +321,7 @@ class Store:
             )
             vid = int(row["id"])
         else:
+            fields.setdefault("created_at", fields["updated_at"])
             cols = ", ".join(fields)
             marks = ", ".join("?" for _ in fields)
             cur = self.conn.execute(
@@ -421,7 +459,7 @@ class Store:
         "status", "error", "cache_dir", "present_ratio", "tempo",
         "music_group", "dance_group", "confidence", "feature_version",
         "funscript_count", "funscript_axes", "dance_grouped", "music_state",
-        "dance_state", "updated_at",
+        "dance_state", "created_at", "updated_at",
     )
 
     def list_videos_meta(self) -> list[dict]:
