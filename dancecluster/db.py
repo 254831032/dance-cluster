@@ -124,6 +124,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     total       INTEGER NOT NULL DEFAULT 0,
     stage       TEXT    NOT NULL DEFAULT '',
     name        TEXT    NOT NULL DEFAULT '',
+    title       TEXT    NOT NULL DEFAULT '',
+    payload     TEXT    NOT NULL DEFAULT '{}',
     log         TEXT    NOT NULL DEFAULT '[]',
     detail      TEXT    NOT NULL DEFAULT '{}',
     error       TEXT    NOT NULL DEFAULT '',
@@ -152,8 +154,11 @@ def loads_npz(blob: bytes | None) -> dict:
         return {k: f[k] for k in f.files}
 
 
-_schema_ready = False
+import threading
+
+_schema_ready_paths: set[str] = set()
 _tasks_version = 0
+_tasks_cond = threading.Condition()
 
 
 def tasks_version() -> int:
@@ -162,7 +167,17 @@ def tasks_version() -> int:
 
 def _bump_tasks_version() -> None:
     global _tasks_version
-    _tasks_version += 1
+    with _tasks_cond:
+        _tasks_version += 1
+        _tasks_cond.notify_all()
+
+
+def wait_tasks_change(last_ver: int, timeout: float = 1.0) -> int:
+    """事件驱动等待任务版本变化（SSE 零轮询唤醒，超时返回当前版本）。"""
+    with _tasks_cond:
+        if _tasks_version == last_ver:
+            _tasks_cond.wait(timeout=timeout)
+        return _tasks_version
 
 
 class Store:
@@ -173,18 +188,18 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         # 先设忙等待（连接级，每次都设）
         self.conn.execute("PRAGMA busy_timeout=8000")
-        # 建表 + 迁移只在进程内首次打开时做一次，避免每次连接都重复写盘
-        global _schema_ready
-        if _schema_ready:
+        # 建表 + 迁移只在进程内首次打开该库时做一次，避免每次连接都重复写盘
+        key = str(self.path.resolve())
+        if key in _schema_ready_paths:
             return
-        _schema_ready = True
+        _schema_ready_paths.add(key)
         try:
             self.conn.execute("PRAGMA journal_mode=WAL")
         except sqlite3.OperationalError:
             pass  # 锁竞争时退回默认日志模式，不影响使用
         self.conn.executescript(SCHEMA)
         self.conn.commit()
-        # 迁移：老库补 feature_version 列
+        # 迁移：老库补 feature_version / file_size / file_hash 等列
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(videos)")}
         # 并发打开时可能有竞态：另一连接已加列 -> 忽略 duplicate column
         for col, ddl in (
@@ -195,17 +210,37 @@ class Store:
             ("music_state", "INTEGER DEFAULT 0"),
             ("dance_state", "INTEGER DEFAULT 0"),
             ("created_at", "TEXT"),
+            ("file_size", "INTEGER"),
+            ("file_hash", "TEXT"),
         ):
             if col not in cols:
                 try:
                     self.conn.execute(f"ALTER TABLE videos ADD COLUMN {col} {ddl}")
                 except sqlite3.OperationalError:
                     pass
+        try:
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_file_hash ON videos(file_hash)")
+        except sqlite3.OperationalError:
+            pass
         # 迁移：groups 表补 renamed 列（手动改名的组不随重新分组被覆盖）
         try:
             gcols = {r[1] for r in self.conn.execute("PRAGMA table_info(groups)")}
             if "renamed" not in gcols:
                 self.conn.execute("ALTER TABLE groups ADD COLUMN renamed INTEGER DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
+        # 迁移：tasks 表补 title / payload 列（支持任务标题与失败/取消重试）
+        try:
+            tcols = {r[1] for r in self.conn.execute("PRAGMA table_info(tasks)")}
+            for col, ddl in (
+                ("title", "TEXT NOT NULL DEFAULT ''"),
+                ("payload", "TEXT NOT NULL DEFAULT '{}'"),
+            ):
+                if col not in tcols:
+                    try:
+                        self.conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
+                    except sqlite3.OperationalError:
+                        pass
         except sqlite3.OperationalError:
             pass
         # 老库回填：已有音频+音乐组 → 音乐完成；已有动作组 → 动作完成 + dance_grouped=1
@@ -246,10 +281,10 @@ class Store:
             pass
 
     # ---------- 任务 ----------
-    def create_task(self, kind: str) -> int:
+    def create_task(self, kind: str, title: str = "", payload: str = "{}") -> int:
         cur = self.conn.execute(
-            "INSERT INTO tasks (kind, created_at) VALUES (?, ?)",
-            (kind, _now()),
+            "INSERT INTO tasks (kind, title, payload, stage, created_at) VALUES (?, ?, ?, ?, ?)",
+            (kind, str(title or ""), str(payload or "{}"), "排队中", _now()),
         )
         self.conn.commit()
         _bump_tasks_version()
@@ -263,6 +298,28 @@ class Store:
         self.conn.execute(f"UPDATE tasks SET {cols} WHERE id = ?", (*vals, int(task_id)))
         self.conn.commit()
         _bump_tasks_version()
+
+    def recover_stale_tasks(self, reason: str = "程序重启导致上次任务中断") -> int:
+        """启动恢复：将上次进程异常退出残留的 running/pending 任务标记为失败，避免锁死新任务。"""
+        cur = self.conn.execute(
+            "UPDATE tasks SET state = 'failed', stage = '已中断', error = CASE WHEN error = '' THEN ? ELSE error END, "
+            "finished_at = COALESCE(finished_at, ?) WHERE state IN ('running', 'pending')",
+            (reason, _now()),
+        )
+        self.conn.commit()
+        if cur.rowcount:
+            _bump_tasks_version()
+        return int(cur.rowcount or 0)
+
+    def delete_finished_tasks(self) -> int:
+        """清空已结束（done/failed/canceled）的历史任务记录，保留运行中与排队中的任务。"""
+        cur = self.conn.execute(
+            "DELETE FROM tasks WHERE state IN ('done', 'failed', 'canceled')"
+        )
+        self.conn.commit()
+        if cur.rowcount:
+            _bump_tasks_version()
+        return int(cur.rowcount or 0)
 
     def get_task(self, task_id: int) -> dict | None:
         row = self.conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
@@ -278,8 +335,9 @@ class Store:
         """轻量任务列表：不加载大体积 log 与 detail.videos，仅在 SQLite 层提取 detail.summary。"""
         try:
             rows = self.conn.execute(
-                "SELECT id, kind, state, progress, total, stage, name, error, "
+                "SELECT id, kind, state, progress, total, stage, name, title, error, "
                 "created_at, started_at, finished_at, "
+                "(payload IS NOT NULL AND payload != '' AND payload != '{}') AS has_payload, "
                 "json_extract(detail, '$.summary') AS summary_json "
                 "FROM tasks ORDER BY id DESC LIMIT ?",
                 (int(limit),),
@@ -297,7 +355,7 @@ class Store:
     def running_task_light(self) -> dict | None:
         """只取当前运行中任务的进度与日志（不读 64KB+ detail.videos）。"""
         row = self.conn.execute(
-            "SELECT id, kind, state, progress, total, stage, name, log, error, "
+            "SELECT id, kind, state, progress, total, stage, name, title, log, error, "
             "created_at, started_at, finished_at "
             "FROM tasks WHERE state = 'running' ORDER BY id LIMIT 1"
         ).fetchone()
@@ -421,6 +479,16 @@ class Store:
         self.conn.execute("UPDATE videos SET music_state = ? WHERE id = ?", (int(state), int(video_id)))
         self.conn.commit()
 
+    def set_music_states(self, states: list[tuple[int, int]]) -> None:
+        """批量更新 music_state（单次事务提交，避免 N 次逐条落盘）。"""
+        if not states:
+            return
+        self.conn.executemany(
+            "UPDATE videos SET music_state = ? WHERE id = ?",
+            [(int(st), int(vid)) for vid, st in states],
+        )
+        self.conn.commit()
+
     def set_dance_state(self, video_id: int, state: int) -> None:
         self.conn.execute("UPDATE videos SET dance_state = ? WHERE id = ?", (int(state), int(video_id)))
         self.conn.commit()
@@ -515,6 +583,33 @@ class Store:
         ).fetchone()
         return row is not None
 
+    def count_need_extract(self, feature_version: int) -> int:
+        """统计需要提取特征的视频数量（pending/error 或特征版本过旧）。"""
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM videos "
+            "WHERE status IN ('pending', 'error') "
+            "   OR (status IN ('ok', 'no_pose') AND COALESCE(feature_version, 0) < ?)",
+            (int(feature_version),),
+        ).fetchone()
+        return int(row[0] or 0)
+
+    def existing_video_index(self) -> list[dict]:
+        """一次性取出所有视频的 id/path/status/file_size/file_hash，供导入判重使用。"""
+        rows = self.conn.execute(
+            "SELECT id, path, status, file_size, file_hash FROM videos"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_file_hashes_batch(self, items: list[tuple[int, int, str]]) -> None:
+        """批量回填 (video_id, file_size, file_hash)，单次事务提交。"""
+        if not items:
+            return
+        self.conn.executemany(
+            "UPDATE videos SET file_size = ?, file_hash = ? WHERE id = ?",
+            [(int(sz), str(h), int(vid)) for vid, sz, h in items],
+        )
+        self.conn.commit()
+
     def all_video_ids(self) -> list[int]:
         rows = self.conn.execute("SELECT id FROM videos ORDER BY name").fetchall()
         return [int(r["id"]) for r in rows]
@@ -525,6 +620,30 @@ class Store:
             return loads_npz(row.get("audio_npz") if row else None)
         r = self.conn.execute("SELECT audio_npz FROM video_features WHERE video_id = ?", (int(vid),)).fetchone()
         return loads_npz(r["audio_npz"] if r else None)
+
+    def audio_features_bulk(self, video_ids: list[int]) -> dict[int, dict]:
+        """批量读取并解码音频特征，避免逐视频 N 次查询。"""
+        ids = sorted({int(x) for x in video_ids})
+        if not ids:
+            return {}
+        out: dict[int, dict] = {}
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            marks = ",".join("?" for _ in chunk)
+            rows = self.conn.execute(
+                f"SELECT video_id, audio_npz FROM video_features WHERE video_id IN ({marks})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                out[int(r["video_id"])] = loads_npz(r["audio_npz"])
+        return out
+
+    def audio_flags_by_path(self) -> dict[str, tuple[int, bool]]:
+        """返回 {path: (id, has_audio_npz)}，供分组阶段一次性映射，避免 N 次 get_by_path。"""
+        rows = self.conn.execute(
+            "SELECT id, path, (audio_npz IS NOT NULL AND length(audio_npz) > 0) AS has_af FROM videos"
+        ).fetchall()
+        return {r["path"]: (int(r["id"]), bool(r["has_af"])) for r in rows}
 
     def motion_features(self, row: dict) -> dict:
         vid = row.get("id") if row else None

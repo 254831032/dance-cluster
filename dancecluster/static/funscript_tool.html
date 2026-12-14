@@ -968,6 +968,14 @@
   function escHtml(s) {
     return String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   }
+  function fmtDateTime(raw) {
+    if (!raw) return "";
+    const s = String(raw).trim();
+    const d = new Date(s);
+    if (isNaN(d.getTime())) return s.replace("T", " ").replace(/([+-]\d{2}:?\d{2}|Z)$/i, "");
+    const pad = n => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
 
   function updateSaveModeUI() {
     const isLinked = linkedVideoId != null;
@@ -1411,53 +1419,84 @@
       } else {
         fileMode = "multi";
         rawData = null;
-        const built = [];
-        let maxAt = 0;
+        const parsedEntries = [];
         for (let i = 0; i < files.length; i++) {
           const f = files[i];
           const parsed = JSON.parse(await f.text());
           if (!Array.isArray(parsed.actions)) continue;
-          const parts = f.name.replace(/\.(funscript|json)$/i, "").split(".");
-          const suffix = parts.length >= 2 ? parts[parts.length - 1] : "main";
-          built.push(makeTrackObj({
-            key: `file_${i}`,
-            label: `${suffix} (${parsed.actions.length})`,
-            dof: guessDof(suffix),
-            baseActions: parsed.actions.map(a => ({ ...a })),
-            firstMoveMs: findFirstMoveMs(parsed.actions),
-            color: PALETTE[i % PALETTE.length],
-            rawObj: parsed,
-            fileName: f.name
-          }));
-          for (const a of parsed.actions) if (Number(a.at) > maxAt) maxAt = Number(a.at);
+          const stem = _stripFunscriptExt(_baseName(f.name));
+          parsedEntries.push({ f, parsed, stem, idx: i });
         }
-        // 提取多文件共享前缀，导出文件名框仅显示基础名（不含 .funscript）
-        const stems = built.map(tr => _stripFunscriptExt(_baseName(tr.fileName)));
-        const mainTr = built.find(tr => {
-          const parts = _stripFunscriptExt(_baseName(tr.fileName)).split(".");
+        // 先推断共享前缀，避免文件名本身带点（如 21.04.06.funscript）把 ".06" 误判成未知轴后缀导致 L0 不绑定
+        const allStems = parsedEntries.map(e => e.stem);
+        let commonStem = "";
+        const mainCand = parsedEntries.find(e => {
+          const parts = e.stem.split(".");
           return parts.length === 1 || guessDof(parts[parts.length - 1]) === "NONE";
         });
-        let commonStem = "";
-        if (mainTr) {
-          const candidate = _stripFunscriptExt(_baseName(mainTr.fileName));
-          if (stems.every(s => s === candidate || s.startsWith(candidate + "."))) {
-            commonStem = candidate;
+        if (mainCand) {
+          const cand = mainCand.stem;
+          if (allStems.every(s => s === cand || s.startsWith(cand + "."))) {
+            commonStem = cand;
           }
         }
-        if (!commonStem && stems.length) {
-          const stripped = stems.map(s => {
+        if (!commonStem && allStems.length) {
+          const stripped = allStems.map(s => {
             const idx = s.lastIndexOf(".");
-            return idx > 0 ? s.slice(0, idx) : s;
+            return (idx > 0 && guessDof(s.slice(idx + 1)) !== "NONE") ? s.slice(0, idx) : s;
           });
           if (stripped.every(s => s && s === stripped[0])) {
             commonStem = stripped[0];
           }
         }
         multiBaseStem = commonStem;
-        built.forEach(tr => {
-          const s = _stripFunscriptExt(_baseName(tr.fileName));
-          tr.axisSuffix = (commonStem && s.startsWith(commonStem + ".")) ? s.slice(commonStem.length) : "";
+
+        const built = [];
+        let maxAt = 0;
+        const unknownNoAxisEntries = parsedEntries.filter(e => {
+          const parts = e.stem.split(".");
+          return parts.length === 1 || guessDof(parts[parts.length - 1]) === "NONE";
         });
+        for (let i = 0; i < parsedEntries.length; i++) {
+          const { f, parsed, stem } = parsedEntries[i];
+          const parts = stem.split(".");
+          const lastSeg = parts.length >= 2 ? parts[parts.length - 1] : "";
+          const lastDof = lastSeg ? guessDof(lastSeg) : "NONE";
+          let suffix = "main";
+          let dof = "L0";
+          if (commonStem && stem === commonStem) {
+            suffix = "main";
+            dof = "L0";
+          } else if (commonStem && stem.startsWith(commonStem + ".")) {
+            suffix = stem.slice(commonStem.length + 1) || "main";
+            dof = guessDof(suffix);
+          } else if (lastDof !== "NONE") {
+            suffix = lastSeg;
+            dof = lastDof;
+          } else if (
+            (linkedVideoStem && stem.toLowerCase() === linkedVideoStem.toLowerCase()) ||
+            unknownNoAxisEntries.length === 1
+          ) {
+            suffix = "main";
+            dof = "L0";
+          } else {
+            suffix = lastSeg || "main";
+            dof = guessDof(suffix);
+          }
+          const tr = makeTrackObj({
+            key: `file_${i}`,
+            label: `${suffix} (${parsed.actions.length})`,
+            dof,
+            baseActions: parsed.actions.map(a => ({ ...a })),
+            firstMoveMs: findFirstMoveMs(parsed.actions),
+            color: PALETTE[i % PALETTE.length],
+            rawObj: parsed,
+            fileName: f.name
+          });
+          tr.axisSuffix = (commonStem && stem.startsWith(commonStem + ".")) ? stem.slice(commonStem.length) : "";
+          built.push(tr);
+          for (const a of parsed.actions) if (Number(a.at) > maxAt) maxAt = Number(a.at);
+        }
         tracks = built;
         maxTimelineMs = Math.max(maxTimelineMs, maxAt + 5000);
         scriptInfo.textContent = `已加载 ${tracks.length} 个独立轴文件`;
@@ -2884,7 +2923,12 @@
     window.addEventListener("mousemove", e => {
       if (isHeatmapDragging) _jumpHeatmapFromClientX(e.clientX);
     });
-    window.addEventListener("mouseup", () => { isHeatmapDragging = false; });
+    window.addEventListener("mouseup", () => {
+      if (isHeatmapDragging) {
+        isHeatmapDragging = false;
+        scrubGuardUntil = performance.now() + 250;
+      }
+    });
   }
   if (typeof ResizeObserver !== "undefined") {
     const _canvasRO = new ResizeObserver(() => {
@@ -3059,7 +3103,7 @@
     const padTop = 18 * dpr, padBottom = 24 * dpr;
     const plotH = h - padTop - padBottom;
 
-    if (isPlaying && !isDragging) {
+    if (isPlaying && !isDragging && !isHeatmapDragging && scrubDir === 0 && performance.now() >= scrubGuardUntil) {
       playheadMs = mediaPlayer.currentTime * 1000;
       if (playheadMs > viewStartMs + viewDurationMs * 0.85 || playheadMs < viewStartMs) {
         viewStartMs = Math.max(0, playheadMs - viewDurationMs * 0.2);
@@ -3565,12 +3609,27 @@
   let scrubAlt = false;
   let scrubStartAt = 0;
   let scrubLastAt = 0;
+  let scrubLastSeekAt = 0;
+  let scrubGuardUntil = 0;
   let scrubRafId = null;
   let scrubWasPlaying = false;
 
+  function _isManualScrubbing() {
+    return scrubDir !== 0 || isDragging || isHeatmapDragging || performance.now() < scrubGuardUntil;
+  }
   function _maxMediaMs() {
     if (isFinite(mediaPlayer.duration) && mediaPlayer.duration > 0) return mediaPlayer.duration * 1000;
     return maxTimelineMs;
+  }
+  function _syncVideoToPlayhead(forceSeek) {
+    const hasSrc = !!(mediaPlayer.currentSrc || mediaPlayer.getAttribute("src"));
+    if (!hasSrc) return;
+    const now = performance.now();
+    if (!forceSeek && (mediaPlayer.seeking || (now - scrubLastSeekAt) < 55)) return;
+    const targetSec = playheadMs / 1000;
+    if (!forceSeek && Math.abs((mediaPlayer.currentTime || 0) - targetSec) < 0.015) return;
+    scrubLastSeekAt = now;
+    try { mediaPlayer.currentTime = targetSec; } catch {}
   }
   function _applyScrubTime(ms, forceSeek) {
     const maxMs = _maxMediaMs();
@@ -3580,10 +3639,7 @@
     } else if (playheadMs < viewStartMs + viewDurationMs * 0.12) {
       viewStartMs = Math.max(0, playheadMs - viewDurationMs * 0.12);
     }
-    const hasSrc = !!(mediaPlayer.currentSrc || mediaPlayer.getAttribute("src"));
-    if (hasSrc && (forceSeek || !mediaPlayer.seeking)) {
-      try { mediaPlayer.currentTime = playheadMs / 1000; } catch {}
-    }
+    _syncVideoToPlayhead(forceSeek);
     updateMediaHud();
     requestRender();
   }
@@ -3608,6 +3664,7 @@
     scrubDir = dir;
     scrubStartAt = performance.now();
     scrubLastAt = scrubStartAt;
+    scrubGuardUntil = scrubStartAt + 350;
     const hasSrc = !!(mediaPlayer.currentSrc || mediaPlayer.getAttribute("src"));
     scrubWasPlaying = hasSrc && !mediaPlayer.paused && !mediaPlayer.ended;
     if (scrubWasPlaying) {
@@ -3622,6 +3679,8 @@
     if (!scrubDir || (dir && scrubDir !== dir)) return;
     scrubDir = 0;
     if (scrubRafId) { cancelAnimationFrame(scrubRafId); scrubRafId = null; }
+    // 松手后保护 320ms，防止在途旧 seek 的 timeupdate/seeked 倒拉播放头
+    scrubGuardUntil = performance.now() + 320;
     _applyScrubTime(playheadMs, true);
     if (scrubWasPlaying) {
       scrubWasPlaying = false;
@@ -3686,16 +3745,19 @@
       const hasSrc = !!(mediaPlayer.currentSrc || mediaPlayer.getAttribute("src"));
       if (!hasSrc) return;
       e.preventDefault();
+      e.stopPropagation();
       toggleMediaPlay();
       return;
     }
     const dir = _scrubDirFromEvent(e);
     if (dir && !e.ctrlKey && !e.metaKey) {
       if (_isEditableEl(document.activeElement)) return;
+      // 捕获阶段拦截，避免 <video controls> 原生 ±5s 快捷键与自定义平滑滑动互相拉扯
       e.preventDefault();
+      e.stopPropagation();
       if (!e.repeat) startKeyScrub(dir, e.shiftKey, e.altKey);
     }
-  });
+  }, true);
   window.addEventListener("keyup", e => {
     if (e.key === "Control") {
       ctrlQuickSelect = false;
@@ -4588,7 +4650,8 @@
     } else {
       mediaPlayer.controls = false;
       if (hasSrc && (isFinite(dur) || mediaPlayer.readyState >= 1)) {
-        mediaTimePill.textContent = `${_fmtVidTime(mediaPlayer.currentTime)} / ${_fmtVidTime(dur)}`;
+        const dispSec = _isManualScrubbing() ? (playheadMs / 1000) : mediaPlayer.currentTime;
+        mediaTimePill.textContent = `${_fmtVidTime(dispSec)} / ${_fmtVidTime(dur)}`;
         mediaTimePill.classList.add("show");
       } else {
         mediaTimePill.classList.remove("show");
@@ -4623,8 +4686,34 @@
     EDITOR_OSR.hold();
     requestRender();
   });
-  mediaPlayer.addEventListener("timeupdate", () => { playheadMs = mediaPlayer.currentTime * 1000; updateMediaHud(); requestRender(); });
-  mediaPlayer.addEventListener("seeked", () => { playheadMs = mediaPlayer.currentTime * 1000; updateMediaHud(); requestRender(); });
+  mediaPlayer.addEventListener("timeupdate", () => {
+    if (_isManualScrubbing()) {
+      updateMediaHud();
+      return;
+    }
+    playheadMs = mediaPlayer.currentTime * 1000;
+    updateMediaHud();
+    requestRender();
+  });
+  mediaPlayer.addEventListener("seeked", () => {
+    if (scrubDir !== 0) {
+      // 上一次异步 seek 完成：绝不倒拉 playheadMs，而是顺着方向追赶最新位置
+      if (Math.abs(mediaPlayer.currentTime * 1000 - playheadMs) > 25) {
+        _syncVideoToPlayhead(false);
+      }
+      updateMediaHud();
+      requestRender();
+      return;
+    }
+    if (_isManualScrubbing()) {
+      updateMediaHud();
+      requestRender();
+      return;
+    }
+    playheadMs = mediaPlayer.currentTime * 1000;
+    updateMediaHud();
+    requestRender();
+  });
   mediaPlayer.addEventListener("emptied", () => { updateMediaHud(); requestRender(); });
 
   document.getElementById("zoomInBtn").addEventListener("click", () => {
@@ -4840,7 +4929,7 @@
               <span class="htag ${kl[0]}">${kl[1]}</span>
               ${rev.is_current ? '<span class="htag cur">当前生效</span>' : ""}
               <strong>${escHtml(rev.note || rev.id)}</strong>
-              <span style="color:var(--muted); margin-left:6px; font-size:0.74rem;">${escHtml(rev.created_at || "")}</span>
+              <span style="color:var(--muted); margin-left:6px; font-size:0.74rem;">${escHtml(fmtDateTime(rev.created_at))}</span>
             </div>
             <div class="history-files">${fdesc || "-"}</div>
           </div>

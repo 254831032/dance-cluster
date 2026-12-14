@@ -367,60 +367,224 @@ def scan_funscripts(ids: list[int], cfg: AppConfig) -> dict:
         store.close()
 
 
-def _probe_and_register(new_paths: list, cfg: AppConfig, store: Store, progress=None, total: int = 0) -> int:
-    """并行 ffmpeg.probe + 脚本扫描，串行写库。返回新增数。"""
+_FP_CHUNK = 65536  # 首/中/尾各采样 64KB，单文件仅读 192KB 即可精准判重
+
+
+def _norm_path_key(p: str | Path) -> str:
+    return os.path.normcase(os.path.normpath(str(p)))
+
+
+def file_fingerprint(path: str | Path) -> tuple[int, str] | None:
+    """快速文件内容指纹：(file_size, 'size:sha256')。
+
+    读取文件大小 + 首/中/尾各 64KB（小文件全读），几百 MB 视频仅需约 1ms，
+    既能精准拦截跨目录完全相同的副本，又不会误杀同名但不同内容/清晰度的视频。
+    """
+    import hashlib
+
+    try:
+        p = Path(path)
+        size = p.stat().st_size
+        h = hashlib.sha256()
+        h.update(str(size).encode("ascii"))
+        h.update(b":")
+        with p.open("rb") as f:
+            if size <= _FP_CHUNK * 3:
+                h.update(f.read())
+            else:
+                h.update(f.read(_FP_CHUNK))
+                f.seek((size - _FP_CHUNK) // 2)
+                h.update(f.read(_FP_CHUNK))
+                f.seek(size - _FP_CHUNK)
+                h.update(f.read(_FP_CHUNK))
+        return int(size), f"{size}:{h.hexdigest()}"
+    except OSError:
+        return None
+
+
+def _backfill_missing_hashes(existing: list[dict], store: Store, progress=None) -> None:
+    """首次启用跨目录去重时，一次性为库里已有但缺少 file_hash 的视频补算快速指纹。"""
+    import time
     from concurrent.futures import ThreadPoolExecutor
 
-    if not new_paths:
-        return 0
+    missing = [r for r in existing if not r.get("file_hash")]
+    if not missing:
+        return
+    total = len(missing)
+    if progress:
+        progress(0, total, f"建立去重指纹库（首次，共 {total} 个）…", "scanning")
 
-    def _probe(p):
-        try:
-            return p, ffmpeg.probe(p), _funscript_fields(p), None
-        except Exception as e:
-            return p, None, None, e
+    def _calc(r):
+        return r, file_fingerprint(r["path"])
 
-    n_jobs = min(8, max(1, len(new_paths)))
-    added = 0
+    updates: list[tuple[int, int, str]] = []
+    last_rep = time.monotonic()
+    n_jobs = min(8, max(1, total))
     with ThreadPoolExecutor(max_workers=n_jobs) as ex:
-        for i, (p, info, fs, err) in enumerate(ex.map(_probe, new_paths)):
+        for i, (r, fp) in enumerate(ex.map(_calc, missing), 1):
+            if fp is not None:
+                sz, fh = fp
+                r["file_size"] = sz
+                r["file_hash"] = fh
+                updates.append((int(r["id"]), sz, fh))
+            now = time.monotonic()
+            if progress and (i >= total or now - last_rep >= 0.25):
+                last_rep = now
+                progress(i, total, f"建立去重指纹库 {i}/{total}", "scanning")
+    if updates:
+        store.set_file_hashes_batch(updates)
+
+
+def _probe_and_register(
+    new_items: list[tuple[Path, int | None, str | None]],
+    cfg: AppConfig,
+    store: Store,
+    progress=None,
+    total: int = 0,
+) -> list[int]:
+    """并行 ffmpeg.probe + 脚本扫描，串行写库。返回新增视频 id 列表。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not new_items:
+        return []
+
+    def _probe(item):
+        p, sz, fh = item
+        try:
+            return p, sz, fh, ffmpeg.probe(p), _funscript_fields(p), None
+        except Exception as e:
+            return p, sz, fh, None, None, e
+
+    n_jobs = min(8, max(1, len(new_items)))
+    added_ids: list[int] = []
+    with ThreadPoolExecutor(max_workers=n_jobs) as ex:
+        for i, (p, sz, fh, info, fs, err) in enumerate(ex.map(_probe, new_items)):
             if progress:
                 progress(i + 1, total, p.name, "scanning")
             if err is not None or info is None or fs is None:
                 continue
+            extra = dict(fs)
+            if sz is not None:
+                extra["file_size"] = sz
+            if fh is not None:
+                extra["file_hash"] = fh
             vid = store.upsert_video(
                 path=str(p), name=p.name, duration=info["duration"],
                 width=info["width"], height=info["height"], fps=info["fps"],
                 has_audio=int(bool(info["has_audio"])),
                 cache_dir=str(_cache_dir(cfg, p)), status="pending",
-                **fs,
+                **extra,
             )
             _ensure_own_active(store, vid, int(fs["funscript_count"]) > 0)
-            added += 1
-    return added
+            added_ids.append(int(vid))
+    return added_ids
+
+
+def _filter_and_register(all_paths: list[Path], cfg: AppConfig, store: Store, progress=None) -> dict:
+    """统一扫描判重与登记：
+    1) 同路径已存在 → 直接跳过（Windows 大小写不敏感）；
+    2) 跨目录文件内容指纹完全一致（且库里原文件仍在磁盘上）→ 直接跳过；
+    3) 其余新视频并行 probe 并登记为 pending（同时写入 file_size/file_hash）。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    stats: dict = {
+        "scanned": 0,
+        "added": 0,
+        "added_ids": [],
+        "already": 0,
+        "duplicate": 0,
+        "duplicate_items": [],
+    }
+    existing = store.existing_video_index()
+    by_path = {_norm_path_key(r["path"]): r for r in existing}
+
+    candidates: list[Path] = []
+    seen_norm: set[str] = set()
+    for p in all_paths:
+        stats["scanned"] += 1
+        nk = _norm_path_key(p)
+        if nk in seen_norm:
+            stats["already"] += 1
+            continue
+        seen_norm.add(nk)
+        if nk in by_path:
+            stats["already"] += 1
+            continue
+        candidates.append(p)
+
+    if not candidates:
+        return stats
+
+    # 仅当存在新路径候选时，才对老库补算缺失的文件指纹（一次性）
+    _backfill_missing_hashes(existing, store, progress=progress)
+    hash_to_paths: dict[str, list[str]] = {}
+    for r in existing:
+        fh = r.get("file_hash")
+        if fh:
+            hash_to_paths.setdefault(fh, []).append(r["path"])
+
+    if progress:
+        progress(0, len(candidates), f"校验文件指纹（{len(candidates)} 个新候选）…", "scanning")
+
+    def _fp_item(p: Path):
+        return p, file_fingerprint(p)
+
+    to_register: list[tuple[Path, int | None, str | None]] = []
+    batch_seen_hashes: dict[str, str] = {}
+    exists_cache: dict[str, bool] = {}
+
+    def _path_exists(path_str: str) -> bool:
+        v = exists_cache.get(path_str)
+        if v is None:
+            v = Path(path_str).exists()
+            exists_cache[path_str] = v
+        return v
+
+    n_jobs = min(8, max(1, len(candidates)))
+    with ThreadPoolExecutor(max_workers=n_jobs) as ex:
+        for p, fp in ex.map(_fp_item, candidates):
+            sz, fh = (fp if fp is not None else (None, None))
+            matched_existing: str | None = None
+            if fh:
+                if fh in batch_seen_hashes:
+                    matched_existing = batch_seen_hashes[fh]
+                elif fh in hash_to_paths:
+                    for ep in hash_to_paths[fh]:
+                        if _path_exists(ep):
+                            matched_existing = ep
+                            break
+            if matched_existing is not None:
+                stats["duplicate"] += 1
+                if len(stats["duplicate_items"]) < 30:
+                    stats["duplicate_items"].append({
+                        "name": p.name,
+                        "path": str(p),
+                        "existing": matched_existing,
+                    })
+                continue
+            if fh:
+                batch_seen_hashes[fh] = str(p)
+            to_register.append((p, sz, fh))
+
+    added_ids = _probe_and_register(to_register, cfg, store, progress, len(to_register))
+    stats["added"] = len(added_ids)
+    stats["added_ids"] = added_ids
+    return stats
 
 
 def _discover(folders: list, cfg: AppConfig, store: Store, progress=None) -> dict:
     """把文件夹里的视频登记为 pending（只登记，不提取）。返回统计。
 
     progress(i, total, name, stage) 可选：大文件夹扫描时上报进度，避免界面卡死无反馈。
-    重复文件（path 已存在）不会重复登记。
+    同路径或跨目录内容完全一致的重复文件会自动跳过。
     """
-    stats = {"scanned": 0, "added": 0, "already": 0}
+    if progress:
+        progress(0, 0, "正在遍历文件夹…", "scanning")
     all_paths: list[Path] = []
     for folder in folders:
         all_paths.extend(list_videos(folder))
-    total = len(all_paths)
-    new_paths: list[Path] = []
-    for p in all_paths:
-        stats["scanned"] += 1
-        row = store.get_by_path(str(p))
-        if row is None:
-            new_paths.append(p)
-        elif row["status"] in ("ok", "no_pose"):
-            stats["already"] += 1
-    stats["added"] = _probe_and_register(new_paths, cfg, store, progress, total)
-    return stats
+    return _filter_and_register(all_paths, cfg, store, progress=progress)
 
 
 def register_folder(folder: str | Path, cfg: AppConfig, progress=None) -> dict:
@@ -434,20 +598,11 @@ def register_folder(folder: str | Path, cfg: AppConfig, progress=None) -> dict:
 
 def register_videos(paths: list, cfg: AppConfig, progress=None) -> dict:
     store = Store(db_path(cfg))
-    stats = {"scanned": 0, "added": 0, "already": 0}
     try:
+        if progress:
+            progress(0, 0, "正在检查文件…", "scanning")
         valid = [Path(p) for p in paths if Path(p).suffix.lower() in VIDEO_EXTS]
-        total = len(valid)
-        new_paths: list[Path] = []
-        for p in valid:
-            stats["scanned"] += 1
-            row = store.get_by_path(str(p))
-            if row is None:
-                new_paths.append(p)
-            elif row["status"] in ("ok", "no_pose"):
-                stats["already"] += 1
-        stats["added"] = _probe_and_register(new_paths, cfg, store, progress, total)
-        return stats
+        return _filter_and_register(valid, cfg, store, progress=progress)
     finally:
         store.close()
 
@@ -641,12 +796,24 @@ def _tempo_conflict(ta: float, tb: float, tol: float = 0.06) -> bool:
     return abs(fa - fb) / ((fa + fb) / 2) > tol
 
 
-def group(records: list[Record], cfg: AppConfig) -> Result:
+def group(records: list[Record], cfg: AppConfig, progress=None) -> Result:
     store = Store(db_path(cfg))
     try:
-        rows = [store.get_by_path(r.path) for r in records]
-        audios = [store.audio_features(row) if row and row.get("audio_npz") else None for row in rows]
-        motions = [store.motion_features(row) if row and row.get("motion_npz") else {} for row in rows]
+        if progress:
+            progress(0, len(records), f"读取音频特征（{len(records)} 个）…", "grouping")
+        flags_by_path = store.audio_flags_by_path()
+        need_ids: list[int] = []
+        rec_info: list[tuple[int, bool] | None] = []
+        for r in records:
+            info = flags_by_path.get(r.path)
+            rec_info.append(info)
+            if info and info[1]:
+                need_ids.append(info[0])
+        af_map = store.audio_features_bulk(need_ids)
+        audios = [
+            af_map.get(info[0], {}) if (info and info[1]) else None
+            for info in rec_info
+        ]
 
         # 老缓存没有指纹 → 从 audio.wav 现场补算
         for i, r in enumerate(records):
@@ -663,16 +830,14 @@ def group(records: list[Record], cfg: AppConfig) -> Result:
         )
 
         ids = [r.id for r in records]
-        music_sim = _music_matrix(audios, ids, store)
+        music_sim = _music_matrix(audios, ids, store, progress=progress)
+        if progress:
+            progress(len(records), len(records), "正在聚类并保存分组结果…", "grouping")
         music_labels = clustering.cluster_from_distances(
             1.0 - music_sim, threshold=1.0 - cfg.match.music_threshold
         )
         store.set_music_groups([(records[i].id, int(music_labels[i])) for i in range(len(records))])
-        for i, rec in enumerate(records):
-            try:
-                store.set_music_state(rec.id, 2 if audios[i] is not None else 0)
-            except Exception:
-                pass
+        store.set_music_states([(records[i].id, 2 if audios[i] is not None else 0) for i in range(len(records))])
         store.ensure_groups("music", set(int(x) for x in music_labels))
         store.prune_groups("music")
         return Result(
@@ -847,9 +1012,16 @@ def submit_dance_group(ids: list[int], cfg: AppConfig, progress=None) -> dict:
         store.close()
 
 
-def _music_matrix(audios: list[dict | None], ids: list[int], store: Store, n_jobs: int | None = None) -> np.ndarray:
-    """音乐相似度矩阵：带 pair_cache 缓存 + joblib 线程并行。"""
-    from joblib import Parallel, delayed
+def _music_matrix(
+    audios: list[dict | None],
+    ids: list[int],
+    store: Store,
+    n_jobs: int | None = None,
+    progress=None,
+) -> np.ndarray:
+    """音乐相似度矩阵：带 pair_cache 缓存 + 分块线程并行 + 实时进度/取消支持。"""
+    import time
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
     n = len(audios)
     sim = np.eye(n, dtype=np.float32)
@@ -868,17 +1040,42 @@ def _music_matrix(audios: list[dict | None], ids: list[int], store: Store, n_job
                 pairs.append((i, j))
 
     if pairs:
-        def _c(ij):
-            i, j = ij
-            return i, j, audio.music_similarity(audios[i], audios[j])
+        total_pairs = len(pairs)
+        if progress:
+            progress(0, total_pairs, f"比对音频 0/{total_pairs}", "grouping")
 
-        results = Parallel(n_jobs=n_jobs or min(8, os.cpu_count() or 4), prefer="threads")(
-            delayed(_c)(p) for p in pairs
-        )
-        new_pairs = []
-        for i, j, v in results:
-            sim[i, j] = sim[j, i] = v
-            new_pairs.append((ids[i], ids[j], v))
+        workers = n_jobs or min(8, os.cpu_count() or 4)
+        # 按块派发，减少线程池调度开销并便于平滑上报进度和响应取消
+        chunk_size = max(128, min(1024, total_pairs // max(workers * 4, 1) or 1))
+        chunks = [pairs[k:k + chunk_size] for k in range(0, total_pairs, chunk_size)]
+
+        def _run_chunk(chunk):
+            return [(i, j, audio.music_similarity(audios[i], audios[j])) for i, j in chunk]
+
+        new_pairs: list[tuple[int, int, float]] = []
+        done_pairs = 0
+        last_report = time.monotonic()
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = [ex.submit(_run_chunk, ch) for ch in chunks]
+            try:
+                for fut in as_completed(futures):
+                    res = fut.result()
+                    for i, j, v in res:
+                        sim[i, j] = sim[j, i] = v
+                        new_pairs.append((ids[i], ids[j], v))
+                    done_pairs += len(res)
+                    now = time.monotonic()
+                    if progress and (done_pairs >= total_pairs or now - last_report >= 0.25):
+                        last_report = now
+                        progress(done_pairs, total_pairs, f"比对音频 {done_pairs}/{total_pairs}", "grouping")
+            except BaseException:
+                for f in futures:
+                    f.cancel()
+                raise
+
+        if progress:
+            progress(total_pairs, total_pairs, "正在写入相似度缓存…", "grouping")
         store.set_pairs_batch("music", new_pairs)  # 批量写
     return sim
 

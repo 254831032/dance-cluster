@@ -27,7 +27,7 @@ from pathlib import Path
 
 from flask import Flask, Response, jsonify, request, send_file
 
-from . import config, ffmpeg, flow, funscript, osr, pipeline, pose, scripts
+from . import config, db, ffmpeg, flow, funscript, osr, pipeline, pose, scripts, task_manager
 from .config import AppConfig
 from .db import Store, _now
 
@@ -363,159 +363,19 @@ def pre_generate_thumbs(ids) -> None:
 
 
 def _task_summary(t: dict, include_detail: bool = False) -> dict:
-    if include_detail:
-        detail = json.loads(t.get("detail") or "{}")
-    elif "summary_json" in t:
-        sm = t.get("summary_json")
-        detail = {"summary": json.loads(sm)} if sm else {}
-    else:
-        raw = json.loads(t.get("detail") or "{}")
-        detail = {"summary": raw["summary"]} if isinstance(raw, dict) and "summary" in raw else {}
-    return {
-        "id": t["id"], "kind": t["kind"], "state": t["state"],
-        "progress": t["progress"], "total": t["total"], "stage": t["stage"],
-        "name": t["name"],
-        "detail": detail,
-        "error": t["error"],
-        "created_at": t["created_at"], "started_at": t["started_at"],
-        "finished_at": t["finished_at"],
-    }
+    return task_manager.task_summary(t, include_detail=include_detail)
 
 
 def _is_running() -> bool:
-    try:
-        store = _store()
-        try:
-            return store.running_task_light() is not None
-        finally:
-            store.close()
-    except Exception:
-        return False
+    return _task_mgr.is_running()
 
 
 def _snapshot(store=None) -> dict:
-    """从 DB 读当前运行任务 + 轻量最近任务列表（不含 64KB/条 的 detail.videos）。"""
-    owns = store is None
-    if store is None:
-        try:
-            store = _store()
-        except RuntimeError:
-            return {"running": False, "progress": 0, "total": 0, "stage": "",
-                    "name": "", "log": [], "error": "", "tasks": []}
-    try:
-        cur = store.running_task_light()
-        tasks = store.list_tasks_light(limit=50)
-    finally:
-        if owns:
-            store.close()
-    last = tasks[0] if tasks else None
-    src = cur or last
-    return {
-        "running": bool(cur),
-        "kind": (src or {}).get("kind", ""),
-        "progress": (src or {}).get("progress", 0),
-        "total": (src or {}).get("total", 0),
-        "stage": (src or {}).get("stage", ""),
-        "name": (src or {}).get("name", ""),
-        "log": json.loads((cur or {}).get("log") or "[]") if cur else [],
-        "error": (src or {}).get("error", ""),
-        "tasks": [_task_summary(t, include_detail=False) for t in tasks],
-    }
+    return _task_mgr.snapshot(store=store)
 
 
-# ---------- 任务队列（持久化 + 单 worker 串行） ----------
-_task_queue: queue.Queue = queue.Queue()
-_task_thread: threading.Thread | None = None
-_task_cancel: dict = {"flag": False}
-
-_KIND_LABEL = {"music": "音乐分组", "dance": "动作分组"}
-
-
-def _ensure_task_worker() -> None:
-    global _task_thread
-    if _task_thread is None or not _task_thread.is_alive():
-        _task_thread = threading.Thread(target=_task_worker, daemon=True)
-        _task_thread.start()
-
-
-def _task_worker() -> None:
-    while True:
-        item = _task_queue.get()
-        if item is None:
-            break
-        task_id, kind, payload = item
-        try:
-            _run_task(task_id, kind, payload)
-        except Exception:
-            tb = traceback.format_exc()
-            store = _store()
-            try:
-                store.update_task(task_id, state="failed", stage="出错",
-                                  error=tb, finished_at=_now())
-            finally:
-                store.close()
-        finally:
-            _task_queue.task_done()
-
-
-def submit_task(kind: str, payload: dict) -> tuple[int, str | None]:
-    """提交任务：落库 pending + 入队。返回 (task_id, error)。"""
-    store = _store()
-    try:
-        if store.task_by_state("running"):
-            return 0, "有任务正在运行，请稍候或先取消"
-        tid = store.create_task(kind)
-    finally:
-        store.close()
-    _task_queue.put((tid, kind, payload))
-    _ensure_task_worker()
-    return tid, None
-
-
-def _run_task(task_id: int, kind: str, payload: dict) -> None:
-    logs: list[str] = []
-
-    def _log_task(msg: str) -> None:
-        logs.append(msg)
-
-    def progress(i: int, total: int, name: str, stage: str) -> None:
-        if _task_cancel["flag"]:
-            raise _Cancelled()
-        store = _store()
-        try:
-            store.update_task(task_id, progress=int(i), total=int(total), name=name, stage=stage)
-        finally:
-            store.close()
-
-    _task_cancel["flag"] = False
-    store = _store()
-    try:
-        store.update_task(task_id, state="running", started_at=_now(), stage="准备中")
-    finally:
-        store.close()
-
-    def _finish(state: str, stage: str, error: str = "") -> None:
-        store = _store()
-        try:
-            store.update_task(task_id, state=state, stage=stage, error=error,
-                              finished_at=_now(), log=json.dumps(logs, ensure_ascii=False))
-        finally:
-            store.close()
-
-    try:
-        if kind == "music":
-            _run_music_task(task_id, payload, progress, _log_task)
-        elif kind == "dance":
-            _run_dance_task(task_id, payload, progress, _log_task)
-        else:
-            raise RuntimeError(f"未知任务类型：{kind}")
-        _finish("done", "完成")
-    except _Cancelled:
-        _finish("canceled", "已取消")
-    except Exception:
-        tb = traceback.format_exc()
-        _log_task(tb)
-        _finish("failed", "出错", error=tb)
+def submit_task(kind: str, payload: dict, title: str = "") -> tuple[int, str | None]:
+    return _task_mgr.submit(kind, payload, title=title)
 
 
 def _counts() -> dict:
@@ -527,7 +387,7 @@ def _counts() -> dict:
         store.close()
 
 
-def _run_music_task(task_id: int, payload: dict, progress, log) -> None:
+def _run_music_task(ctx: task_manager.TaskContext, payload: dict) -> None:
     cfg = _cfg()
     cfg.clip.start = float(payload.get("start", 0.0))
     cfg.clip.duration = float(payload.get("duration", 15.0))
@@ -536,32 +396,98 @@ def _run_music_task(task_id: int, payload: dict, progress, log) -> None:
     cfg.match.mirror_invariant = bool(payload.get("mirror", True))
 
     store = _store()
-    store.reset_stale_extracting()
-    store.close()
+    try:
+        store.reset_stale_extracting()
+    finally:
+        store.close()
 
     scan = payload.get("scan")
+    st_scan: dict | None = None
     if scan:
+        ctx.set_phase("scanning", "正在扫描文件…")
         folder = scan.get("folder")
         paths = scan.get("paths")
         if folder:
-            log(f"扫描文件夹：{folder}")
-            pipeline.register_folder(folder, cfg, progress=progress)
+            ctx.log(f"扫描文件夹：{folder}")
+            st_scan = pipeline.register_folder(folder, cfg, progress=ctx.progress)
         elif paths:
-            log("扫描视频文件…")
-            pipeline.register_videos(paths, cfg, progress=progress)
+            ctx.log(f"扫描指定视频（{len(paths)} 个）…")
+            st_scan = pipeline.register_videos(paths, cfg, progress=ctx.progress)
+        if st_scan is not None:
+            dup_cnt = int(st_scan.get("duplicate", 0))
+            dup_part = f"，跨目录重复跳过 {dup_cnt} 个" if dup_cnt else ""
+            ctx.log(
+                f"扫描完成：共发现 {st_scan['scanned']} 个视频，新增登记 {st_scan['added']} 个，"
+                f"同路径已存在跳过 {st_scan['already']} 个{dup_part}"
+            )
+            dup_items = st_scan.get("duplicate_items") or []
+            for item in dup_items[:10]:
+                ctx.log(f"  ↳ 跳过重复：{item['name']}（与 {item['existing']} 内容完全一致）")
+            if dup_cnt > 10:
+                ctx.log(f"  ↳ 其余 {dup_cnt - 10} 个重复文件已一并跳过")
 
+    ctx.check_cancel()
+    only_ids = payload.get("ids")
     before = _counts()
-    log(f"开始提取（待处理 {before['pending']} 个，已完成 {before['done']} 个将跳过）…")
-    records = pipeline.process_pending(cfg, progress=progress, only_ids=payload.get("ids"), with_pose=False)
-    log("提取完成，正在分组…")
-    pipeline.group(records, cfg)
-    pre_generate_thumbs([r.id for r in records])
+    store = _store()
+    try:
+        need_extract = (
+            len(only_ids)
+            if only_ids
+            else store.count_need_extract(pipeline.FEATURE_VERSION)
+        )
+        # 收集本次实际待提取的视频 id，后续仅对增量视频预热缩略图
+        if only_ids:
+            thumb_target_ids = [int(x) for x in only_ids]
+        else:
+            meta_before = store.list_videos_meta()
+            thumb_target_ids = [
+                int(r["id"]) for r in meta_before
+                if r["status"] in ("pending", "error")
+                or (r["status"] in ("ok", "no_pose") and int(r.get("feature_version") or 0) < pipeline.FEATURE_VERSION)
+            ]
+    finally:
+        store.close()
+
+    # 导入扫描全部为已存在/重复文件，且库内无待处理视频 → 直接秒跳过提取与分组
+    if scan and not only_ids and need_extract == 0:
+        ctx.set_phase("finalizing", "无新增视频，跳过提取与分组")
+        ctx.set_detail({
+            "summary": {
+                "total": before["total"],
+                "done": before["done"],
+                "pending": before["pending"],
+                "error": before["error"],
+            },
+            "videos": [],
+        })
+        ctx.log(
+            f"全部视频均已存在于库中（无新增、无待处理），已直接跳过提取与分组。"
+            f"当前库共 {before['total']} 个视频。"
+        )
+        return
+
+    ctx.set_phase("extracting", "准备提取音频特征…", total=need_extract)
+    ctx.log(f"开始提取（待处理 {need_extract} 个，已完成 {before['done']} 个将跳过）…")
+    records = pipeline.process_pending(
+        cfg, progress=ctx.progress, only_ids=only_ids, with_pose=False
+    )
+
+    ctx.check_cancel()
+    ctx.set_phase("grouping", f"准备音频分组（共 {len(records)} 个视频）…", total=len(records))
+    ctx.log(f"提取完成，正在对 {len(records)} 个视频进行音频分组…")
+    pipeline.group(records, cfg, progress=ctx.progress)
+
+    ctx.check_cancel()
+    ctx.set_phase("finalizing", "正在保存任务详情与预热缩略图…")
+    if thumb_target_ids:
+        pre_generate_thumbs(thumb_target_ids)
     after = _counts()
 
     # 详情：本任务范围内的每视频状态
     store = _store()
     try:
-        rows = store.all_videos()
+        rows = store.list_videos_meta()
         scope = payload.get("ids")
         if scope:
             sset = set(int(x) for x in scope)
@@ -575,31 +501,39 @@ def _run_music_task(task_id: int, payload: dict, progress, log) -> None:
             },
             "videos": [{"id": r["id"], "name": r["name"], "status": r["status"]} for r in rows],
         }
-        store.update_task(task_id, detail=json.dumps(detail, ensure_ascii=False))
+        ctx.set_detail(detail)
     finally:
         store.close()
 
-    log(
+    ctx.log(
         f"完成：共 {after['total']} 个视频，"
         f"已完成 {after['done']} 个（本次新增 {max(after['done'] - before['done'], 0)} 个，"
         f"跳过 {before['done']} 个已完成），失败 {after['error']} 个，待处理 {after['pending']} 个"
     )
 
 
-def _run_dance_task(task_id: int, payload: dict, progress, log) -> None:
+def _run_dance_task(ctx: task_manager.TaskContext, payload: dict) -> None:
     ids = [int(x) for x in payload.get("ids", [])]
-    res = pipeline.submit_dance_group(ids, _cfg(), progress=progress)
+    ctx.set_phase("extracting", f"准备提取骨架（{len(ids)} 个视频）…", total=len(ids))
+    ctx.log(f"开始动作分组：共 {len(ids)} 个视频")
+    res = pipeline.submit_dance_group(ids, _cfg(), progress=ctx.progress)
+    ctx.set_phase("finalizing", "正在保存动作分组结果…")
     if not res.get("ok"):
-        log(f"动作分组失败：{res.get('error')}")
+        ctx.log(f"动作分组失败：{res.get('error')}")
     else:
-        log(f"动作分组完成：{res.get('grouped')}/{res.get('total')} 个有骨架")
-    store = _store()
-    try:
-        store.update_task(task_id, detail=json.dumps({
-            "grouped": res.get("grouped", 0), "total": res.get("total", 0),
-        }, ensure_ascii=False))
-    finally:
-        store.close()
+        ctx.log(f"动作分组完成：{res.get('grouped')}/{res.get('total')} 个有骨架")
+    ctx.set_detail({
+        "grouped": res.get("grouped", 0), "total": res.get("total", 0),
+    })
+
+
+_task_mgr = task_manager.TaskManager(
+    store_factory=_store,
+    runners={
+        "music": _run_music_task,
+        "dance": _run_dance_task,
+    },
+)
 
 
 @app.post("/api/dance/submit")
@@ -1810,13 +1744,8 @@ def clear_all():
     cd = _current_cache_dir()
     if not cd:
         return jsonify({"ok": False, "error": "尚未设置缓存目录"}), 400
-    store = _store()
-    try:
-        running = bool(store.task_by_state("running"))
-    finally:
-        store.close()
-    if running:
-        return jsonify({"ok": False, "error": "有任务正在运行，请先取消"}), 409
+    if _is_running():
+        return jsonify({"ok": False, "error": "有任务正在运行或排队中，请先取消"}), 409
     cfg = _cfg()
     try:
         pipeline.clear_all(cfg)
@@ -2048,18 +1977,19 @@ def status():
 
 @app.get("/api/tasks")
 def tasks():
-    store = _store()
-    try:
-        rows = store.list_tasks_light(limit=100)
-    finally:
-        store.close()
-    return jsonify({"tasks": [_task_summary(t, include_detail=False) for t in rows]})
+    snap = _snapshot()
+    return jsonify({
+        "tasks": snap["tasks"],
+        "active": snap.get("active"),
+        "queued_count": snap.get("queued_count", 0),
+    })
 
 
 @app.get("/api/tasks/<int:task_id>")
 def task_detail(task_id):
     store = _store()
     try:
+        _task_mgr.ensure_recovered(store)
         t = store.get_task(task_id)
     finally:
         store.close()
@@ -2068,12 +1998,36 @@ def task_detail(task_id):
     return jsonify({"task": _task_summary(t, include_detail=True), "log": json.loads(t["log"] or "[]")})
 
 
+@app.post("/api/tasks/<int:task_id>/cancel")
+def cancel_specific_task(task_id):
+    ok, msg = _task_mgr.cancel(task_id)
+    return jsonify({"ok": ok, "message": msg}), (200 if ok else 400)
+
+
+@app.post("/api/tasks/<int:task_id>/retry")
+def retry_task(task_id):
+    tid, err = _task_mgr.retry(task_id)
+    if err:
+        return jsonify({"ok": False, "error": err}), 400
+    return jsonify({"ok": True, "task_id": tid})
+
+
+@app.post("/api/tasks/clear")
+def clear_task_history():
+    try:
+        removed = _task_mgr.clear_history()
+    except RuntimeError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True, "removed": removed})
+
+
 @app.get("/api/events")
 def events():
-    """SSE：实时推送状态/进度/日志变化，空闲时通过内存版本号实现零 SQL 轮询。"""
+    """SSE：事件驱动实时推送状态/进度/日志变化，空闲时零 SQL 零轮询，运行中每秒同步耗时与心跳。"""
     def gen():
         last_sig = None
         last_ver = -1
+        last_running = False
         try:
             store = _store()
         except RuntimeError:
@@ -2081,19 +2035,24 @@ def events():
         try:
             while True:
                 cur_ver = db.tasks_version()
-                if last_sig is None or cur_ver != last_ver:
+                if last_sig is None or cur_ver != last_ver or last_running:
                     last_ver = cur_ver
                     snap = _snapshot(store)
+                    act = snap.get("active") or {}
+                    last_running = bool(snap["running"])
                     sig = (
                         snap["running"], snap["progress"], snap["total"],
                         snap["stage"], snap["name"], snap["error"], len(snap["log"]),
+                        snap.get("queued_count", 0),
+                        act.get("phase", ""), act.get("cancelling", False),
+                        int(act.get("elapsed_sec", 0)) if last_running else 0,
                         snap["tasks"][0]["id"] if snap["tasks"] else 0,
                         snap["tasks"][0]["state"] if snap["tasks"] else "",
                     )
                     if sig != last_sig:
                         last_sig = sig
                         yield f"data: {json.dumps(snap, ensure_ascii=False)}\n\n"
-                time.sleep(0.5)
+                _task_mgr.wait_change(last_ver, timeout=1.0 if last_running else 15.0)
         finally:
             if store is not None:
                 store.close()
@@ -2105,8 +2064,10 @@ def events():
 
 @app.post("/api/cancel")
 def cancel():
-    _task_cancel["flag"] = True
-    return jsonify({"ok": True})
+    body = request.get_json(force=True, silent=True) or {}
+    tid = body.get("task_id")
+    ok, msg = _task_mgr.cancel(int(tid) if tid is not None else None)
+    return jsonify({"ok": ok, "message": msg})
 
 
 @app.post("/api/open")
@@ -2496,27 +2457,57 @@ INDEX_HTML = r"""<!doctype html>
   .list-name { cursor:pointer; }
   .list-name:hover { color:#8fb0ff; text-decoration:underline; }
 
-  /* 左下角任务加载指示器 + hover 浮窗 */
-  #task-spinner { position:fixed; right:16px; bottom:16px; width:44px; height:44px; z-index:10000; }
+  /* 右下角任务加载指示器 + hover 浮窗 */
+  .nav-badge { margin-left:auto; min-width:18px; height:18px; padding:0 5px; border-radius:999px; background:var(--accent); color:#fff; font-size:11px; font-weight:700; display:inline-flex; align-items:center; justify-content:center; }
+  .nav-badge.hidden { display:none; }
+  #task-spinner { position:fixed; right:16px; bottom:16px; width:44px; height:44px; z-index:10000; cursor:pointer; }
   #task-spinner.hidden { display:none; }
   .spinner-ring { width:44px; height:44px; border-radius:50%; border:4px solid rgba(91,140,255,0.22); border-top-color:var(--accent); animation:dcspin 0.8s linear infinite; }
   @keyframes dcspin { to { transform:rotate(360deg); } }
-  .task-hover { position:absolute; right:56px; bottom:0; width:280px; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 14px; box-shadow:0 10px 32px rgba(0,0,0,0.55); opacity:0; visibility:hidden; transform:translateY(6px); transition:opacity .16s, transform .16s, visibility .16s; pointer-events:none; z-index:10001; }
+  .task-hover { position:absolute; right:56px; bottom:0; width:300px; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 14px; box-shadow:0 10px 32px rgba(0,0,0,0.55); opacity:0; visibility:hidden; transform:translateY(6px); transition:opacity .16s, transform .16s, visibility .16s; pointer-events:none; z-index:10001; }
   #task-spinner:hover .task-hover { opacity:1; visibility:visible; transform:translateY(0); }
-  .th-title { font-weight:600; margin-bottom:2px; }
+  .th-title { font-weight:600; margin-bottom:2px; font-size:13px; }
   .th-stage { font-size:12px; color:var(--dim); min-height:16px; word-break:break-all; }
   .th-bar { height:6px; background:var(--line); border-radius:3px; overflow:hidden; margin:8px 0 6px; }
-  .th-bar > div { height:100%; background:var(--accent); border-radius:3px; width:0%; transition:width .3s; }
-  .th-count { font-size:12px; color:var(--dim); }
+  .th-bar > div { height:100%; background:var(--accent); border-radius:3px; width:0%; transition:width .25s; }
+  .th-count { font-size:12px; color:var(--text); }
+  .th-meta { font-size:11px; color:var(--dim); margin-top:3px; }
 
-  /* 任务页 */
-  .tasks-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:4px; }
+  /* 任务中心页 */
+  .tasks-head { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:6px; }
+  .group-search-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:0 0 14px; }
+  .group-search-bar input { flex:1; max-width:420px; min-width:200px; }
+  .group-search-bar .hidden { display:none; }
+  .member.search-hit { border-color:var(--accent); box-shadow:0 0 0 1px rgba(91,140,255,.55); background:rgba(91,140,255,.08); }
+  .group-hit-badge { font-size:11px; padding:2px 7px; border-radius:999px; background:rgba(91,140,255,.18); color:#9bc0ff; border:1px solid rgba(91,140,255,.4); }
   .tasks-head h2 { margin:0; }
+  .tasks-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .task-filter-group { display:inline-flex; gap:4px; margin-right:6px; }
+  .task-active-card { border:1px solid rgba(91,140,255,.45); border-radius:10px; padding:14px 16px; margin-bottom:14px; background:linear-gradient(180deg, rgba(91,140,255,.08), rgba(16,20,28,.9)); }
+  .tac-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:10px; }
+  .tac-dot { width:9px; height:9px; border-radius:50%; background:var(--ok); box-shadow:0 0 8px rgba(75,208,138,.8); flex-shrink:0; animation:tacpulse 1.6s ease-in-out infinite; }
+  .tac-dot.warn { background:var(--warn); box-shadow:0 0 8px rgba(240,180,41,.8); }
+  @keyframes tacpulse { 0%,100% { opacity:1; transform:scale(1); } 50% { opacity:.45; transform:scale(.85); } }
+  .tac-title { font-weight:600; font-size:14px; flex:1; min-width:160px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .tac-meta { font-size:12px; color:var(--dim); display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .task-phases { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin:8px 0 10px; }
+  .task-phase { font-size:11px; padding:3px 9px; border-radius:999px; border:1px solid var(--line); color:var(--dim); background:#11161f; }
+  .task-phase.done { border-color:rgba(75,208,138,.45); color:var(--ok); background:rgba(75,208,138,.08); }
+  .task-phase.running { border-color:rgba(91,140,255,.7); color:#fff; background:rgba(91,140,255,.24); font-weight:600; }
+  .tac-bar { height:7px; background:#1c2330; border-radius:999px; overflow:hidden; margin:6px 0; }
+  .tac-bar > div { height:100%; background:linear-gradient(90deg, var(--accent), #7fb0ff); border-radius:999px; transition:width .2s; }
+  .tac-status-line { display:flex; align-items:center; justify-content:space-between; gap:10px; font-size:12px; color:var(--text); }
+  .tac-stage-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+  .tac-live-log { margin-top:10px; background:#090c11; border:1px solid #1c222e; border-radius:6px; padding:8px 10px; max-height:140px; overflow:auto; font:11px/1.55 monospace; white-space:pre-wrap; color:#9eb0cc; }
   .task-item { border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin-bottom:10px; background:var(--panel); }
-  .task-row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
-  .task-row b { margin-left:2px; }
-  .task-row .grow { flex:1; }
+  .task-item.is-running { border-color:rgba(91,140,255,.5); }
+  .task-item.is-pending { border-color:rgba(240,180,41,.4); }
+  .task-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .task-title { font-weight:600; max-width:420px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .task-row .grow { flex:1; min-width:120px; }
+  .task-submeta { font-size:12px; color:var(--dim); display:flex; gap:10px; flex-wrap:wrap; margin-top:4px; }
   .badge.running { color:var(--warn); }
+  .badge.pending { color:#7fb0ff; }
   .badge.bad { color:var(--bad); }
   .badge.dim { color:var(--dim); }
   .task-detail { margin-top:10px; border-top:1px dashed var(--line); padding-top:10px; }
@@ -2609,7 +2600,7 @@ INDEX_HTML = r"""<!doctype html>
       <button class="nav" data-view="player"><span class="n">▶</span>播放</button>
       <button class="nav" data-view="music"><span class="n">♪</span>音频分组</button>
       <button class="nav" data-view="dance"><span class="n">✣</span>动作分组</button>
-      <button class="nav" data-view="tasks"><span class="n">📋</span>任务</button>
+      <button class="nav" data-view="tasks"><span class="n">📋</span>任务<span class="nav-badge hidden" id="tasks-nav-badge"></span></button>
       <button class="nav" data-view="test"><span class="n">🧪</span>测试</button>
       <button class="nav" data-view="funscript"><span class="n">✎</span>脚本编辑器</button>
       <button class="nav" data-view="osr"><span class="n">🔌</span>OSR 设备<span class="osr-dot" id="osr-nav-dot"></span></button>
@@ -2718,6 +2709,11 @@ INDEX_HTML = r"""<!doctype html>
     <div class="view" id="view-music">
       <h2>音频分组</h2>
       <p class="sub">按背景音乐分组。组名默认取组内一个视频的文件名，可点击改名。</p>
+      <div class="group-search-bar">
+        <input type="text" id="music-search" placeholder="搜索分组名称或组内文件名…" autocomplete="off">
+        <button type="button" id="music-search-clear" class="ghost small hidden">清空</button>
+        <span class="muted" id="music-search-stat"></span>
+      </div>
       <div id="music-groups"></div>
     </div>
 
@@ -2725,16 +2721,31 @@ INDEX_HTML = r"""<!doctype html>
     <div class="view" id="view-dance">
       <h2>动作分组</h2>
       <p class="sub">在每组音乐内按舞蹈动作再分。组名可点击改名。</p>
+      <div class="group-search-bar">
+        <input type="text" id="dance-search" placeholder="搜索分组名称或组内文件名…" autocomplete="off">
+        <button type="button" id="dance-search-clear" class="ghost small hidden">清空</button>
+        <span class="muted" id="dance-search-stat"></span>
+      </div>
       <div id="dance-groups"></div>
     </div>
 
     <!-- 任务 -->
     <div class="view" id="view-tasks">
       <div class="tasks-head">
-        <h2>任务</h2>
-        <button id="btn-tasks-refresh" class="ghost small">刷新</button>
+        <h2>任务中心</h2>
+        <div class="tasks-actions">
+          <div class="task-filter-group" id="tasks-filter">
+            <button class="toggle small on" data-tf="all">全部</button>
+            <button class="toggle small" data-tf="active">进行中</button>
+            <button class="toggle small" data-tf="done">已完成</button>
+            <button class="toggle small" data-tf="failed">失败/取消</button>
+          </div>
+          <button id="btn-tasks-clear" class="ghost small">清空历史</button>
+          <button id="btn-tasks-refresh" class="ghost small">刷新</button>
+        </div>
       </div>
-      <p class="sub">提交的识别任务及每个视频的处理状态（完成 / 未处理 / 成功 / 失败）。</p>
+      <p class="sub">支持多任务顺序排队、分阶段进度/耗时监控、实时日志、单任务取消与失败重试。</p>
+      <div id="task-active-host"></div>
       <div id="tasks-list"></div>
     </div>
 
@@ -3084,14 +3095,15 @@ INDEX_HTML = r"""<!doctype html>
     </div>
   </main>
 
-  <!-- 左下角任务加载指示器 -->
-  <div id="task-spinner" class="hidden">
+  <!-- 右下角任务加载指示器（点击直达任务中心） -->
+  <div id="task-spinner" class="hidden" title="点击查看任务中心">
     <div class="spinner-ring"></div>
     <div class="task-hover">
       <div class="th-title" id="task-hover-title">任务处理中</div>
       <div class="th-stage" id="task-hover-stage"></div>
       <div class="th-bar"><div id="task-hover-fill"></div></div>
       <div class="th-count" id="task-hover-count"></div>
+      <div class="th-meta" id="task-hover-meta"></div>
     </div>
   </div>
 </div>
@@ -3259,6 +3271,31 @@ async function api(path, opts) { const r = await fetch(path, opts); return r.jso
 async function post(path, body) { return api(path, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body||{})}); }
 
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+function fmtDateTime(raw, compact = false) {
+  if (!raw) return "";
+  const s = String(raw).trim();
+  const d = new Date(s);
+  if (isNaN(d.getTime())) {
+    const clean = s.replace("T", " ").replace(/([+-]\d{2}:?\d{2}|Z)$/i, "");
+    return compact ? clean.slice(5, 16) : clean;
+  }
+  const pad = n => String(n).padStart(2, "0");
+  const mm = pad(d.getMonth() + 1);
+  const dd = pad(d.getDate());
+  const hh = pad(d.getHours());
+  const mi = pad(d.getMinutes());
+  if (compact) return `${mm}-${dd} ${hh}:${mi}`;
+  return `${d.getFullYear()}-${mm}-${dd} ${hh}:${mi}:${pad(d.getSeconds())}`;
+}
+function fmtDurationSec(sec) {
+  if (sec == null || !isFinite(sec)) return "";
+  const s = Math.max(0, Math.round(sec));
+  if (s < 60) return `${s}秒`;
+  const m = Math.floor(s / 60), r = s % 60;
+  if (m < 60) return r ? `${m}分${String(r).padStart(2, "0")}秒` : `${m}分钟`;
+  const h = Math.floor(m / 60), rm = m % 60;
+  return `${h}小时${rm}分`;
+}
 // 按 z-index 从低到高的弹窗层级；打开高层弹窗时自动暂停底层全部动图/视频
 const _MODAL_ORDER = ["detail-modal", "preview-modal", "script-select-modal", "compare-modal", "history-modal", "play-modal"];
 function _topModalEl() {
@@ -3635,14 +3672,30 @@ function applyGate() {
   if (!st.configured) switchView("settings");
 }
 
-// ---- 导入 + 识别 ----
-function applyRunUI(running) {
-  const run = running || !st.configured;
-  $("#btn-import-folder").disabled = run;
-  $("#btn-import-videos").disabled = run;
-  $("#btn-cancel").disabled = !running;
+// ---- 导入 + 识别 + 任务中心 ----
+const _STAGE_MAP = {
+  scanning: "扫描中",
+  extracting: "提取中",
+  grouping: "分组中",
+  finalizing: "收尾中",
+  preparing: "准备中",
+  pending: "排队中",
+};
+function _stageLabel(stage) {
+  return _STAGE_MAP[stage] || stage || "处理中";
+}
+function applyRunUI(running, queuedCount = 0) {
+  const disabledImport = !st.configured;
+  $("#btn-import-folder").disabled = disabledImport;
+  $("#btn-import-videos").disabled = disabledImport;
+  $("#btn-cancel").disabled = !(running || queuedCount > 0);
 }
 let _es = null;
+let _taskFilter = "all";
+let _lastTasksSig = "";
+const _openTaskDetails = new Set();
+const _taskDetailCache = new Map();
+
 function beginPolling() {
   if (_es) { poll(); return; }
   poll();
@@ -3665,53 +3718,163 @@ function beginPolling() {
 document.getElementById("btn-import-folder").addEventListener("click", async () => {
   const r = await post("/api/pick_folder", {});
   if (!r.ok) { if (r.error !== "已取消") alert(r.error); return; }
+  const wasRun = st.running;
   const a = await post("/api/import", { folder: r.path });
-  if (a.ok) { beginPolling(); }
-  else alert(a.error || "启动失败");
+  if (a.ok) {
+    beginPolling();
+    if (wasRun) $("#status").textContent = "已加入任务队列，当前任务完成后自动执行";
+  } else alert(a.error || "启动失败");
 });
 document.getElementById("btn-import-videos").addEventListener("click", async () => {
   const r = await post("/api/pick_files", {});
   if (!r.ok) { if (r.error !== "已取消") alert(r.error); return; }
+  const wasRun = st.running;
   const a = await post("/api/import", { paths: r.paths });
-  if (a.ok) { beginPolling(); }
-  else alert(a.error || "启动失败");
+  if (a.ok) {
+    beginPolling();
+    if (wasRun) $("#status").textContent = "已加入任务队列，当前任务完成后自动执行";
+  } else alert(a.error || "启动失败");
 });
 document.getElementById("btn-cancel").addEventListener("click", async () => {
-  await post("/api/cancel");
   $("#btn-cancel").disabled = true;
+  await post("/api/cancel", {});
 });
-function applyStatus(s) {
-  st.running = s.running;
-  const pct = s.total ? Math.round(100 * s.progress / s.total) : 0;
-  $("#fill").style.width = pct + "%";
-  if (s.stage === "scanning") {
-    $("#status").textContent = `扫描中 ${s.progress}${s.total ? "/" + s.total : ""} · ${s.name}`;
-  } else if (s.stage === "extracting") {
-    $("#status").textContent = `识别中 [${s.progress}/${s.total}] ${s.name}`;
-  } else if (s.running) {
-    $("#status").textContent = s.stage + (s.name ? " · " + s.name : "");
-  } else {
-    $("#status").textContent = s.stage || "就绪";
+document.getElementById("task-spinner").addEventListener("click", () => switchView("tasks"));
+
+function _renderActiveTaskCard(active, queuedCount) {
+  const host = $("#task-active-host");
+  if (!host) return;
+  if (!active) {
+    if (host.innerHTML) host.innerHTML = "";
+    return;
   }
-  applyRunUI(s.running);
-  // 左下角 spinner + hover 浮窗
-  const spin = $("#task-spinner");
+  const pct = active.total ? Math.min(100, Math.round(100 * active.progress / active.total)) : 0;
+  const stageTxt = _stageLabel(active.stage);
+  const elapsedTxt = fmtDurationSec(active.elapsed_sec || 0);
+  const etaTxt = active.eta_sec != null ? ` · 预计剩余 ${fmtDurationSec(active.eta_sec)}` : "";
+  const qTxt = queuedCount > 0 ? ` · 队列等待 ${queuedCount} 个` : "";
+  const hbWarn = (active.updated_ago_sec || 0) >= 15;
+  const hbTxt = active.cancelling
+    ? "正在停止…"
+    : (hbWarn ? `后台计算中（${Math.round(active.updated_ago_sec)}秒前更新）` : "运行活跃");
+
+  const phasesHtml = (active.phases || []).map((ph, idx) =>
+    `<span class="task-phase ${ph.state}">${idx + 1}. ${esc(ph.label)}</span>`
+  ).join("");
+  const logsText = (active.log && active.log.length) ? active.log.join("\n") : "任务已启动，等待阶段输出…";
+
+  const existing = host.querySelector(".task-active-card");
+  if (existing && Number(existing.dataset.tid) === Number(active.id)) {
+    const dot = existing.querySelector(".tac-dot");
+    if (dot) dot.className = "tac-dot" + (hbWarn || active.cancelling ? " warn" : "");
+    existing.querySelector(".tac-title").textContent = `#${active.id} · ${active.title || active.kind}`;
+    existing.querySelector(".tac-meta").textContent = `已用 ${elapsedTxt}${etaTxt}${qTxt} · ${hbTxt}`;
+    existing.querySelector(".task-phases").innerHTML = phasesHtml;
+    existing.querySelector(".tac-bar > div").style.width = (active.total ? pct : 100) + "%";
+    existing.querySelector(".tac-stage-text").textContent =
+      `${stageTxt}${active.name ? " · " + active.name : ""}`;
+    existing.querySelector(".tac-pct").textContent =
+      active.total ? `${active.progress} / ${active.total} (${pct}%)` : "处理中…";
+    const cancelBtn = existing.querySelector(".tac-cancel");
+    if (cancelBtn) cancelBtn.disabled = !!active.cancelling;
+    const logEl = existing.querySelector(".tac-live-log");
+    if (logEl && logEl.textContent !== logsText) {
+      const atBottom = (logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight) < 28;
+      logEl.textContent = logsText;
+      if (atBottom) logEl.scrollTop = logEl.scrollHeight;
+    }
+    return;
+  }
+
+  host.innerHTML = `<div class="task-active-card" data-tid="${active.id}">
+    <div class="tac-head">
+      <span class="tac-dot${hbWarn || active.cancelling ? " warn" : ""}"></span>
+      <div class="tac-title" title="${esc(active.title || "")}">#${active.id} · ${esc(active.title || active.kind)}</div>
+      <div class="tac-meta">已用 ${esc(elapsedTxt + etaTxt + qTxt)} · ${esc(hbTxt)}</div>
+      <button class="ghost small tac-cancel"${active.cancelling ? " disabled" : ""}>取消任务</button>
+    </div>
+    <div class="task-phases">${phasesHtml}</div>
+    <div class="tac-bar"><div style="width:${active.total ? pct : 100}%"></div></div>
+    <div class="tac-status-line">
+      <span class="tac-stage-text">${esc(stageTxt + (active.name ? " · " + active.name : ""))}</span>
+      <span class="tac-pct">${active.total ? `${active.progress} / ${active.total} (${pct}%)` : "处理中…"}</span>
+    </div>
+    <div class="tac-live-log">${esc(logsText)}</div>
+  </div>`;
+  const logEl = host.querySelector(".tac-live-log");
+  if (logEl) logEl.scrollTop = logEl.scrollHeight;
+  const cancelBtn = host.querySelector(".tac-cancel");
+  if (cancelBtn) {
+    cancelBtn.addEventListener("click", async () => {
+      cancelBtn.disabled = true;
+      await post("/api/tasks/" + active.id + "/cancel", {});
+    });
+  }
+}
+
+function applyStatus(s) {
+  const qCnt = Number(s.queued_count || 0);
+  const act = s.active || null;
+  st.running = !!s.running;
+  st.activeTask = act;
+  st.queuedCount = qCnt;
+  const pct = s.total ? Math.min(100, Math.round(100 * s.progress / s.total)) : 0;
+  $("#fill").style.width = pct + "%";
+
+  const stLbl = _stageLabel(s.stage);
+  const qSuffix = qCnt > 0 ? `（队列 +${qCnt}）` : "";
   if (s.running) {
+    const countTxt = s.total ? ` [${s.progress}/${s.total}]` : "";
+    const elapsedTxt = act && act.elapsed_sec != null ? ` · 已用 ${fmtDurationSec(act.elapsed_sec)}` : "";
+    const etaTxt = act && act.eta_sec != null ? ` · 剩余约 ${fmtDurationSec(act.eta_sec)}` : "";
+    $("#status").textContent = `${stLbl}${countTxt}${s.name ? " " + s.name : ""}${elapsedTxt}${etaTxt}${qSuffix}`;
+  } else {
+    $("#status").textContent = (s.stage || "就绪") + qSuffix;
+  }
+  applyRunUI(s.running, qCnt);
+
+  // 侧边栏任务角标
+  const badge = $("#tasks-nav-badge");
+  const activeTotal = (s.running ? 1 : 0) + qCnt;
+  if (badge) {
+    if (activeTotal > 0) {
+      badge.textContent = String(activeTotal);
+      badge.classList.remove("hidden");
+    } else {
+      badge.classList.add("hidden");
+    }
+  }
+
+  // 右下角 spinner + hover 浮窗
+  const spin = $("#task-spinner");
+  if (s.running || qCnt > 0) {
     spin.classList.remove("hidden");
-    $("#task-hover-title").textContent = (s.kind === "dance" ? "动作分组" : "音乐分组") + "处理中";
-    $("#task-hover-stage").textContent = s.stage + (s.name ? " · " + s.name : "");
+    $("#task-hover-title").textContent = (act && act.title) || ((s.kind === "dance" ? "动作分组" : "音乐分组") + "处理中");
+    $("#task-hover-stage").textContent = `${stLbl}${s.name ? " · " + s.name : ""}`;
     $("#task-hover-fill").style.width = pct + "%";
     $("#task-hover-count").textContent = s.total ? `${s.progress} / ${s.total} · ${pct}%` : "处理中…";
+    const metaParts = [];
+    if (act && act.elapsed_sec != null) metaParts.push("已用 " + fmtDurationSec(act.elapsed_sec));
+    if (act && act.eta_sec != null) metaParts.push("剩余约 " + fmtDurationSec(act.eta_sec));
+    if (qCnt > 0) metaParts.push(`队列等待 ${qCnt} 个`);
+    metaParts.push("点击查看任务中心");
+    $("#task-hover-meta").textContent = metaParts.join(" · ");
   } else {
     spin.classList.add("hidden");
   }
+
   if (s.tasks) {
     st.tasks = s.tasks;
     if (document.getElementById("view-tasks").classList.contains("active")) {
-      _saveCurrentScroll();
-      st._restoringScroll = true;
-      renderTasks(st.tasks);
-      _restoreViewScroll("tasks");
+      _renderActiveTaskCard(act, qCnt);
+      const sig = _tasksSignature(st.tasks) + "|" + _taskFilter;
+      if (sig !== _lastTasksSig) {
+        _lastTasksSig = sig;
+        _saveCurrentScroll();
+        st._restoringScroll = true;
+        renderTasks(st.tasks);
+        _restoreViewScroll("tasks");
+      }
     }
   }
 }
@@ -3723,55 +3886,142 @@ async function poll() {
 }
 
 // ---- 任务列表 / 详情 ----
+function _tasksSignature(tasks) {
+  return (tasks || []).map(t => {
+    const sm = t.detail && t.detail.summary;
+    const smStr = sm ? `${sm.done||0}/${sm.error||0}/${sm.pending||0}` : "";
+    return `${t.id}:${t.state}:${t.queue_pos||0}:${smStr}:${t.finished_at||""}`;
+  }).join(";");
+}
+
 async function loadTasks() {
   if (st.activeView === "tasks") _saveCurrentScroll();
   const r = await api("/api/tasks");
   st.tasks = r.tasks || [];
+  st.activeTask = r.active || null;
+  st.queuedCount = Number(r.queued_count || 0);
+  _renderActiveTaskCard(st.activeTask, st.queuedCount);
+  _lastTasksSig = _tasksSignature(st.tasks) + "|" + _taskFilter;
   const keep = st.activeView === "tasks";
   if (keep) st._restoringScroll = true;
   renderTasks(st.tasks);
   if (keep) _restoreViewScroll("tasks");
 }
+
+function _filterTasks(tasks) {
+  if (_taskFilter === "active") return tasks.filter(t => t.state === "running" || t.state === "pending");
+  if (_taskFilter === "done") return tasks.filter(t => t.state === "done");
+  if (_taskFilter === "failed") return tasks.filter(t => t.state === "failed" || t.state === "canceled");
+  return tasks;
+}
+
 function renderTasks(tasks) {
   const el = $("#tasks-list");
-  if (!tasks || !tasks.length) { el.innerHTML = '<div class="empty">暂无任务</div>'; return; }
-  el.innerHTML = tasks.map(t => {
-    const stateLabel = {pending:"待处理", running:"处理中", done:"完成", failed:"失败", canceled:"已取消"}[t.state] || t.state;
-    const stateClass = {done:"done", failed:"bad", running:"running", canceled:"dim", pending:"dim"}[t.state] || "dim";
+  const list = _filterTasks(tasks || []);
+  if (!list.length) {
+    el.innerHTML = '<div class="empty">暂无符合条件的任务</div>';
+    return;
+  }
+  el.innerHTML = list.map(t => {
+    const stateLabel = {pending:"排队中", running:"处理中", done:"完成", failed:"失败", canceled:"已取消"}[t.state] || t.state;
+    const stateClass = {done:"done", failed:"bad", running:"running", pending:"pending", canceled:"dim"}[t.state] || "dim";
     const kind = t.kind === "dance" ? "动作分组" : "音乐分组";
+    const title = t.title || kind;
     const sm = (t.detail && t.detail.summary);
     const summary = sm ? `完成 ${sm.done||0} · 失败 ${sm.error||0} · 未处理 ${sm.pending||0}` : "";
-    return `<div class="task-item" data-id="${t.id}">
+    const createdTxt = fmtDateTime(t.created_at);
+    const durTxt = t.duration_sec != null ? `耗时 ${fmtDurationSec(t.duration_sec)}` : (t.queue_pos ? `队列第 ${t.queue_pos} 位` : "");
+    const isActive = t.state === "running" || t.state === "pending";
+    const isOpen = _openTaskDetails.has(t.id);
+    const itemCls = t.state === "running" ? " is-running" : (t.state === "pending" ? " is-pending" : "");
+    return `<div class="task-item${itemCls}" data-id="${t.id}">
       <div class="task-row">
         <span class="badge ${stateClass}">${stateLabel}</span>
-        <b>${kind}</b>
-        <span class="dim grow">#${t.id} · ${t.created_at||""}</span>
-        ${summary ? `<span class="dim">${summary}</span>` : ""}
-        <button class="ghost small task-toggle" data-id="${t.id}">详情</button>
+        <span class="task-title" title="${esc(title)}">#${t.id} · ${esc(title)}</span>
+        <span class="grow"></span>
+        ${isActive ? `<button class="ghost small task-cancel-one" data-id="${t.id}">${t.state === "pending" ? "移出队列" : "取消"}</button>` : ""}
+        ${t.can_retry ? `<button class="ghost small task-retry" data-id="${t.id}">重试</button>` : ""}
+        <button class="ghost small task-toggle" data-id="${t.id}">${isOpen ? "收起" : "详情"}</button>
       </div>
-      <div class="task-detail hidden" id="task-detail-${t.id}"></div>
+      <div class="task-submeta">
+        <span>${esc(kind)}</span>
+        ${createdTxt ? `<span>创建于 ${esc(createdTxt)}</span>` : ""}
+        ${durTxt ? `<span>${esc(durTxt)}</span>` : ""}
+        ${summary ? `<span>${esc(summary)}</span>` : ""}
+      </div>
+      <div class="task-detail${isOpen ? "" : " hidden"}" id="task-detail-${t.id}">${isOpen && _taskDetailCache.has(t.id) ? _taskDetailCache.get(t.id) : ""}</div>
     </div>`;
   }).join("");
+
   el.querySelectorAll(".task-toggle").forEach(b => b.addEventListener("click", () => toggleTaskDetail(parseInt(b.dataset.id))));
+  el.querySelectorAll(".task-cancel-one").forEach(b => b.addEventListener("click", async () => {
+    b.disabled = true;
+    const res = await post("/api/tasks/" + b.dataset.id + "/cancel", {});
+    if (!res.ok) alert(res.message || "取消失败");
+    loadTasks();
+  }));
+  el.querySelectorAll(".task-retry").forEach(b => b.addEventListener("click", async () => {
+    b.disabled = true;
+    const res = await post("/api/tasks/" + b.dataset.id + "/retry", {});
+    if (!res.ok) { alert(res.error || "重试失败"); b.disabled = false; return; }
+    beginPolling();
+    loadTasks();
+  }));
 }
+
 async function toggleTaskDetail(id) {
   const box = $("#task-detail-" + id);
-  if (!box.classList.contains("hidden")) { box.classList.add("hidden"); return; }
+  const btn = document.querySelector(`.task-toggle[data-id="${id}"]`);
+  if (!box.classList.contains("hidden")) {
+    box.classList.add("hidden");
+    _openTaskDetails.delete(id);
+    if (btn) btn.textContent = "详情";
+    return;
+  }
+  _openTaskDetails.add(id);
+  if (btn) btn.textContent = "收起";
   box.classList.remove("hidden");
   box.innerHTML = '<div class="dim">加载中…</div>';
   const r = await api("/api/tasks/" + id);
   if (!r.task) { box.innerHTML = '<div class="dim">加载失败</div>'; return; }
   const t = r.task;
+  const metaLine = [
+    t.started_at ? `开始：${fmtDateTime(t.started_at)}` : "",
+    t.finished_at ? `结束：${fmtDateTime(t.finished_at)}` : "",
+    t.duration_sec != null ? `总耗时：${fmtDurationSec(t.duration_sec)}` : "",
+  ].filter(Boolean).join(" · ");
+  const metaHtml = metaLine ? `<div class="dim" style="font-size:12px;margin-bottom:8px">${esc(metaLine)}</div>` : "";
+  const errHtml = t.error ? `<div class="task-log" style="color:#ff8a8a;border:1px solid rgba(255,107,107,.35);margin-bottom:8px">${esc(t.error)}</div>` : "";
   const vids = (t.detail && t.detail.videos) || [];
   const vStatus = {ok:"完成", no_pose:"完成(无骨架)", extracting:"处理中", pending:"未处理", error:"失败"};
   const vCls = {ok:"done", no_pose:"done", extracting:"running", pending:"dim", error:"bad"};
+  const maxShow = 120;
   const vidHtml = vids.length
-    ? vids.map(v => `<div class="task-vid"><span class="badge ${vCls[v.status]||"dim"}">${vStatus[v.status]||v.status}</span><span class="nm" title="${esc(v.name)}">${esc(v.name)}</span></div>`).join("")
+    ? vids.slice(0, maxShow).map(v => `<div class="task-vid"><span class="badge ${vCls[v.status]||"dim"}">${vStatus[v.status]||v.status}</span><span class="nm" title="${esc(v.name)}">${esc(v.name)}</span></div>`).join("")
+      + (vids.length > maxShow ? `<div class="dim" style="font-size:12px;padding-top:4px">仅展示前 ${maxShow} 条（共 ${vids.length} 个视频）</div>` : "")
     : '<div class="dim">（无逐视频详情）</div>';
   const logHtml = (r.log && r.log.length) ? `<div class="task-log">${r.log.map(esc).join("\n")}</div>` : "";
-  box.innerHTML = vidHtml + logHtml;
+  const html = metaHtml + errHtml + logHtml + vidHtml;
+  _taskDetailCache.set(id, html);
+  box.innerHTML = html;
 }
 document.getElementById("btn-tasks-refresh").addEventListener("click", loadTasks);
+document.getElementById("btn-tasks-clear").addEventListener("click", async () => {
+  if (!confirm("确定清空所有已结束的历史任务记录吗？（不会影响视频库与正在运行的任务）")) return;
+  const r = await post("/api/tasks/clear", {});
+  if (!r.ok) { alert(r.error || "清空失败"); return; }
+  _openTaskDetails.clear();
+  _taskDetailCache.clear();
+  loadTasks();
+});
+document.querySelectorAll("#tasks-filter [data-tf]").forEach(b => {
+  b.addEventListener("click", () => {
+    _taskFilter = b.dataset.tf;
+    document.querySelectorAll("#tasks-filter [data-tf]").forEach(x => x.classList.toggle("on", x === b));
+    _lastTasksSig = _tasksSignature(st.tasks) + "|" + _taskFilter;
+    renderTasks(st.tasks || []);
+  });
+});
 
 // ---- 原文件：视频浏览（多选）----
 document.getElementById("btn-new-cat").addEventListener("click", async () => {
@@ -5081,7 +5331,7 @@ async function openScriptHistory() {
     const fdesc = (r.files || []).map(f => `${esc(f.filename)} (${f.actions}点)`).join(" · ");
     rows.push(`<div class="hist-item${r.is_current ? " cur" : ""}">
       <div class="hist-meta">
-        <div><span class="badge ${km[0]}">${km[1]}</span> ${r.is_current ? '<span class="badge done">当前生效</span>' : ""} <b>${esc(r.note || r.id)}</b> <span class="muted">${esc(r.created_at || "")}</span></div>
+        <div><span class="badge ${km[0]}">${km[1]}</span> ${r.is_current ? '<span class="badge done">当前生效</span>' : ""} <b>${esc(r.note || r.id)}</b> <span class="muted">${esc(fmtDateTime(r.created_at))}</span></div>
         <div class="hist-files">${fdesc || "-"}</div>
       </div>
       <div>${r.is_current ? '<button class="small btn-ok" disabled>当前版本</button>' : `<button class="ghost small" data-rb="${esc(r.id)}">回滚到此版</button>`}</div>
@@ -5576,68 +5826,166 @@ function gridCard(v) {
   return d;
 }
 
-// ---- 分组（容器级事件委托，避免为上千个成员/按钮逐一绑定监听）----
+// ---- 分组（容器级事件委托 + 本地即时搜索）----
+const _groupStore = { music: null, dance: null };
+const _groupSearchTimer = { music: null, dance: null };
+
 ["music", "dance"].forEach(type => {
   const box = document.getElementById(type + "-groups");
-  if (!box) return;
-  box.addEventListener("change", async e => {
-    const inp = e.target.closest("input[data-gkey]");
-    if (!inp) return;
-    await post("/api/groups/rename", { type, key: parseInt(inp.dataset.gkey, 10), name: inp.value });
-    markDataDirty("library");
-  });
-  box.addEventListener("click", e => {
-    const playGrpBtn = e.target.closest(".group-play-btn");
-    if (playGrpBtn) {
-      const gkey = parseInt(playGrpBtn.dataset.gkey, 10);
-      const head = playGrpBtn.closest(".group-head");
-      const nameInp = head ? head.querySelector("input[data-gkey]") : null;
-      const gname = (nameInp ? nameInp.value : playGrpBtn.dataset.gname) || ((type === "music" ? "音乐组 " : "动作组 ") + gkey);
-      switchView("player", { groupFilter: { type, key: gkey, name: gname }, autoplay: true });
-      return;
-    }
-    const btn = e.target.closest(".hover-btns button");
-    if (btn) {
-      const item = btn.closest("[data-vid]");
-      if (!item) return;
-      const vid = parseInt(item.dataset.vid, 10);
-      const name = item.dataset.vname || "";
-      if (btn.dataset.kind === "skel") { openPreview(vid, name, true); return; }
-      playOne(vid, btn.dataset.kind, name);
-      return;
-    }
-    const item = e.target.closest(".group-preview[data-vid], .member[data-vid]");
-    if (item && !e.target.closest("button")) {
-      showDetail(parseInt(item.dataset.vid, 10));
-    }
-  });
+  if (box) {
+    box.addEventListener("change", async e => {
+      const inp = e.target.closest("input[data-gkey]");
+      if (!inp) return;
+      const gkey = parseInt(inp.dataset.gkey, 10);
+      await post("/api/groups/rename", { type, key: gkey, name: inp.value });
+      const cached = _groupStore[type];
+      if (cached && cached.groups) {
+        const target = cached.groups.find(g => g.key === gkey);
+        if (target) target.name = inp.value;
+      }
+      markDataDirty("library");
+    });
+    box.addEventListener("click", e => {
+      const playGrpBtn = e.target.closest(".group-play-btn");
+      if (playGrpBtn) {
+        const gkey = parseInt(playGrpBtn.dataset.gkey, 10);
+        const head = playGrpBtn.closest(".group-head");
+        const nameInp = head ? head.querySelector("input[data-gkey]") : null;
+        const gname = (nameInp ? nameInp.value : playGrpBtn.dataset.gname) || ((type === "music" ? "音乐组 " : "动作组 ") + gkey);
+        switchView("player", { groupFilter: { type, key: gkey, name: gname }, autoplay: true });
+        return;
+      }
+      const btn = e.target.closest(".hover-btns button");
+      if (btn) {
+        const item = btn.closest("[data-vid]");
+        if (!item) return;
+        const vid = parseInt(item.dataset.vid, 10);
+        const name = item.dataset.vname || "";
+        if (btn.dataset.kind === "skel") { openPreview(vid, name, true); return; }
+        playOne(vid, btn.dataset.kind, name);
+        return;
+      }
+      const item = e.target.closest(".group-preview[data-vid], .member[data-vid]");
+      if (item && !e.target.closest("button")) {
+        showDetail(parseInt(item.dataset.vid, 10));
+      }
+    });
+  }
+
+  const sInp = document.getElementById(type + "-search");
+  const sClr = document.getElementById(type + "-search-clear");
+  if (sInp) {
+    sInp.addEventListener("input", () => {
+      if (sClr) sClr.classList.toggle("hidden", !sInp.value.trim());
+      clearTimeout(_groupSearchTimer[type]);
+      _groupSearchTimer[type] = setTimeout(() => renderGroups(type, false), 110);
+    });
+    sInp.addEventListener("keydown", e => {
+      if (e.key === "Escape" && sInp.value) {
+        sInp.value = "";
+        if (sClr) sClr.classList.add("hidden");
+        renderGroups(type, false);
+      }
+    });
+  }
+  if (sClr && sInp) {
+    sClr.addEventListener("click", () => {
+      sInp.value = "";
+      sClr.classList.add("hidden");
+      sInp.focus();
+      renderGroups(type, false);
+    });
+  }
 });
 
-async function loadGroups(type) {
-  if (st.activeView === type) _saveCurrentScroll();
-  const d = await api("/api/groups?type="+type);
-  const keep = st.activeView === type;
-  if (keep) st._restoringScroll = true;
-  const el = document.getElementById(type+"-groups");
+function _matchGroupQuery(g, terms) {
+  if (!terms.length) return { matched: true, nameHit: false, hitIds: null };
+  const gName = (g.name || "").toLowerCase();
+  const nameHit = terms.every(t => gName.includes(t));
+  const hitIds = new Set();
+  for (const m of (g.members || [])) {
+    const mName = (m.name || "").toLowerCase();
+    if (terms.every(t => mName.includes(t))) {
+      hitIds.add(m.id);
+    }
+  }
+  // 也支持跨字段组合搜索（例如关键词1命中组名、关键词2命中组内文件名）
+  let crossHit = false;
+  if (!nameHit && hitIds.size === 0 && terms.length > 1) {
+    const allMemberNames = (g.members || []).map(m => (m.name || "").toLowerCase());
+    crossHit = terms.every(t => gName.includes(t) || allMemberNames.some(mn => mn.includes(t)));
+    if (crossHit) {
+      for (const m of (g.members || [])) {
+        const mn = (m.name || "").toLowerCase();
+        if (terms.some(t => mn.includes(t))) hitIds.add(m.id);
+      }
+    }
+  }
+  return { matched: nameHit || hitIds.size > 0 || crossHit, nameHit, hitIds };
+}
+
+function renderGroups(type, restoreScroll) {
+  const d = _groupStore[type];
+  const el = document.getElementById(type + "-groups");
+  const statEl = document.getElementById(type + "-search-stat");
+  const sInp = document.getElementById(type + "-search");
+  if (!el || !d) return;
   _cleanupThumbsIn(el);
-  el.innerHTML="";
-  if (!d.configured) { el.innerHTML='<div class="empty">请先设置缓存目录。</div>'; if (keep) _restoreViewScroll(type); return; }
-  st.dirty[type] = false; st.loaded[type] = true;
-  if (!d.groups.length) { el.innerHTML='<div class="empty">还没有分组结果，去「原文件」导入并识别。</div>'; if (keep) _restoreViewScroll(type); return; }
+  el.innerHTML = "";
+  if (!d.configured) {
+    if (statEl) statEl.textContent = "";
+    el.innerHTML = '<div class="empty">请先设置缓存目录。</div>';
+    if (restoreScroll) _restoreViewScroll(type);
+    return;
+  }
+  const allGroups = d.groups || [];
+  if (!allGroups.length) {
+    if (statEl) statEl.textContent = "";
+    el.innerHTML = '<div class="empty">还没有分组结果，去「原文件」导入并识别。</div>';
+    if (restoreScroll) _restoreViewScroll(type);
+    return;
+  }
+  const rawQ = (sInp ? sInp.value : "").trim().toLowerCase();
+  const terms = rawQ ? rawQ.split(/\s+/).filter(Boolean) : [];
+  const matchedList = [];
+  for (const g of allGroups) {
+    const res = _matchGroupQuery(g, terms);
+    if (res.matched) matchedList.push({ g, ...res });
+  }
+  if (statEl) {
+    statEl.textContent = terms.length
+      ? `匹配 ${matchedList.length} / ${allGroups.length} 组`
+      : `共 ${allGroups.length} 组`;
+  }
+  if (!matchedList.length) {
+    el.innerHTML = `<div class="empty">没有找到匹配「${esc(sInp ? sInp.value.trim() : "")}」的分组。</div>`;
+    if (restoreScroll) _restoreViewScroll(type);
+    return;
+  }
   const frag = document.createDocumentFragment();
-  d.groups.forEach(g => {
-    const div=document.createElement("div"); div.className="group";
-    const head=document.createElement("div"); head.className="group-head";
-    const inp=document.createElement("input"); inp.type="text"; inp.value=g.name; inp.dataset.gkey=String(g.key);
+  matchedList.forEach(({ g, nameHit, hitIds }) => {
+    const div = document.createElement("div"); div.className = "group";
+    const head = document.createElement("div"); head.className = "group-head";
+    const inp = document.createElement("input"); inp.type = "text"; inp.value = g.name; inp.dataset.gkey = String(g.key);
     head.appendChild(inp);
-    const cnt=document.createElement("span"); cnt.className="muted"; cnt.textContent=g.members.length+" 个"; head.appendChild(cnt);
-    const playBtn=document.createElement("button");
-    playBtn.className="ghost small group-play-btn";
-    playBtn.dataset.gtype=type;
-    playBtn.dataset.gkey=String(g.key);
-    playBtn.dataset.gname=g.name || "";
-    playBtn.textContent="▶ 播放当前分组";
-    playBtn.style.marginLeft="auto";
+    const cnt = document.createElement("span"); cnt.className = "muted"; cnt.textContent = g.members.length + " 个"; head.appendChild(cnt);
+    if (terms.length) {
+      const tag = document.createElement("span");
+      tag.className = "group-hit-badge";
+      if (hitIds && hitIds.size > 0) {
+        tag.textContent = nameHit ? `匹配组名 · 命中 ${hitIds.size} 个文件` : `命中 ${hitIds.size} 个文件`;
+      } else {
+        tag.textContent = "匹配组名";
+      }
+      head.appendChild(tag);
+    }
+    const playBtn = document.createElement("button");
+    playBtn.className = "ghost small group-play-btn";
+    playBtn.dataset.gtype = type;
+    playBtn.dataset.gkey = String(g.key);
+    playBtn.dataset.gname = g.name || "";
+    playBtn.textContent = "▶ 播放当前分组";
+    playBtn.style.marginLeft = "auto";
     head.appendChild(playBtn);
     div.appendChild(head);
     const body = document.createElement("div"); body.className = "group-body";
@@ -5651,15 +5999,16 @@ async function loadGroups(type) {
         <div class="hover-btns"><button data-kind="orig">原片</button><button data-kind="skel">骨架</button><button data-kind="clip">片段</button></div>`;
       body.appendChild(pv);
     }
-    const mem=document.createElement("div"); mem.className="members";
-    g.members.forEach(m=>{
-      const mm=document.createElement("div"); mm.className="member";
+    const mem = document.createElement("div"); mem.className = "members";
+    g.members.forEach(m => {
+      const isHit = !!(hitIds && hitIds.has(m.id));
+      const mm = document.createElement("div"); mm.className = "member" + (isHit ? " search-hit" : "");
       mm.dataset.vid = String(m.id);
       mm.dataset.vname = m.name || "";
       const mmedia = st.anim
         ? `<video class="thumb-media" loop muted playsinline preload="none" poster="/api/thumb/${m.id}" data-src="/api/preview_video/${m.id}"></video>`
         : `<img class="thumb-media" src="/api/thumb/${m.id}" loading="lazy" decoding="async">`;
-      mm.innerHTML=`<div class="thumb-wrap">${mmedia}<div class="hover-btns"><button data-kind="orig">原片</button><button data-kind="skel">骨架</button><button data-kind="clip">片段</button></div></div><div class="mname ${m.status==="no_pose"?"np":""}">${esc(m.name)}</div><div style="margin-top:3px">${funscriptBadge(m)}</div>`;
+      mm.innerHTML = `<div class="thumb-wrap">${mmedia}<div class="hover-btns"><button data-kind="orig">原片</button><button data-kind="skel">骨架</button><button data-kind="clip">片段</button></div></div><div class="mname ${m.status==="no_pose"?"np":""}">${esc(m.name)}</div><div style="margin-top:3px">${funscriptBadge(m)}</div>`;
       observeThumb(mm.querySelector("video.thumb-media"));
       mem.appendChild(mm);
     });
@@ -5667,7 +6016,17 @@ async function loadGroups(type) {
     div.appendChild(body); frag.appendChild(div);
   });
   el.appendChild(frag);
-  if (keep) _restoreViewScroll(type);
+  if (restoreScroll) _restoreViewScroll(type);
+}
+
+async function loadGroups(type) {
+  if (st.activeView === type) _saveCurrentScroll();
+  const d = await api("/api/groups?type=" + type);
+  const keep = st.activeView === type;
+  if (keep) st._restoringScroll = true;
+  _groupStore[type] = d;
+  if (d.configured) { st.dirty[type] = false; st.loaded[type] = true; }
+  renderGroups(type, keep);
 }
 
 // ---- 视频控制栏自动隐藏：鼠标离开时隐藏菜单/进度条，仅保留时间角标 ----
@@ -6220,7 +6579,7 @@ function _playerRenderWindow(force) {
     const active = v.id === PLAYER.curId ? " active" : "";
     const dur = _fmtVidTime(v.duration || 0);
     const fsTag = v.funscript_count > 0 ? `<span class="pl-fs">${v.funscript_count}轴</span>` : `<span>无脚本</span>`;
-    const dt = (v.created_at || "").slice(5, 16).replace("T", " ");
+    const dt = fmtDateTime(v.created_at, true);
     parts.push(`<div class="pl-item${active}" data-idx="${i}" data-vid="${v.id}">
       <span class="pl-idx">${i + 1}</span>
       <img class="pl-thumb" src="/api/thumb/${v.id}" loading="lazy" decoding="async" alt="">
