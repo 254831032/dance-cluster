@@ -20,6 +20,13 @@ for m in ("heavy", "full", "lite"):
     if os.path.exists(p):
         datas.append((p, "models"))
 
+# AI 多轴脚本生成 ONNX 权重（切镜 / YOLO-Pose / TCN 校准头）
+_sg_dir = os.path.join("models", "scriptgen")
+if os.path.isdir(_sg_dir):
+    for _fn in os.listdir(_sg_dir):
+        if _fn.lower().endswith(".onnx"):
+            datas.append((os.path.join(_sg_dir, _fn), "models/scriptgen"))
+
 # ffmpeg / ffprobe
 for exe in ("ffmpeg", "ffprobe"):
     for name in (exe, exe + ".exe"):
@@ -51,6 +58,13 @@ binaries += collect_dynamic_libs("mediapipe")
 # soundfile 自带 libsndfile
 datas += collect_data_files("soundfile")
 binaries += collect_dynamic_libs("soundfile")
+
+# onnxruntime (CUDA/CPU ONNX 推理后端，外部自动复用本机 nvidia CUDA/cuDNN DLL)
+try:
+    datas += collect_data_files("onnxruntime")
+    binaries += collect_dynamic_libs("onnxruntime")
+except Exception:
+    pass
 
 # pywebview 的 JS 资源 + 平台后端
 datas += collect_data_files("webview", includes=["js/*.js", "js/lib/*.js"])
@@ -84,6 +98,23 @@ hiddenimports = [
     "bleak.backends.winrt",
     "jinja2",
     "werkzeug",
+    "onnxruntime",
+    "scipy.interpolate",
+    "scipy.ndimage",
+    "scipy.signal",
+    "dancecluster.scriptgen",
+    "dancecluster.scriptgen.runtime",
+    "dancecluster.scriptgen.shot_detect",
+    "dancecluster.scriptgen.tracker",
+    "dancecluster.scriptgen.optical_flow",
+    "dancecluster.scriptgen.hmr_helper",
+    "dancecluster.scriptgen.kinematics",
+    "dancecluster.scriptgen.root_solver",
+    "dancecluster.scriptgen.calibrator",
+    "dancecluster.scriptgen.audio_sync",
+    "dancecluster.scriptgen.baker",
+    "dancecluster.scriptgen.service",
+    "dancecluster.scriptgen.pelvis_tracker",
 ] + hiddenimports_webview
 
 a = Analysis(
@@ -95,7 +126,19 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinter", "PyQt5", "PyQt6", "PySide6", "PySide6_Essentials"],
+    excludes=[
+        "tkinter",
+        "PyQt5",
+        "PyQt6",
+        "PySide6",
+        "PySide6_Essentials",
+        "torch",
+        "torchvision",
+        "torchaudio",
+        "nvidia",
+        "ultralytics",
+        "pytest",
+    ],
     noarchive=False,
 )
 

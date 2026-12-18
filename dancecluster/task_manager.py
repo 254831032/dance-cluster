@@ -21,6 +21,8 @@ class TaskCancelled(Exception):
 KIND_LABELS: dict[str, str] = {
     "music": "音乐分组",
     "dance": "动作分组",
+    "scriptgen": "生成多轴脚本",
+    "pelvis": "骨盆随动提取",
 }
 
 STAGE_LABELS: dict[str, str] = {
@@ -44,6 +46,18 @@ PHASE_TEMPLATES: dict[str, list[tuple[str, str]]] = {
         ("extracting", "提取骨架"),
         ("grouping", "动作分组"),
         ("finalizing", "保存结果"),
+    ],
+    "scriptgen": [
+        ("scanning", "解码与切镜"),
+        ("extracting", "追踪与姿态"),
+        ("grouping", "光流与节拍"),
+        ("finalizing", "烘焙与保存"),
+    ],
+    "pelvis": [
+        ("scanning", "转码与切镜"),
+        ("extracting", "GVHMR + SMPL 3D"),
+        ("grouping", "双向 LK 光流"),
+        ("finalizing", "融合与落盘"),
     ],
 }
 
@@ -79,6 +93,17 @@ def build_task_title(kind: str, payload: dict) -> str:
         if ids:
             return f"动作分组（{len(ids)} 个视频）"
         return "动作分组"
+    if kind == "scriptgen":
+        vid = payload.get("video_id")
+        vname = str(payload.get("video_name") or "").strip()
+        if vid is not None:
+            return f"生成多轴脚本：{vname or ('视频 #' + str(vid))}"
+        ids = payload.get("ids") or []
+        if len(ids) == 1:
+            return f"生成多轴脚本（视频 #{ids[0]}）"
+        if ids:
+            return f"批量生成多轴脚本（{len(ids)} 个视频）"
+        return "生成多轴脚本"
     return KIND_LABELS.get(kind, kind)
 
 

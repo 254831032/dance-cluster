@@ -1,0 +1,13 @@
+{
+  "n_videos": 29,
+  "baseline_l0_f1": 0.5501,
+  "tcn_l0_f1": 0.5828,
+  "baseline_l0_r": 0.5581,
+  "tcn_l0_r": 0.6022,
+  "baseline_sec_r": 0.0361,
+  "tcn_sec_r": 0.0912,
+  "baseline_sec_dir": 0.5167,
+  "tcn_sec_dir": 0.5479,
+  "tcn_cut_spike_rate": 0.0,
+  "tcn_doctor_pass_rate": 1.0
+}

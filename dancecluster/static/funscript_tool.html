@@ -343,6 +343,30 @@
     button.danger { background: rgba(239, 68, 68, 0.22); border: 1px solid #ef4444; color: #fca5a5; padding: 4px 9px; font-size: 0.76rem; }
     button.danger:hover:not(:disabled) { background: #ef4444; color: #fff; }
 
+    /* AI 视频自动生成多轴脚本卡片 */
+    .aigen-card {
+      background: linear-gradient(180deg, #131823 0%, #10141d 100%);
+      border: 1px solid rgba(99, 102, 241, 0.35);
+      border-radius: 12px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+    }
+    .aigen-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .aigen-title-group { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .aigen-title { font-weight: 700; font-size: 0.94rem; color: #f8fafc; }
+    .aigen-grid { margin-top: 10px; display: grid; grid-template-columns: repeat(4, minmax(150px, 1fr)); gap: 10px; }
+    @media (max-width: 960px) { .aigen-grid { grid-template-columns: repeat(2, 1fr); } }
+    .aigen-field label { display: block; font-size: 0.74rem; color: var(--muted); margin-bottom: 4px; }
+    .aigen-field select, .aigen-field input[type="range"] { width: 100%; }
+    .aigen-axes-row { margin-top: 8px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 0.78rem; color: var(--muted); }
+    .aigen-axes-checks { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .aigen-axes-checks label { display: inline-flex; align-items: center; gap: 4px; margin: 0; cursor: pointer; color: var(--text); }
+    .aigen-actions { margin-top: 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .aigen-progress { margin-top: 8px; display: none; align-items: center; gap: 10px; font-size: 0.78rem; color: #cbd5e1; }
+    .aigen-progress.on { display: flex; }
+    .aigen-bar { flex: 1; height: 6px; border-radius: 999px; background: #1e293b; overflow: hidden; }
+    .aigen-bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #6366f1, #38bdf8); transition: width 0.2s; }
+
     /* 脚本诊断与清理（Funscript Doctor） */
     .doctor-card {
       background: var(--card); border: 1px solid var(--border);
@@ -564,6 +588,98 @@
         <span id="pointInfoLabel" class="point-info-pill"></span>
         <span id="selectionInfoLabel" style="color:#fbbf24; font-weight:600;">当前选区：未框选（默认作用于整条轨道）</span>
       </span>
+    </div>
+  </div>
+
+  <!-- AI 视频自动生成多轴脚本与毫秒级重烘焙 -->
+  <div class="aigen-card" id="aiGenCard">
+    <div class="aigen-head">
+      <div class="aigen-title-group">
+        <span class="aigen-title">✨ AI 视频自动生成多轴脚本（CUDA + 毫秒级重烘焙）</span>
+        <span id="aiGenHwPill" class="doctor-pill">检测 GPU 中…</span>
+        <span id="aiGenCachePill" class="doctor-pill">未关联视频</span>
+      </div>
+      <div style="display:flex; gap:6px; align-items:center;">
+        <button type="button" class="ghost" id="aiGenToggleBtn" style="padding:3px 9px; font-size:0.75rem;">收起面板</button>
+      </div>
+    </div>
+
+    <div id="aiGenCollapseBody">
+      <div class="aigen-grid">
+        <div class="aigen-field">
+          <label for="aiGenPreset">运动风格预设</label>
+          <select id="aiGenPreset" class="ctrl">
+            <option value="dance" selected>舞蹈节奏 (dance · 节拍吸附)</option>
+            <option value="ride">骑乘起伏 (ride · 强主行程)</option>
+            <option value="pov">第一人称 (pov · 贴合视角)</option>
+            <option value="gentle">柔和舒缓 (gentle · 低速平缓)</option>
+          </select>
+        </div>
+        <div class="aigen-field">
+          <label for="aiGenQuality">视觉提取精度</label>
+          <select id="aiGenQuality" class="ctrl">
+            <option value="fast" selected>极速流（CUDA 2D + 双向光流）</option>
+            <option value="accurate">3D 精修（含骨盆局部坐标系）</option>
+          </select>
+        </div>
+        <div class="aigen-field">
+          <label for="aiGenSens">主行程灵敏度：<b id="aiGenSensVal">1.00</b></label>
+          <input type="range" id="aiGenSens" min="0.4" max="1.8" step="0.05" value="1.0" />
+        </div>
+        <div class="aigen-field">
+          <label for="aiGenSecGain">副轴活跃度：<b id="aiGenSecGainVal">0.75</b></label>
+          <input type="range" id="aiGenSecGain" min="0.0" max="1.5" step="0.05" value="0.75" />
+        </div>
+        <div class="aigen-field">
+          <label for="aiGenBeatSnap">音频节拍吸附：<b id="aiGenBeatSnapVal">0.35</b></label>
+          <input type="range" id="aiGenBeatSnap" min="0.0" max="1.0" step="0.05" value="0.35" />
+        </div>
+        <div class="aigen-field">
+          <label for="aiGenMaxSpeed">机械限速上限：<b id="aiGenMaxSpeedVal">400</b> pos/s</label>
+          <input type="range" id="aiGenMaxSpeed" min="150" max="600" step="25" value="400" />
+        </div>
+        <div class="aigen-field">
+          <label for="aiGenLowHz">滤除慢速运镜：<b id="aiGenLowHzVal">0.32</b> Hz</label>
+          <input type="range" id="aiGenLowHz" min="0.1" max="0.8" step="0.02" value="0.32" />
+        </div>
+        <div class="aigen-field">
+          <label for="aiGenDpEps">曲线精简容差：<b id="aiGenDpEpsVal">2.2</b></label>
+          <input type="range" id="aiGenDpEps" min="0.8" max="6.0" step="0.2" value="2.2" />
+        </div>
+      </div>
+
+      <div class="aigen-axes-row">
+        <div class="aigen-axes-checks">
+          <span>生成轴：</span>
+          <label><input type="checkbox" class="aigen-ax" value="L0" checked /> L0 上下</label>
+          <label><input type="checkbox" class="aigen-ax" value="L1" checked /> L1 前后</label>
+          <label><input type="checkbox" class="aigen-ax" value="L2" checked /> L2 左右</label>
+          <label><input type="checkbox" class="aigen-ax" value="R0" checked /> R0 扭转</label>
+          <label><input type="checkbox" class="aigen-ax" value="R1" checked /> R1 侧倾</label>
+          <label><input type="checkbox" class="aigen-ax" value="R2" checked /> R2 俯仰</label>
+          <label style="margin-left:8px; color:#fbbf24;"><input type="checkbox" id="aiGenInvertL0" /> 反转 L0</label>
+          <label id="aiGenTcnWrap" style="margin-left:8px; color:#38bdf8; display:none;" title="启用本地基准集蒸馏的轻量 TCN 校准头修正相位与六轴手感">
+            <input type="checkbox" id="aiGenUseTcn" checked /> TCN 校准
+            <input type="range" id="aiGenTcnBlend" min="0" max="1" step="0.05" value="0.65" style="width:68px; vertical-align:middle;" />
+            <b id="aiGenTcnBlendVal">0.65</b>
+          </label>
+        </div>
+        <label style="display:inline-flex; align-items:center; gap:5px; margin:0; cursor:pointer;">
+          <input type="checkbox" id="aiGenLiveBake" checked /> 拖动参数毫秒级实时重烘焙
+        </label>
+      </div>
+
+      <div class="aigen-actions">
+        <button type="button" class="accent" id="aiGenRunBtn" disabled>✨ 分析视频并生成多轴脚本</button>
+        <button type="button" class="ghost" id="aiGenBakeBtn" disabled title="使用已有运动信号缓存，毫秒级重新烘焙全部六轴">⚡ 立即重烘焙</button>
+        <button type="button" class="ghost" id="aiGenForceBtn" disabled title="忽略缓存，重新解码与追踪视频">🔄 重新提取信号</button>
+        <span id="aiGenMsg" style="font-size:0.78rem; color:var(--muted);">从原文件/详情页打开视频后即可使用 AI 自动生成；生成后可先预览，满意再点下方「直接写回原视频目录」。</span>
+      </div>
+
+      <div class="aigen-progress" id="aiGenProgress">
+        <div class="aigen-bar"><div class="aigen-bar-fill" id="aiGenBarFill"></div></div>
+        <span id="aiGenProgText">准备中…</span>
+      </div>
     </div>
   </div>
 
@@ -5043,13 +5159,290 @@
 
   refreshHistoryBtn.addEventListener("click", refreshHistory);
 
+  // ===== AI 视频自动生成多轴脚本 & 毫秒级重烘焙 =====
+  const aiGenState = {
+    hasCache: false,
+    has3d: false,
+    running: false,
+    bakeTimer: null,
+    pollTimer: null,
+  };
+
+  function _aiGenReadParams() {
+    const axes = [...document.querySelectorAll(".aigen-ax:checked")].map(el => el.value);
+    return {
+      preset: document.getElementById("aiGenPreset").value,
+      quality: document.getElementById("aiGenQuality").value,
+      axes: axes.length ? axes : ["L0"],
+      sensitivity: parseFloat(document.getElementById("aiGenSens").value) || 1.0,
+      secondary_gain: parseFloat(document.getElementById("aiGenSecGain").value) || 0.75,
+      beat_snap: parseFloat(document.getElementById("aiGenBeatSnap").value) || 0.35,
+      max_speed: parseFloat(document.getElementById("aiGenMaxSpeed").value) || 400,
+      low_hz: parseFloat(document.getElementById("aiGenLowHz").value) || 0.32,
+      dp_epsilon: parseFloat(document.getElementById("aiGenDpEps").value) || 2.2,
+      invert_l0: !!document.getElementById("aiGenInvertL0").checked,
+      use_tcn: !!document.getElementById("aiGenUseTcn").checked,
+      tcn_blend: parseFloat(document.getElementById("aiGenTcnBlend").value) || 0.65,
+    };
+  }
+
+  function _aiGenApplyFilesToEditor(files) {
+    if (!Array.isArray(files) || !files.length) return;
+    offsetInput.value = 0;
+    const dt = new DataTransfer();
+    for (const f of files) {
+      dt.items.add(new File([f.text], f.filename, { type: "application/json" }));
+    }
+    scriptInput.files = dt.files;
+    scriptInput.dispatchEvent(new Event("change"));
+  }
+
+  function _aiGenUpdateButtons() {
+    const hasVid = linkedVideoId != null;
+    const runBtn = document.getElementById("aiGenRunBtn");
+    const bakeBtn = document.getElementById("aiGenBakeBtn");
+    const forceBtn = document.getElementById("aiGenForceBtn");
+    if (runBtn) runBtn.disabled = !hasVid || aiGenState.running;
+    if (bakeBtn) bakeBtn.disabled = !hasVid || !aiGenState.hasCache || aiGenState.running;
+    if (forceBtn) forceBtn.disabled = !hasVid || aiGenState.running;
+  }
+
+  async function _aiGenRefreshStatus() {
+    const hwPill = document.getElementById("aiGenHwPill");
+    const cachePill = document.getElementById("aiGenCachePill");
+    try {
+      const q = linkedVideoId != null ? `?video_id=${linkedVideoId}` : "";
+      const r = await fetch(`/api/scriptgen/status${q}`);
+      const d = await r.json();
+      if (d && d.ok) {
+        const hw = d.hardware || {};
+        const tcnWrap = document.getElementById("aiGenTcnWrap");
+        if (tcnWrap) tcnWrap.style.display = (hw.models && hw.models["tcn_calibrator.onnx"]) ? "inline-flex" : "none";
+        if (hwPill) {
+          if (hw.cuda_ready) {
+            const tcnTag = (hw.models && hw.models["tcn_calibrator.onnx"]) ? " · TCN校准" : "";
+            hwPill.textContent = `CUDA 就绪 · ${hw.gpu || "GPU"}${tcnTag}`;
+            hwPill.className = "doctor-pill ok";
+          } else {
+            hwPill.textContent = "CPU 模式";
+            hwPill.className = "doctor-pill warn";
+          }
+        }
+        aiGenState.hasCache = !!d.has_cache;
+        aiGenState.has3d = !!d.has_3d;
+        if (cachePill) {
+          if (linkedVideoId == null) {
+            cachePill.textContent = "未关联视频（请从库中打开）";
+            cachePill.className = "doctor-pill";
+          } else if (aiGenState.hasCache) {
+            const extra = [aiGenState.has3d ? "含3D" : "2D流", d.num_shots ? `${d.num_shots}镜头` : "", d.tempo_bpm ? `${Math.round(d.tempo_bpm)}BPM` : ""].filter(Boolean).join(" · ");
+            cachePill.textContent = `已缓存信号 (${extra})`;
+            cachePill.className = "doctor-pill ok";
+          } else {
+            cachePill.textContent = "尚未提取信号";
+            cachePill.className = "doctor-pill warn";
+          }
+        }
+      }
+    } catch (e) {
+      if (hwPill) hwPill.textContent = "状态查询失败";
+    }
+    _aiGenUpdateButtons();
+  }
+
+  async function _aiGenBakeNow(silent) {
+    if (linkedVideoId == null || !aiGenState.hasCache) return;
+    const msg = document.getElementById("aiGenMsg");
+    try {
+      const r = await fetch(`/api/scriptgen/bake/${linkedVideoId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(_aiGenReadParams()),
+      });
+      const d = await r.json();
+      if (!d.ok) {
+        if (!silent && msg) msg.textContent = "重烘焙失败：" + (d.error || "未知错误");
+        return;
+      }
+      _aiGenApplyFilesToEditor(d.files);
+      if (msg) {
+        const cnts = (d.files || []).map(f => `${f.axis}:${f.count}`).join(" ");
+        msg.textContent = `已重烘焙完成（耗时 ${d.bake_ms}ms，${d.num_shots || 1} 镜头，BPM ${Math.round(d.tempo_bpm || 0)}）· ${cnts} — 可先预览，满意后点击下方「直接写回原视频目录」。`;
+      }
+    } catch (e) {
+      if (!silent && msg) msg.textContent = "重烘焙异常：" + e.message;
+    }
+  }
+
+  function _aiGenScheduleLiveBake() {
+    if (!aiGenState.hasCache || aiGenState.running) return;
+    const live = document.getElementById("aiGenLiveBake");
+    if (!live || !live.checked) return;
+    if (aiGenState.bakeTimer) clearTimeout(aiGenState.bakeTimer);
+    aiGenState.bakeTimer = setTimeout(() => {
+      aiGenState.bakeTimer = null;
+      _aiGenBakeNow(true);
+    }, 180);
+  }
+
+  async function _aiGenPollTask(taskId) {
+    const progWrap = document.getElementById("aiGenProgress");
+    const barFill = document.getElementById("aiGenBarFill");
+    const progText = document.getElementById("aiGenProgText");
+    const msg = document.getElementById("aiGenMsg");
+    try {
+      const r = await fetch(`/api/tasks/${taskId}`);
+      const d = await r.json();
+      const t = d && d.task;
+      if (!t) {
+        aiGenState.running = false;
+        if (progWrap) progWrap.classList.remove("on");
+        _aiGenUpdateButtons();
+        return;
+      }
+      const pct = Math.max(0, Math.min(100, Math.round(t.percent || 0)));
+      if (barFill) barFill.style.width = pct + "%";
+      if (progText) progText.textContent = `${t.stage || t.state} (${pct}%)`;
+
+      if (t.state === "done") {
+        aiGenState.running = false;
+        if (progWrap) progWrap.classList.remove("on");
+        await _aiGenRefreshStatus();
+        await _aiGenBakeNow(false);
+        return;
+      }
+      if (t.state === "failed" || t.state === "canceled") {
+        aiGenState.running = false;
+        if (progWrap) progWrap.classList.remove("on");
+        if (msg) msg.textContent = t.state === "canceled" ? "任务已取消" : ("生成失败：" + (t.error || "请查看任务中心日志"));
+        _aiGenUpdateButtons();
+        return;
+      }
+      aiGenState.pollTimer = setTimeout(() => _aiGenPollTask(taskId), 800);
+    } catch (e) {
+      aiGenState.pollTimer = setTimeout(() => _aiGenPollTask(taskId), 1500);
+    }
+  }
+
+  async function _aiGenStart(forceRecompute) {
+    if (linkedVideoId == null || aiGenState.running) return;
+    const msg = document.getElementById("aiGenMsg");
+    const progWrap = document.getElementById("aiGenProgress");
+    const barFill = document.getElementById("aiGenBarFill");
+    const progText = document.getElementById("aiGenProgText");
+    aiGenState.running = true;
+    _aiGenUpdateButtons();
+    if (msg) msg.textContent = forceRecompute ? "正在重新提取视频视觉与光流信号…" : "正在分析视频并生成多轴脚本…";
+    try {
+      const payload = { ..._aiGenReadParams(), force_recompute: !!forceRecompute, writeback: false };
+      const r = await fetch(`/api/scriptgen/analyze/${linkedVideoId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const d = await r.json();
+      if (!d.ok) {
+        aiGenState.running = false;
+        if (msg) msg.textContent = "启动失败：" + (d.error || "未知错误");
+        _aiGenUpdateButtons();
+        return;
+      }
+      if (d.cached) {
+        aiGenState.running = false;
+        aiGenState.hasCache = true;
+        _aiGenApplyFilesToEditor(d.files);
+        if (msg) {
+          const cnts = (d.files || []).map(f => `${f.axis}:${f.count}`).join(" ");
+          msg.textContent = `命中缓存秒级生成（${d.bake_ms}ms，${d.num_shots || 1} 镜头，BPM ${Math.round(d.tempo_bpm || 0)}）· ${cnts}`;
+        }
+        await _aiGenRefreshStatus();
+        return;
+      }
+      if (progWrap) progWrap.classList.add("on");
+      if (barFill) barFill.style.width = "5%";
+      if (progText) progText.textContent = `已入队任务 #${d.task_id}，等待执行…`;
+      _aiGenPollTask(d.task_id);
+    } catch (e) {
+      aiGenState.running = false;
+      if (msg) msg.textContent = "请求异常：" + e.message;
+      _aiGenUpdateButtons();
+    }
+  }
+
+  (function initAiGenBindings() {
+    const toggleBtn = document.getElementById("aiGenToggleBtn");
+    const body = document.getElementById("aiGenCollapseBody");
+    if (toggleBtn && body) {
+      toggleBtn.addEventListener("click", () => {
+        const hidden = body.style.display === "none";
+        body.style.display = hidden ? "" : "none";
+        toggleBtn.textContent = hidden ? "收起面板" : "展开面板";
+      });
+    }
+    const presetDefaults = {
+      dance: { sens: 1.0, sec: 0.75, beat: 0.45, spd: 400, low: 0.35 },
+      ride: { sens: 1.05, sec: 0.85, beat: 0.20, spd: 425, low: 0.28 },
+      pov: { sens: 1.0, sec: 0.65, beat: 0.15, spd: 400, low: 0.30 },
+      gentle: { sens: 0.8, sec: 0.50, beat: 0.0, spd: 250, low: 0.22 },
+    };
+    const bindRange = (id, valId, digits) => {
+      const el = document.getElementById(id);
+      const vl = document.getElementById(valId);
+      if (!el) return;
+      el.addEventListener("input", () => {
+        if (vl) vl.textContent = digits > 0 ? Number(el.value).toFixed(digits) : String(Math.round(Number(el.value)));
+        _aiGenScheduleLiveBake();
+      });
+    };
+    bindRange("aiGenSens", "aiGenSensVal", 2);
+    bindRange("aiGenSecGain", "aiGenSecGainVal", 2);
+    bindRange("aiGenBeatSnap", "aiGenBeatSnapVal", 2);
+    bindRange("aiGenMaxSpeed", "aiGenMaxSpeedVal", 0);
+    bindRange("aiGenLowHz", "aiGenLowHzVal", 2);
+    bindRange("aiGenDpEps", "aiGenDpEpsVal", 1);
+
+    const presetSel = document.getElementById("aiGenPreset");
+    if (presetSel) {
+      presetSel.addEventListener("change", () => {
+        const pd = presetDefaults[presetSel.value];
+        if (pd) {
+          document.getElementById("aiGenSens").value = pd.sens;
+          document.getElementById("aiGenSensVal").textContent = pd.sens.toFixed(2);
+          document.getElementById("aiGenSecGain").value = pd.sec;
+          document.getElementById("aiGenSecGainVal").textContent = pd.sec.toFixed(2);
+          document.getElementById("aiGenBeatSnap").value = pd.beat;
+          document.getElementById("aiGenBeatSnapVal").textContent = pd.beat.toFixed(2);
+          document.getElementById("aiGenMaxSpeed").value = pd.spd;
+          document.getElementById("aiGenMaxSpeedVal").textContent = String(pd.spd);
+          document.getElementById("aiGenLowHz").value = pd.low;
+          document.getElementById("aiGenLowHzVal").textContent = pd.low.toFixed(2);
+        }
+        _aiGenScheduleLiveBake();
+      });
+    }
+    document.querySelectorAll(".aigen-ax").forEach(cb => cb.addEventListener("change", _aiGenScheduleLiveBake));
+    const invCb = document.getElementById("aiGenInvertL0");
+    if (invCb) invCb.addEventListener("change", _aiGenScheduleLiveBake);
+    const tcnCb = document.getElementById("aiGenUseTcn");
+    if (tcnCb) tcnCb.addEventListener("change", _aiGenScheduleLiveBake);
+    bindRange("aiGenTcnBlend", "aiGenTcnBlendVal", 2);
+
+    const runBtn = document.getElementById("aiGenRunBtn");
+    const bakeBtn = document.getElementById("aiGenBakeBtn");
+    const forceBtn = document.getElementById("aiGenForceBtn");
+    if (runBtn) runBtn.addEventListener("click", () => _aiGenStart(false));
+    if (bakeBtn) bakeBtn.addEventListener("click", () => _aiGenBakeNow(false));
+    if (forceBtn) forceBtn.addEventListener("click", () => _aiGenStart(true));
+  })();
+
   // ===== 自动加载（DanceCluster 通过 ?video_id= 传入）=====
   (async function autoLoad() {
     updateSaveModeUI();
     const params = new URLSearchParams(location.search);
     const vid = params.get("video_id");
-    if (!vid) return;
+    if (!vid) { _aiGenRefreshStatus(); return; }
     linkedVideoId = Number(vid);
+    _aiGenRefreshStatus();
     try {
       const d = await reloadLinkedScriptsOnly(vid);
       if (d && d.ok) {

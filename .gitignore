@@ -13,6 +13,13 @@ _tmp/
 # 工具链（二进制较大，不入库）
 .tools/
 models/*.task
+models/scriptgen/transnetv2.onnx
+models/scriptgen/yolo*.onnx
+
+# 离线训练特征与评测缓存（体积较大，不入库）
+tools/train_scriptgen/_dataset_cache/
+tools/train_scriptgen/_bench_cache/
+.cache-mpl/
 
 # 打包
 build/

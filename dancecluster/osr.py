@@ -495,6 +495,8 @@ class BleLink(BaseLink):
         self._client = None
         self._ready_evt = threading.Event()
         self._connect_err: Exception | None = None
+        self._disconnect_reason: str = ""
+        self._can_write_with_resp: bool = False
         self._pending_lock = threading.Lock()
         self._pending_line: str | None = None
         self._send_evt: asyncio.Event | None = None
@@ -510,6 +512,29 @@ class BleLink(BaseLink):
             self.close()
             raise err
 
+    @property
+    def is_open(self) -> bool:
+        if self._closed or self._client is None:
+            return False
+        try:
+            return bool(self._client.is_connected)
+        except Exception:
+            return False
+
+    def _on_disconnected(self, _client: Any) -> None:
+        """WinRT / 系统蓝牙栈在设备关机、断电或超出范围时触发的底层断连回调。"""
+        if not self._disconnect_reason:
+            self._disconnect_reason = "蓝牙设备已关机或断开连接"
+        self._closed = True
+        if not self._loop.is_closed():
+            try:
+                if self._stop_evt is not None:
+                    self._loop.call_soon_threadsafe(self._stop_evt.set)
+                if self._send_evt is not None:
+                    self._loop.call_soon_threadsafe(self._send_evt.set)
+            except Exception:
+                pass
+
     def _on_notify(self, _sender: Any, data: bytearray) -> None:
         try:
             txt = bytes(data).decode("utf-8", "replace").strip()
@@ -523,7 +548,11 @@ class BleLink(BaseLink):
 
         self._send_evt = asyncio.Event()
         self._stop_evt = asyncio.Event()
-        client = BleakClient(self.address, timeout=timeout)
+        client = BleakClient(
+            self.address,
+            timeout=timeout,
+            disconnected_callback=self._on_disconnected,
+        )
         try:
             await client.connect()
             services = client.services
@@ -566,6 +595,7 @@ class BleLink(BaseLink):
             self.profile_name = chosen_profile or "BLE"
             self.write_uuid = chosen_write.uuid
             props = set(chosen_write.properties or [])
+            self._can_write_with_resp = "write" in props
             self._write_without_resp = "write-without-response" in props
             self.label = f"BLE {self.name or self.address} ({self.profile_name})"
 
@@ -578,13 +608,37 @@ class BleLink(BaseLink):
 
             self._ready_evt.set()
 
-            # 发送循环：每次始终取最新一帧，按 BLE 安全分片 20 字节写入（兼容标准 23B ATT MTU）
+            # 发送循环：每次始终取最新一帧，按 BLE 安全分片 20 字节写入（兼容标准 23B ATT MTU）；
+            # 空闲时周期检查连接态并在支持带响应写入时发轻量 D0 探活，设备关机后数秒内立即感知断开。
             chunk_size = 20
-            while not self._stop_evt.is_set() and client.is_connected:
-                await self._send_evt.wait()
+            last_io_ok = time.monotonic()
+            consecutive_err = 0
+            while not self._stop_evt.is_set() and not self._closed and client.is_connected:
+                timed_out = False
+                try:
+                    await asyncio.wait_for(self._send_evt.wait(), timeout=1.2)
+                except asyncio.TimeoutError:
+                    timed_out = True
                 self._send_evt.clear()
-                if self._stop_evt.is_set():
+                if self._stop_evt.is_set() or self._closed or not client.is_connected:
                     break
+
+                if timed_out:
+                    # 空闲超过 3.5s：若特征支持 write-with-response，发一次无动作探活 D0 确认远端是否关机
+                    if self._can_write_with_resp and (time.monotonic() - last_io_ok >= 3.5):
+                        try:
+                            await asyncio.wait_for(
+                                client.write_gatt_char(self.write_uuid, b"D0\n", response=True),
+                                timeout=2.5,
+                            )
+                            last_io_ok = time.monotonic()
+                            consecutive_err = 0
+                        except Exception as exc:
+                            self._disconnect_reason = f"蓝牙心跳超时（设备已关机或断开）：{exc}"
+                            self._closed = True
+                            break
+                    continue
+
                 with self._pending_lock:
                     line = self._pending_line
                     self._pending_line = None
@@ -594,24 +648,44 @@ class BleLink(BaseLink):
                 chunks = [payload[i:i + chunk_size] for i in range(0, len(payload), chunk_size)]
                 try:
                     for idx, part in enumerate(chunks):
-                        await client.write_gatt_char(
-                            self.write_uuid,
-                            part,
-                            response=not self._write_without_resp,
+                        await asyncio.wait_for(
+                            client.write_gatt_char(
+                                self.write_uuid,
+                                part,
+                                response=not self._write_without_resp,
+                            ),
+                            timeout=2.5,
                         )
                         if idx + 1 < len(chunks):
                             await asyncio.sleep(0.001)
-                except Exception:
-                    # 部分设备不支持 write-without-response，自动切回 response=True 重试一次
-                    if self._write_without_resp:
+                    last_io_ok = time.monotonic()
+                    consecutive_err = 0
+                except Exception as exc:
+                    if not client.is_connected or self._closed:
+                        self._disconnect_reason = "蓝牙设备已断开"
+                        self._closed = True
+                        break
+                    # 部分设备不支持 write-without-response，仅首次自动切回 response=True 重试
+                    if self._write_without_resp and self._can_write_with_resp:
                         self._write_without_resp = False
                         try:
                             for idx, part in enumerate(chunks):
-                                await client.write_gatt_char(self.write_uuid, part, response=True)
+                                await asyncio.wait_for(
+                                    client.write_gatt_char(self.write_uuid, part, response=True),
+                                    timeout=2.5,
+                                )
                                 if idx + 1 < len(chunks):
                                     await asyncio.sleep(0.001)
-                        except Exception:
-                            pass
+                            last_io_ok = time.monotonic()
+                            consecutive_err = 0
+                            continue
+                        except Exception as exc2:
+                            exc = exc2
+                    consecutive_err += 1
+                    if not client.is_connected or consecutive_err >= 2:
+                        self._disconnect_reason = f"蓝牙写入失败（设备已关机或断连）：{exc}"
+                        self._closed = True
+                        break
         except Exception as exc:
             self._connect_err = exc
             self._ready_evt.set()
@@ -619,7 +693,7 @@ class BleLink(BaseLink):
             self._closed = True
             try:
                 if client.is_connected:
-                    await client.disconnect()
+                    await asyncio.wait_for(client.disconnect(), timeout=2.0)
             except Exception:
                 pass
 
@@ -634,15 +708,16 @@ class BleLink(BaseLink):
                 pass
 
     def send(self, line: str) -> None:
-        if self._closed or self._client is None:
-            raise ConnectionError("蓝牙 BLE 未连接")
+        if not self.is_open:
+            raise ConnectionError(self._disconnect_reason or "蓝牙 BLE 未连接")
         with self._pending_lock:
             self._pending_line = line
         if self._send_evt is not None and not self._loop.is_closed():
             try:
                 self._loop.call_soon_threadsafe(self._send_evt.set)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._closed = True
+                raise ConnectionError(f"蓝牙发送通道已关闭：{exc}") from exc
 
     def recv(self, timeout: float = 0.0) -> str:
         if timeout > 0 and not self._rx_queue:
@@ -887,7 +962,14 @@ def scan_ble_devices(timeout_s: float = 4.0, show_all: bool = False) -> dict:
 # ===================================================================== 运动控制管理器
 def _default_axis_cfg() -> dict[str, dict]:
     return {
-        a: {"enabled": True, "invert": False, "min": 0.0, "max": 100.0, "scale": 100.0}
+        a: {
+            "enabled": True,
+            "invert": False,
+            "min": 0.0,
+            "max": 100.0,
+            "scale": 100.0,
+            "max_speed": 0.0,  # 单轴独立限速（%/秒，0 表示跟随全局限速）
+        }
         for a in SR6_AXES
     }
 
@@ -906,8 +988,9 @@ def _default_osr_config() -> dict:
         "legacy": False,             # False=4位 0000..9999 (SR6/TCode0.3), True=3位 000..999 (旧OSR2)
         "interval_ms": 15,           # 发送周期 ms (10..50)
         "global_scale": 100.0,       # 全局行程缩放 0..150 (%)
-        "rate_limit": False,         # 软件速率限幅（防剧烈跳变）
-        "max_strokes_per_sec": 4.0,  # 限速开启时的最大往返速度（次/秒）
+        "limit_mode": "map",         # map=按[下限,上限]等比映射保留波形层次 | clamp=硬截断
+        "rate_limit": True,          # 机械纪元风格软件速率限幅（默认开启，防猛冲护舵机）
+        "max_strokes_per_sec": 4.0,  # 限速开启时的最大往返速度（次/秒，1次往返≈200%行程）
         "axes": _default_axis_cfg(),
     }
 
@@ -962,10 +1045,30 @@ class OsrManager:
         ts = time.strftime("%H:%M:%S")
         self._logs.append(f"[{ts}] {msg}")
 
+    def _check_link_alive_locked(self) -> bool:
+        """检查底层链路是否依然存活；若远端已关机/掉线，立即清理状态并记录日志。"""
+        if self._link is None:
+            return False
+        if self._link.is_open:
+            return True
+        old = self._link
+        reason = getattr(old, "_disconnect_reason", "") or "设备已关机或连接中断"
+        self._link = None
+        self._mode = "idle"
+        self._source = ""
+        self._pattern = None
+        self._last_error = reason
+        try:
+            old.close()
+        except Exception:
+            pass
+        self._log(f"连接已自动断开：{old.label}（{reason}）")
+        return False
+
     # ---------- 状态与配置 ----------
     def status(self) -> dict:
         with self._lock:
-            connected = self._link is not None and self._link.is_open
+            connected = self._check_link_alive_locked()
             return {
                 "ok": True,
                 "connected": connected,
@@ -1007,6 +1110,10 @@ class OsrManager:
                 self._cfg["legacy"] = bool(patch["legacy"])
             if "rate_limit" in patch:
                 self._cfg["rate_limit"] = bool(patch["rate_limit"])
+            if "limit_mode" in patch:
+                lm = str(patch["limit_mode"] or "map").strip().lower()
+                if lm in ("map", "clamp"):
+                    self._cfg["limit_mode"] = lm
             if "global_scale" in patch:
                 try:
                     self._cfg["global_scale"] = float(clamp(float(patch["global_scale"]), 0.0, 150.0))
@@ -1014,7 +1121,7 @@ class OsrManager:
                     pass
             if "max_strokes_per_sec" in patch:
                 try:
-                    self._cfg["max_strokes_per_sec"] = float(clamp(float(patch["max_strokes_per_sec"]), 0.2, 10.0))
+                    self._cfg["max_strokes_per_sec"] = float(clamp(float(patch["max_strokes_per_sec"]), 0.1, 10.0))
                 except Exception:
                     pass
             if isinstance(patch.get("axes"), dict):
@@ -1035,6 +1142,11 @@ class OsrManager:
                         dst["min"], dst["max"] = dst["max"], dst["min"]
                     if "scale" in ac:
                         dst["scale"] = float(clamp(float(ac["scale"]), 0.0, 200.0))
+                    if "max_speed" in ac:
+                        try:
+                            dst["max_speed"] = float(clamp(float(ac["max_speed"]), 0.0, 1000.0))
+                        except Exception:
+                            pass
             self._save_cfg()
             return self.status()
 
@@ -1145,20 +1257,40 @@ class OsrManager:
         return self.status()
 
     # ---------- 运动指令 ----------
+    def _axis_max_pos_per_sec(self, axis: str) -> float:
+        """返回某轴允许的最大变化速率（%/秒）。0 或未开启限速返回极大值。"""
+        ac = self._cfg["axes"].get(axis) or {}
+        per_ax = float(ac.get("max_speed") or 0.0)
+        rate_limit = bool(self._cfg.get("rate_limit", True))
+        # 与机械纪元控制终端一致：1 次往返 ≈ 200% 行程（也可按每轴单独设置更低的 %/秒 上限）
+        global_cap = float(self._cfg.get("max_strokes_per_sec", 4.0)) * 200.0 if rate_limit else 0.0
+        if per_ax > 0.0 and global_cap > 0.0:
+            return min(per_ax, global_cap)
+        if per_ax > 0.0:
+            return per_ax
+        if global_cap > 0.0:
+            return global_cap
+        return 1e9
+
     def _transform_axis(self, axis: str, raw_percent: float) -> float:
         ac = self._cfg["axes"].get(axis)
         if not ac:
             return clamp(float(raw_percent), 0.0, 100.0)
+        lo = float(ac.get("min", 0.0))
+        hi = float(ac.get("max", 100.0))
+        if lo > hi:
+            lo, hi = hi, lo
         if not ac.get("enabled", True):
-            return 50.0
+            return clamp(50.0, lo, hi)
         p = clamp(float(raw_percent), 0.0, 100.0)
         if ac.get("invert", False):
             p = 100.0 - p
         scale = float(ac.get("scale", 100.0)) / 100.0
         gscale = float(self._cfg.get("global_scale", 100.0)) / 100.0
-        p = 50.0 + (p - 50.0) * scale * gscale
-        lo = float(ac.get("min", 0.0))
-        hi = float(ac.get("max", 100.0))
+        p = clamp(50.0 + (p - 50.0) * scale * gscale, 0.0, 100.0)
+        if str(self._cfg.get("limit_mode", "map")) == "map":
+            # 机械纪元风格区间映射：把 [0, 100] 完整等比映射到安全限位 [lo, hi]，保留全部波峰波谷层次
+            return clamp(lo + (hi - lo) * (p / 100.0), lo, hi)
         return clamp(p, lo, hi)
 
     def set_axes(
@@ -1170,8 +1302,8 @@ class OsrManager:
     ) -> dict:
         """设置目标 6 轴百分比（0..100），由后台驱动线程按限速与周期平滑下发。"""
         with self._lock:
-            if self._link is None or not self._link.is_open:
-                return {"ok": False, "connected": False, "error": "设备未连接"}
+            if not self._check_link_alive_locked():
+                return {"ok": False, "connected": False, "error": self._last_error or "设备未连接"}
             self._pattern = None
             self._mode = "tracking"
             self._source = source
@@ -1184,14 +1316,19 @@ class OsrManager:
                     except (TypeError, ValueError):
                         pass
             if immediate:
-                ms = int(interval_ms if interval_ms is not None else max(35, int(self._cfg.get("interval_ms", 15)) + 5))
+                base_ms = int(interval_ms if interval_ms is not None else max(35, int(self._cfg.get("interval_ms", 15)) + 5))
                 out = {}
+                safe_ms = base_ms
                 for a in SR6_AXES:
                     val = self._transform_axis(a, self._target[a])
+                    cap = self._axis_max_pos_per_sec(a)
+                    if cap < 1e8:
+                        need_ms = int(math.ceil(abs(val - self._current[a]) / max(cap, 10.0) * 1000.0))
+                        safe_ms = max(safe_ms, min(2000, need_ms))
                     self._current[a] = val
                     self._last_sent_vals[a] = val
                     out[a] = val
-                self._emit_locked(build_frame(out, ms, SR6_AXES, bool(self._cfg.get("legacy"))))
+                self._emit_locked(build_frame(out, safe_ms, SR6_AXES, bool(self._cfg.get("legacy"))))
                 self._last_full_at = time.monotonic()
             return {"ok": True, "connected": True}
 
@@ -1200,9 +1337,10 @@ class OsrManager:
         if not cmd:
             return {"ok": False, "error": "指令不能为空"}
         with self._lock:
-            if self._link is None or not self._link.is_open:
-                return {"ok": False, "error": "设备未连接"}
+            if not self._check_link_alive_locked():
+                return {"ok": False, "error": self._last_error or "设备未连接"}
             try:
+                assert self._link is not None
                 self._link.send(cmd)
                 self._sent_frames += 1
                 self._last_cmd = cmd
@@ -1214,6 +1352,7 @@ class OsrManager:
             except Exception as exc:
                 self._last_error = str(exc)
                 self._log(f"发送失败：{exc}")
+                self._check_link_alive_locked()
                 return {"ok": False, "error": str(exc)}
 
     def hold(self) -> dict:
@@ -1222,7 +1361,7 @@ class OsrManager:
             self._pattern = None
             self._mode = "idle"
             self._source = ""
-            if self._link is not None and self._link.is_open:
+            if self._check_link_alive_locked():
                 cmd = build_frame(self._current, 35, SR6_AXES, bool(self._cfg.get("legacy")))
                 self._emit_locked(cmd)
             return self.status()
@@ -1233,8 +1372,9 @@ class OsrManager:
             self._pattern = None
             self._mode = "idle"
             self._source = ""
-            if self._link is not None and self._link.is_open:
+            if self._check_link_alive_locked():
                 try:
+                    assert self._link is not None
                     self._link.send("DSTOP")
                     self._log("TX: DSTOP (急停)")
                 except Exception as exc:
@@ -1244,20 +1384,25 @@ class OsrManager:
             return self.status()
 
     def center(self, duration_ms: int = 600) -> dict:
-        """平滑归中（全轴回到 50% 中位）。"""
+        """平滑归中（全轴回到各自限位区间内的中位，遵守限位与限速）。"""
         with self._lock:
             self._pattern = None
             self._mode = "idle"
             self._source = "center"
+            safe_ms = int(clamp(duration_ms, 100, 3000))
             for a in SR6_AXES:
                 self._target[a] = 50.0
-                self._current[a] = 50.0
-                self._last_sent_vals[a] = 50.0
-            if self._link is not None and self._link.is_open:
-                ms = int(clamp(duration_ms, 100, 3000))
-                cmd = build_frame(self._current, ms, SR6_AXES, bool(self._cfg.get("legacy")))
+                mid_val = self._transform_axis(a, 50.0)
+                cap = self._axis_max_pos_per_sec(a)
+                if cap < 1e8:
+                    need_ms = int(math.ceil(abs(mid_val - self._current[a]) / max(cap, 10.0) * 1000.0))
+                    safe_ms = max(safe_ms, min(3000, need_ms))
+                self._current[a] = mid_val
+                self._last_sent_vals[a] = mid_val
+            if self._check_link_alive_locked():
+                cmd = build_frame(self._current, safe_ms, SR6_AXES, bool(self._cfg.get("legacy")))
                 self._emit_locked(cmd)
-                self._log(f"平滑归中 ({ms}ms)")
+                self._log(f"平滑归中 ({safe_ms}ms)")
             return self.status()
 
     def start_pattern(
@@ -1271,8 +1416,8 @@ class OsrManager:
     ) -> dict:
         """启动内置平滑测试动作（sine 正弦 / stroke 往返 / circle 环绕）。"""
         with self._lock:
-            if self._link is None or not self._link.is_open:
-                return {"ok": False, "error": "设备未连接"}
+            if not self._check_link_alive_locked():
+                return {"ok": False, "error": self._last_error or "设备未连接"}
             ax = str(axis or "L0").upper()
             if ax not in SR6_AXES:
                 ax = "L0"
@@ -1325,7 +1470,7 @@ class OsrManager:
                     interval_ms = max(20, interval_ms)
                 dt = interval_ms / 1000.0
 
-                if self._link is not None and self._link.is_open:
+                if self._check_link_alive_locked():
                     if self._mode == "pattern" and self._pattern is not None:
                         p = self._pattern
                         if t0 >= p["end"]:
@@ -1367,8 +1512,6 @@ class OsrManager:
             self._stop_worker.wait(sleep_s)
 
     def _step_and_send_locked(self, now: float, dt: float, interval_ms: int) -> None:
-        rate_limit = bool(self._cfg.get("rate_limit", False))
-        max_delta = float(self._cfg.get("max_strokes_per_sec", 4.0)) * 200.0 * dt if rate_limit else 999.0
         legacy = bool(self._cfg.get("legacy", False))
         full_refresh = (now - self._last_full_at) >= 0.25
 
@@ -1377,7 +1520,9 @@ class OsrManager:
             desired = self._transform_axis(a, self._target[a])
             cur = self._current[a]
             diff = desired - cur
-            if rate_limit and abs(diff) > max_delta:
+            cap = self._axis_max_pos_per_sec(a)
+            max_delta = cap * dt if cap < 1e8 else 999.0
+            if abs(diff) > max_delta:
                 nxt = cur + (max_delta if diff > 0 else -max_delta)
             else:
                 nxt = desired

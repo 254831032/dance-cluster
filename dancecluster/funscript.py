@@ -20,21 +20,26 @@ from pathlib import Path
 
 EXT = ".funscript"
 
-# 键名 → 标准轴 映射表（尽量全，兼容多种工具/格式）
-# 键名/自然轴名 -> 标准轴（对照六轴映射：L0=上下 L1=左右 L2=前后 R0=扭转 R1=俯仰 R2=侧倾）
+# 键名/自然轴名 -> 标准 TCode v0.3 六轴映射（与 osr.py / funscript_tool.html / Funscript 1.1 标准完全一致）：
+#   L0 = 上下 (stroke / heave / main)
+#   L1 = 前后 (surge)
+#   L2 = 左右 (sway)
+#   R0 = 扭转 (twist / yaw)
+#   R1 = 侧倾 (roll)
+#   R2 = 俯仰 (pitch)
 AXIS_ALIASES = {
     # 主轴 / 上下（stroke、heave、main）
     "actions": "L0", "l0": "L0", "stroke": "L0", "main": "L0", "heave": "L0",
-    # 左右（sway）
-    "l1": "L1", "sway": "L1",
     # 前后（surge）
-    "l2": "L2", "surge": "L2",
+    "l1": "L1", "surge": "L1",
+    # 左右（sway）
+    "l2": "L2", "sway": "L2",
     # 扭转（twist / yaw）
     "r0": "R0", "twist": "R0", "yaw": "R0",
-    # 俯仰（pitch）
-    "r1": "R1", "pitch": "R1",
     # 侧倾（roll）
-    "r2": "R2", "roll": "R2",
+    "r1": "R1", "roll": "R1",
+    # 俯仰（pitch）
+    "r2": "R2", "pitch": "R2",
     "v0": "V0", "v1": "V1",
 }
 
@@ -103,34 +108,68 @@ def _norm_action(a) -> list[int] | None:
         return None
 
 
+def _iter_embedded_axes(data: dict) -> list[tuple[str, list]]:
+    """统一提取单文件 JSON 内的全部轴轨道（兼容 Funscript 1.1 axes 数组、actions_* 键及嵌套字典）。"""
+    found: list[tuple[str, list]] = []
+    if not isinstance(data, dict):
+        return found
+
+    # 1) 顶层动作数组（如 actions、actions_pitch、L0、pitch 等）
+    for key, val in data.items():
+        if key in ("metadata", "axes", "chapters", "bookmarks"):
+            continue
+        if _is_action_list(val):
+            ax = _axis_name(key).upper()
+            if ax:
+                found.append((ax, val))
+
+    # 2) Funscript 1.1 标准内嵌多轴：{"axes": [{"id": "L1", "actions": [...]}, ...]}
+    raw_axes = data.get("axes")
+    if isinstance(raw_axes, list):
+        for item in raw_axes:
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("id") or item.get("axis") or item.get("name")
+            acts = item.get("actions")
+            if raw_id and _is_action_list(acts):
+                ax = _axis_name(str(raw_id)).upper()
+                if ax:
+                    found.append((ax, acts))
+    elif isinstance(raw_axes, dict):
+        # 兼容 {"axes": {"L1": [...], "R2": {"actions": [...]}}}
+        for raw_id, item in raw_axes.items():
+            acts = item.get("actions") if isinstance(item, dict) else item
+            if _is_action_list(acts):
+                ax = _axis_name(str(raw_id)).upper()
+                if ax:
+                    found.append((ax, acts))
+    return found
+
+
 def detect_axes(data) -> list[str]:
-    """从解析后的 JSON 判断里面有哪些轴（按内容，兼容多种格式）。"""
+    """从解析后的 JSON 判断里面有哪些轴（按内容，兼容多文件与单文件内嵌多轴）。"""
     axes: list[str] = []
     if isinstance(data, list):
         # 情况 F：顶层就是动作数组，每个动作带 axis
         for a in data:
             if isinstance(a, dict) and a.get("axis"):
-                ax = _axis_name(str(a["axis"]))
+                ax = _axis_name(str(a["axis"])).upper()
                 if ax and ax not in axes:
                     axes.append(ax)
         return axes
     if not isinstance(data, dict):
         return []
 
-    for key, val in data.items():
-        if key == "metadata":
-            continue
-        if _is_action_list(val):
-            ax = _axis_name(key)
-            if ax and ax not in axes:
-                axes.append(ax)
+    for ax, _ in _iter_embedded_axes(data):
+        if ax not in axes:
+            axes.append(ax)
 
     # metadata.axes 做补充（仅在没有实际数组时兜底）
     if not axes:
         meta = data.get("metadata")
         if isinstance(meta, dict) and isinstance(meta.get("axes"), list):
             for a in meta["axes"]:
-                ax = str(a).upper()
+                ax = _axis_name(str(a)).upper()
                 if ax and ax not in axes:
                     axes.append(ax)
     return axes
@@ -138,11 +177,12 @@ def detect_axes(data) -> list[str]:
 
 def _extract_actions(data, axis: str | None = None) -> list[list[int]]:
     """从 data 里取某个轴的动作列表（axis=None 取第一个动作轨道）。"""
+    target = axis.upper() if axis else None
     if isinstance(data, list):
         out = []
         for a in data:
-            ax = str(a.get("axis", "")).upper() if isinstance(a, dict) else ""
-            if axis is None or ax == axis:
+            ax = _axis_name(str(a.get("axis", ""))).upper() if isinstance(a, dict) else ""
+            if target is None or ax == target:
                 n = _norm_action(a)
                 if n:
                     out.append(n)
@@ -151,12 +191,10 @@ def _extract_actions(data, axis: str | None = None) -> list[list[int]]:
         return []
 
     chosen = None
-    for key, val in data.items():
-        if _is_action_list(val):
-            mapped = _axis_name(key).upper()
-            if axis is None or mapped == axis:
-                chosen = val
-                break
+    for ax, val in _iter_embedded_axes(data):
+        if target is None or ax == target:
+            chosen = val
+            break
     if chosen is None:
         return []
     out = []
@@ -164,6 +202,16 @@ def _extract_actions(data, axis: str | None = None) -> list[list[int]]:
         n = _norm_action(a)
         if n:
             out.append(n)
+    # 保证按时间戳升序并去除完全重复的时间戳（保留后者）
+    if len(out) >= 2 and any(out[i][0] <= out[i - 1][0] for i in range(1, len(out))):
+        out.sort(key=lambda x: x[0])
+        dedup: list[list[int]] = []
+        for pt in out:
+            if dedup and dedup[-1][0] == pt[0]:
+                dedup[-1] = pt
+            else:
+                dedup.append(pt)
+        out = dedup
     return out
 
 
@@ -215,7 +263,7 @@ def parse_tracks(path: str | Path) -> dict[str, list[list[int]]]:
     """解析文件，返回 {axis: [actions]} 全部轴轨道。"""
     path = Path(path)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except Exception:
         return {}
     tracks: dict[str, list[list[int]]] = {}
@@ -224,6 +272,66 @@ def parse_tracks(path: str | Path) -> dict[str, list[list[int]]]:
         if acts:
             tracks[ax] = acts
     return tracks
+
+
+def load_video_tracks(video_path: str | Path) -> dict:
+    """统一加载某视频关联的全部轴轨道（兼容多文件独立轴、单文件内嵌 axes、以及两者并存）。
+
+    去重优先级：若某标准轴同时存在于独立文件（如 xxx.pitch.funscript）与主文件内嵌 axes 中，
+    优先采用独立文件（便于用户在编辑器中单轴修改覆盖），未覆盖的轴由主文件内嵌轨道补齐。
+    返回：
+      {
+        "mode": "none" | "single" | "multifile" | "embedded" | "hybrid",
+        "files": [str, ...],
+        "tracks": {"L0": [[at, pos], ...], "L1": ..., ...},
+      }
+    """
+    files = find_for(video_path)
+    if not files:
+        return {"mode": "none", "files": [], "tracks": {}}
+
+    tracks: dict[str, list[list[int]]] = {}
+    has_sidecar = False
+    has_embedded_extra = False
+
+    # 先读主文件（含可能的单文件内嵌多轴）
+    for axis_from_name, p in files:
+        if axis_from_name == "main":
+            tmap = parse_tracks(p)
+            if any(k != "L0" for k in tmap):
+                has_embedded_extra = True
+            tracks.update(tmap)
+
+    # 再读独立轴文件（覆盖主文件同轴内嵌数据，避免双份重复）
+    for axis_from_name, p in files:
+        if axis_from_name and axis_from_name != "main":
+            tmap = parse_tracks(p)
+            acts = tmap.get("L0") or (next(iter(tmap.values())) if tmap else None)
+            if acts:
+                has_sidecar = True
+                std_ax = _axis_name(axis_from_name).upper()
+                tracks[std_ax] = acts
+
+    if not tracks:
+        return {"mode": "none", "files": [str(p) for _, p in files], "tracks": {}}
+
+    if has_sidecar and has_embedded_extra:
+        mode = "hybrid"
+    elif has_sidecar:
+        mode = "multifile"
+    elif has_embedded_extra:
+        mode = "embedded"
+    else:
+        mode = "single"
+
+    # 按标准六轴顺序排列
+    order = {"L0": 0, "L1": 1, "L2": 2, "R0": 3, "R1": 4, "R2": 5}
+    ordered = dict(sorted(tracks.items(), key=lambda kv: (order.get(kv[0], 99), kv[0])))
+    return {
+        "mode": mode,
+        "files": [str(p) for _, p in files],
+        "tracks": ordered,
+    }
 
 
 def scan(video_path: str | Path) -> dict:

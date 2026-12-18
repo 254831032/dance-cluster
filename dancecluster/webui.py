@@ -27,7 +27,7 @@ from pathlib import Path
 
 from flask import Flask, Response, jsonify, request, send_file
 
-from . import config, db, ffmpeg, flow, funscript, osr, pipeline, pose, scripts, task_manager
+from . import config, db, ffmpeg, flow, funscript, osr, pipeline, pose, scriptgen, scripts, task_manager
 from .config import AppConfig
 from .db import Store, _now
 
@@ -527,11 +527,168 @@ def _run_dance_task(ctx: task_manager.TaskContext, payload: dict) -> None:
     })
 
 
+def _parse_bake_params(body: dict | None) -> scriptgen.BakeParams:
+    b = body or {}
+    preset = str(b.get("preset") or "dance").strip().lower()
+    overrides: dict = {}
+    if isinstance(b.get("axes"), list) and b["axes"]:
+        overrides["axes"] = [str(x).upper() for x in b["axes"] if str(x).upper() in scriptgen.STD_AXES]
+    for fkey in ("sensitivity", "secondary_gain", "low_hz", "high_hz", "beat_snap", "min_prominence", "dp_epsilon", "max_speed", "tcn_blend"):
+        if b.get(fkey) is not None:
+            try:
+                overrides[fkey] = float(b[fkey])
+            except (TypeError, ValueError):
+                pass
+    for ikey in ("beat_window_ms", "min_dt_ms"):
+        if b.get(ikey) is not None:
+            try:
+                overrides[ikey] = int(b[ikey])
+            except (TypeError, ValueError):
+                pass
+    if b.get("invert_l0") is not None:
+        overrides["invert_l0"] = bool(b["invert_l0"])
+    if b.get("use_tcn") is not None:
+        overrides["use_tcn"] = bool(b["use_tcn"])
+    if isinstance(b.get("axis_gains"), dict):
+        ag = {}
+        for k, v in b["axis_gains"].items():
+            ku = str(k).upper()
+            if ku in scriptgen.STD_AXES:
+                try:
+                    ag[ku] = max(0.0, min(2.0, float(v)))
+                except (TypeError, ValueError):
+                    pass
+        if ag:
+            overrides["axis_gains"] = ag
+    return scriptgen.BakeParams.from_preset(preset, **overrides)
+
+
+def _run_scriptgen_task(ctx: task_manager.TaskContext, payload: dict) -> None:
+    cd = _current_cache_dir()
+    if not cd:
+        raise RuntimeError("尚未设置缓存目录")
+    ids = [int(x) for x in (payload.get("ids") or [])]
+    if not ids and payload.get("video_id") is not None:
+        ids = [int(payload["video_id"])]
+    if not ids:
+        raise RuntimeError("缺少目标视频 ID")
+
+    params = _parse_bake_params(payload.get("params") or payload)
+    quality = str(payload.get("quality") or "fast").strip().lower()
+    force_recompute = bool(payload.get("force_recompute", False))
+    writeback = bool(payload.get("writeback", False))
+    skip_existing = bool(payload.get("skip_existing", False))
+    analysis_fps = float(payload.get("analysis_fps") or 30.0)
+
+    total = len(ids)
+    done_cnt = 0
+    skip_cnt = 0
+    err_cnt = 0
+    video_items: list[dict] = []
+
+    for idx, vid in enumerate(ids, 1):
+        ctx.check_cancel()
+        row = _get_row(vid)
+        if row is None:
+            err_cnt += 1
+            video_items.append({"id": vid, "name": f"#{vid}", "status": "error", "error": "视频不存在"})
+            continue
+
+        vname = row["name"]
+        vpath = row["path"]
+        vcache = row["cache_dir"]
+        if skip_existing and int(row.get("funscript_count") or 0) > 0:
+            skip_cnt += 1
+            ctx.log(f"[{idx}/{total}] 跳过已有脚本：{vname}")
+            video_items.append({"id": vid, "name": vname, "status": "skipped"})
+            continue
+
+        try:
+            ctx.log(f"[{idx}/{total}] 开始生成多轴脚本：{vname}（模式={params.preset}，画质={quality}）")
+            res = scriptgen.generate_for_video(
+                vpath,
+                cache_dir=vcache,
+                params=params,
+                analysis_fps=analysis_fps,
+                quality=quality,
+                force_recompute=force_recompute,
+                ctx=ctx if total == 1 else None,
+            )
+            axes_summary = {ax: len(acts) for ax, acts in res["tracks"].items() if acts}
+            if writeback:
+                files = scriptgen.tracks_to_funscript_files(Path(vpath).stem, res["tracks"])
+                if not files:
+                    raise RuntimeError("未生成有效动作点")
+                scripts.writeback(
+                    cd, vid, vpath, files,
+                    note=f"AI 多轴生成 ({params.preset}/{quality})",
+                )
+                _sync_video_funscript_db(vid, vpath)
+            done_cnt += 1
+            ctx.log(
+                f"[{idx}/{total}] 完成：{vname}（{len(axes_summary)} 轴，{res['num_shots']} 镜头，"
+                f"BPM={res['tempo_bpm']:.1f}，耗时 {res['elapsed_sec']:.1f}s）"
+            )
+            video_items.append({
+                "id": vid,
+                "name": vname,
+                "status": "ok",
+                "axes": axes_summary,
+                "num_shots": res["num_shots"],
+                "tempo_bpm": res["tempo_bpm"],
+                "elapsed_sec": res["elapsed_sec"],
+            })
+        except task_manager.TaskCancelled:
+            raise
+        except Exception as exc:
+            err_cnt += 1
+            ctx.log(f"[{idx}/{total}] 失败：{vname} — {exc}")
+            video_items.append({"id": vid, "name": vname, "status": "error", "error": str(exc)})
+
+        if total > 1:
+            ctx.progress(idx, total, f"批量生成脚本 [{idx}/{total}] {vname}", "extracting")
+
+    ctx.set_phase("finalizing", "整理生成结果…")
+    ctx.set_detail({
+        "summary": {"total": total, "done": done_cnt, "skipped": skip_cnt, "error": err_cnt, "pending": 0},
+        "videos": video_items,
+    })
+
+
+def _run_pelvis_task(ctx: task_manager.TaskContext, payload: dict) -> None:
+    cd = _current_cache_dir()
+    if not cd:
+        raise RuntimeError("尚未设置缓存目录")
+    vid = int(payload["video_id"])
+    row = _get_row(vid)
+    if row is None:
+        raise RuntimeError("视频不存在")
+    force = bool(payload.get("force_recompute", False))
+    mp_stride = int(payload.get("mp_stride") or 2)
+    data = scriptgen.pelvis_tracker.extract_pelvis_signals(
+        row["path"],
+        cache_dir=row["cache_dir"],
+        analysis_fps=30.0,
+        mp_stride=mp_stride,
+        force_recompute=force,
+        ctx=ctx,
+    )
+    ctx.set_phase("finalizing", "完成骨盆随动信号落盘")
+    n_frames = int(len(data["frame_times_ms"]))
+    n_shots = int(len(data["shot_bounds"]))
+    ctx.set_detail({
+        "summary": {"total": 1, "done": 1, "error": 0, "pending": 0},
+        "videos": [{"id": vid, "name": row["name"], "status": "ok", "frames": n_frames, "num_shots": n_shots}],
+    })
+
+
 _task_mgr = task_manager.TaskManager(
     store_factory=_store,
     runners={
         "music": _run_music_task,
         "dance": _run_dance_task,
+        "scriptgen": _run_scriptgen_task,
+        "pelvis": _run_pelvis_task,
     },
 )
 
@@ -887,34 +1044,40 @@ def funscript_detail(video_id):
             continue
     files_sig = tuple(sig_items)
 
-    axes = []
+    axes_by_key: dict[str, dict] = {}
+    # 先加载主文件（含单文件内嵌多轴），再用独立轴文件覆盖同轴，避免混合形态下同轴重复
     for axis, path in files:
-        tracks = funscript.parse_tracks(path)
-        if axis and axis != "main":
-            acts = tracks.get("L0")
-            if acts is None and tracks:
-                acts = next(iter(tracks.values()))
-            if acts:
-                st = funscript._stats(acts)
-                axes.append({
-                    "axis": funscript._axis_name(axis),
-                    "path": str(path),
-                    "count": st["count"],
-                    "duration_ms": st["duration_ms"],
-                    "speed": st["speed"],
-                    "actions": acts,
-                })
-        else:
+        if axis == "main":
+            tracks = funscript.parse_tracks(path)
             for ax, acts in tracks.items():
                 st = funscript._stats(acts)
-                axes.append({
+                axes_by_key[ax] = {
                     "axis": ax,
                     "path": str(path),
                     "count": st["count"],
                     "duration_ms": st["duration_ms"],
                     "speed": st["speed"],
                     "actions": acts,
-                })
+                }
+    for axis, path in files:
+        if axis and axis != "main":
+            tracks = funscript.parse_tracks(path)
+            acts = tracks.get("L0")
+            if acts is None and tracks:
+                acts = next(iter(tracks.values()))
+            if acts:
+                st = funscript._stats(acts)
+                std_ax = funscript._axis_name(axis).upper()
+                axes_by_key[std_ax] = {
+                    "axis": std_ax,
+                    "path": str(path),
+                    "count": st["count"],
+                    "duration_ms": st["duration_ms"],
+                    "speed": st["speed"],
+                    "actions": acts,
+                }
+    ax_order = {"L0": 0, "L1": 1, "L2": 2, "R0": 3, "R1": 4, "R2": 5}
+    axes = [v for _, v in sorted(axes_by_key.items(), key=lambda kv: (ax_order.get(kv[0], 99), kv[0]))]
     payload = {"ok": True, "count": len(axes), "axes": axes}
     with _FUNSCRIPT_CACHE_LOCK:
         _FUNSCRIPT_CACHE.pop(vid_int, None)
@@ -1935,6 +2098,254 @@ def funscript_history(video_id):
     })
 
 
+# ---------- AI 视频多轴脚本生成（CUDA + 毫秒级重烘焙） ----------
+@app.get("/api/scriptgen/status")
+def scriptgen_status():
+    """查询 CUDA/ONNX 硬件就绪状态与单视频信号缓存状态。"""
+    hw = scriptgen.hardware_status()
+    vid = request.args.get("video_id", type=int)
+    cache_info = {"has_cache": False, "has_3d": False}
+    if vid is not None:
+        row = _get_row(vid)
+        if row is not None and scriptgen.has_valid_cache(row["cache_dir"], row["path"]):
+            cache_info["has_cache"] = True
+            try:
+                import numpy as np
+                sigs = scriptgen.baker.load_cached_signals(scriptgen.signals_cache_path(row["cache_dir"]))
+                cache_info["has_3d"] = float(np.max(sigs.get("pose3d_conf", np.zeros(1)))) > 0.05
+                cache_info["tempo_bpm"] = float(np.atleast_1d(sigs.get("tempo_bpm", 0))[0])
+                cache_info["num_shots"] = int(len(sigs.get("shot_bounds", [])))
+            except Exception:
+                pass
+    return jsonify({"ok": True, "hardware": hw, **cache_info})
+
+
+@app.post("/api/scriptgen/analyze/<int:video_id>")
+def scriptgen_analyze(video_id):
+    """分析单视频并生成多轴脚本：命中信号缓存时秒回，否则投递后台任务队列。"""
+    cd = _current_cache_dir()
+    if not cd:
+        return jsonify({"ok": False, "error": "尚未设置缓存目录"}), 400
+    row = _get_row(video_id)
+    if row is None:
+        return jsonify({"ok": False, "error": "视频不存在"}), 404
+    body = request.get_json(force=True, silent=True) or {}
+    params = _parse_bake_params(body)
+    quality = str(body.get("quality") or "fast").strip().lower()
+    use_3d = quality in ("accurate", "3d", "high")
+    force_recompute = bool(body.get("force_recompute", False))
+
+    if not force_recompute and scriptgen.has_valid_cache(row["cache_dir"], row["path"]):
+        try:
+            import numpy as np
+            sigs = scriptgen.baker.load_cached_signals(scriptgen.signals_cache_path(row["cache_dir"]))
+            has_3d = float(np.max(sigs.get("pose3d_conf", np.zeros(1)))) > 0.05
+            if (not use_3d) or has_3d:
+                t0 = time.perf_counter()
+                tracks = scriptgen.bake_signals(sigs, params=params)
+                bake_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                files = scriptgen.tracks_to_funscript_files(Path(row["path"]).stem, tracks)
+                return jsonify({
+                    "ok": True,
+                    "cached": True,
+                    "video_id": int(video_id),
+                    "files": files,
+                    "tracks": tracks,
+                    "bake_ms": bake_ms,
+                    "shot_cuts_ms": [int(x) for x in np.asarray(sigs.get("shot_cuts_ms", [])).tolist()],
+                    "num_shots": int(len(sigs.get("shot_bounds", []))),
+                    "tempo_bpm": float(np.atleast_1d(sigs.get("tempo_bpm", 0))[0]),
+                })
+        except Exception:
+            pass
+
+    payload = {
+        "video_id": int(video_id),
+        "ids": [int(video_id)],
+        "quality": quality,
+        "force_recompute": force_recompute,
+        "writeback": bool(body.get("writeback", False)),
+        "params": body,
+    }
+    tid, err = submit_task("scriptgen", payload, title=f"生成脚本 · {row['name']}")
+    if err:
+        return jsonify({"ok": False, "error": err}), 409
+    return jsonify({"ok": True, "cached": False, "task_id": tid})
+
+
+@app.post("/api/scriptgen/bake/<int:video_id>")
+def scriptgen_bake(video_id):
+    """基于已落盘的 scriptgen_signals.npz 信号缓存进行毫秒级重烘焙。"""
+    row = _get_row(video_id)
+    if row is None:
+        return jsonify({"ok": False, "error": "视频不存在"}), 404
+    cp = scriptgen.signals_cache_path(row["cache_dir"])
+    if not cp.is_file():
+        return jsonify({"ok": False, "error": "该视频尚未提取运动信号缓存，请先点击「分析视频并生成」"}), 404
+    body = request.get_json(force=True, silent=True) or {}
+    params = _parse_bake_params(body)
+    try:
+        import numpy as np
+        t0 = time.perf_counter()
+        sigs = scriptgen.baker.load_cached_signals(cp)
+        tracks = scriptgen.bake_signals(sigs, params=params)
+        bake_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        files = scriptgen.tracks_to_funscript_files(Path(row["path"]).stem, tracks)
+        return jsonify({
+            "ok": True,
+            "video_id": int(video_id),
+            "files": files,
+            "tracks": tracks,
+            "bake_ms": bake_ms,
+            "shot_cuts_ms": [int(x) for x in np.asarray(sigs.get("shot_cuts_ms", [])).tolist()],
+            "num_shots": int(len(sigs.get("shot_bounds", []))),
+            "tempo_bpm": float(np.atleast_1d(sigs.get("tempo_bpm", 0))[0]),
+        })
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"重烘焙失败：{exc}"}), 500
+
+
+@app.post("/api/scriptgen/batch")
+def scriptgen_batch():
+    """批量提交多个视频的 AI 多轴脚本生成任务（自动安全备份原脚本并写回）。"""
+    cd = _current_cache_dir()
+    if not cd:
+        return jsonify({"ok": False, "error": "尚未设置缓存目录"}), 400
+    body = request.get_json(force=True, silent=True) or {}
+    ids = [int(x) for x in (body.get("ids") or [])]
+    if not ids:
+        return jsonify({"ok": False, "error": "请先勾选至少一个视频"}), 400
+    preset = str(body.get("preset") or "dance").strip().lower()
+    quality = str(body.get("quality") or "fast").strip().lower()
+    payload = {
+        "ids": ids,
+        "quality": quality,
+        "writeback": True,
+        "skip_existing": bool(body.get("skip_existing", True)),
+        "force_recompute": bool(body.get("force_recompute", False)),
+        "params": body,
+    }
+    tid, err = submit_task("scriptgen", payload, title=f"批量生成脚本（{len(ids)} 个 · {preset}）")
+    if err:
+        return jsonify({"ok": False, "error": err}), 409
+    return jsonify({"ok": True, "task_id": tid, "count": len(ids)})
+
+
+# ---------- 独立菜单：骨盆随动（SR6 + PELVIS 混合引擎） ----------
+@app.get("/api/pelvis/status/<int:video_id>")
+def pelvis_status(video_id):
+    row = _get_row(video_id)
+    if row is None:
+        return jsonify({"ok": False, "error": "视频不存在"}), 404
+    cached = scriptgen.pelvis_tracker.has_valid_pelvis_cache(row["cache_dir"], row["path"])
+    return jsonify({
+        "ok": True,
+        "video_id": int(video_id),
+        "video_name": row["name"],
+        "has_cache": cached,
+    })
+
+
+@app.post("/api/pelvis/analyze/<int:video_id>")
+def pelvis_analyze(video_id):
+    """提取骨盆随动多源信号：命中缓存秒级解算返回，否则投递后台任务队列。"""
+    cd = _current_cache_dir()
+    if not cd:
+        return jsonify({"ok": False, "error": "尚未设置缓存目录"}), 400
+    row = _get_row(video_id)
+    if row is None:
+        return jsonify({"ok": False, "error": "视频不存在"}), 404
+    body = request.get_json(force=True, silent=True) or {}
+    force = bool(body.get("force_recompute", False))
+    params = scriptgen.pelvis_tracker.PelvisSolveParams.from_dict(body)
+
+    if not force and scriptgen.pelvis_tracker.has_valid_pelvis_cache(row["cache_dir"], row["path"]):
+        try:
+            cp = scriptgen.pelvis_tracker.pelvis_cache_path(row["cache_dir"])
+            data = scriptgen.pelvis_tracker.load_pelvis_cache(cp)
+            solved = scriptgen.pelvis_tracker.solve_pelvis_6dof(data, params=params)
+            counts = {ax: len(acts) for ax, acts in solved["tracks"].items()}
+            return jsonify({
+                "ok": True,
+                "cached": True,
+                "video_id": int(video_id),
+                "video_name": row["name"],
+                "bake_ms": solved["bake_ms"],
+                "tracks_count": counts,
+                "preview": solved["preview"],
+            })
+        except Exception:
+            pass
+
+    payload = {
+        "video_id": int(video_id),
+        "force_recompute": force,
+        "mp_stride": int(body.get("mp_stride") or 2),
+    }
+    tid, err = submit_task("pelvis", payload, title=f"骨盆随动提取 · {row['name']}")
+    if err:
+        return jsonify({"ok": False, "error": err}), 409
+    return jsonify({"ok": True, "cached": False, "task_id": tid})
+
+
+@app.post("/api/pelvis/solve/<int:video_id>")
+def pelvis_solve(video_id):
+    """基于已落盘的 pelvis_follow.npz 毫秒级重解算六轴随动轨迹。"""
+    row = _get_row(video_id)
+    if row is None:
+        return jsonify({"ok": False, "error": "视频不存在"}), 404
+    cp = scriptgen.pelvis_tracker.pelvis_cache_path(row["cache_dir"])
+    if not cp.is_file():
+        return jsonify({"ok": False, "error": "该视频尚未提取骨盆随动数据，请先点击「开始骨盆追踪提取」"}), 404
+    body = request.get_json(force=True, silent=True) or {}
+    params = scriptgen.pelvis_tracker.PelvisSolveParams.from_dict(body)
+    try:
+        data = scriptgen.pelvis_tracker.load_pelvis_cache(cp)
+        solved = scriptgen.pelvis_tracker.solve_pelvis_6dof(data, params=params)
+        counts = {ax: len(acts) for ax, acts in solved["tracks"].items()}
+        return jsonify({
+            "ok": True,
+            "video_id": int(video_id),
+            "bake_ms": solved["bake_ms"],
+            "tracks_count": counts,
+            "preview": solved["preview"],
+        })
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"骨盆解算失败：{exc}"}), 500
+
+
+@app.post("/api/pelvis/writeback/<int:video_id>")
+def pelvis_writeback(video_id):
+    """将骨盆随动解算生成的 6 轴 Funscript 安全写回原视频目录（自动备份旧脚本）。"""
+    cd = _current_cache_dir()
+    if not cd:
+        return jsonify({"ok": False, "error": "尚未设置缓存目录"}), 400
+    row = _get_row(video_id)
+    if row is None:
+        return jsonify({"ok": False, "error": "视频不存在"}), 404
+    cp = scriptgen.pelvis_tracker.pelvis_cache_path(row["cache_dir"])
+    if not cp.is_file():
+        return jsonify({"ok": False, "error": "尚未提取骨盆随动数据"}), 404
+    body = request.get_json(force=True, silent=True) or {}
+    params = scriptgen.pelvis_tracker.PelvisSolveParams.from_dict(body)
+    try:
+        data = scriptgen.pelvis_tracker.load_pelvis_cache(cp)
+        solved = scriptgen.pelvis_tracker.solve_pelvis_6dof(data, params=params)
+        files = scriptgen.tracks_to_funscript_files(Path(row["path"]).stem, solved["tracks"])
+        if not files:
+            return jsonify({"ok": False, "error": "未生成有效动作轨"}), 400
+        res = scripts.writeback(cd, video_id, row["path"], files, note="骨盆随动 (SR6+PELVIS)")
+        info = _sync_video_funscript_db(video_id, row["path"])
+        return jsonify({
+            "ok": True,
+            **res,
+            "funscript_count": info["count"],
+            "funscript_axes": info["axes"],
+        })
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"写回失败：{exc}"}), 500
+
+
 @app.post("/api/funscript/<int:video_id>/rollback")
 def funscript_rollback(video_id):
     """将视频脚本回滚到指定历史版本（或 __source__ 原始源脚本备份）。"""
@@ -2537,7 +2948,13 @@ INDEX_HTML = r"""<!doctype html>
   .osr-axis-row input[type=range] { width:100%; accent-color:var(--accent); }
   .osr-axis-table { width:100%; border-collapse:collapse; font-size:12px; margin-top:8px; }
   .osr-axis-table th, .osr-axis-table td { padding:5px 6px; border-bottom:1px solid var(--line); }
-  .osr-axis-table input[type=number] { width:62px; background:#0c0f15; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:3px 6px; font-size:12px; }
+  .osr-axis-table input[type=number] { width:56px; background:#0c0f15; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:3px 5px; font-size:12px; }
+  .osr-range-cell { display:flex; align-items:center; gap:4px; }
+  .osr-range-bar { position:relative; width:54px; height:6px; border-radius:999px; background:#1c2330; overflow:hidden; flex:0 0 54px; }
+  .osr-range-fill { position:absolute; top:0; bottom:0; background:linear-gradient(90deg, #4bd08a, #5b8cff); border-radius:999px; }
+  .osr-preset-row { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:10px; }
+  .osr-safety-pill { font-size:11px; padding:2px 8px; border-radius:999px; border:1px solid rgba(75,208,138,.45); background:rgba(75,208,138,.1); color:var(--ok); }
+  .osr-safety-pill.warn { border-color:rgba(240,180,41,.5); background:rgba(240,180,41,.12); color:var(--warn); }
   .osr-log-box { background:#0a0d12; border:1px solid var(--line); border-radius:8px; padding:8px 10px; height:160px; overflow:auto; font:11px/1.5 ui-monospace,Consolas,monospace; white-space:pre-wrap; color:#9eb0cc; }
   .osr-sync-lbl { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--dim); background:#1c222d; border:1px solid var(--line); border-radius:6px; padding:3px 8px; cursor:pointer; user-select:none; white-space:nowrap; }
   .osr-sync-lbl.on { color:var(--ok); border-color:rgba(75,208,138,.45); }
@@ -2589,6 +3006,27 @@ INDEX_HTML = r"""<!doctype html>
   .pl-name { font-size:12px; line-height:1.3; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .pl-meta { font-size:11px; color:var(--dim); margin-top:2px; display:flex; gap:6px; align-items:center; white-space:nowrap; overflow:hidden; }
   .pl-fs { color:var(--ok); }
+
+  /* 独立菜单：骨盆随动（SR6 + PELVIS）可视化舞台 */
+  .pelvis-top { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .pelvis-stage { position:relative; width:100%; height:min(68vh, 660px); min-height:420px; background:#071320; border:1px solid #1e334a; border-radius:12px; overflow:hidden; margin-top:10px; }
+  .pelvis-stage video { width:100%; height:100%; object-fit:contain; display:block; background:#071320; }
+  .pelvis-overlay { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:4; }
+  .pelvis-hud-tl { position:absolute; top:12px; left:16px; z-index:6; font:600 13px/1.2 ui-monospace,Consolas,monospace; color:#c8e6ff; letter-spacing:.08em; text-shadow:0 1px 6px rgba(0,0,0,.85); pointer-events:none; }
+  .pelvis-hud-tr { position:absolute; top:12px; right:16px; z-index:6; font:600 13px/1.2 ui-monospace,Consolas,monospace; color:#6ff7d0; letter-spacing:.06em; text-shadow:0 1px 6px rgba(0,0,0,.85); pointer-events:none; }
+  .pelvis-sr6-pip { position:absolute; left:18px; bottom:52px; width:236px; height:216px; z-index:7; background:rgba(7,12,20,.92); border:1px solid rgba(99,179,237,.45); border-radius:10px; overflow:hidden; display:flex; flex-direction:column; box-shadow:0 10px 28px rgba(0,0,0,.65); }
+  .pelvis-sr6-canvas { flex:1; width:100%; min-height:0; position:relative; }
+  .pelvis-sr6-bar { flex:0 0 26px; background:linear-gradient(90deg, rgba(24,78,128,.9), rgba(14,34,58,.92)); border-top:1px solid rgba(99,179,237,.35); padding:0 10px; display:flex; align-items:center; justify-content:space-between; font:600 11px/1 ui-monospace,Consolas,monospace; color:#d8f1ff; }
+  .pelvis-axes-strip { display:grid; grid-template-columns:repeat(6, 1fr); gap:8px; margin-top:10px; }
+  @media (max-width:960px) { .pelvis-axes-strip { grid-template-columns:repeat(3, 1fr); } }
+  .pelvis-param-grid { display:grid; grid-template-columns:repeat(4, minmax(150px, 1fr)); gap:10px; margin-top:10px; }
+  @media (max-width:980px) { .pelvis-param-grid { grid-template-columns:repeat(2, 1fr); } }
+  .pelvis-field label { display:block; font-size:12px; color:var(--dim); margin-bottom:4px; }
+  .pelvis-field input[type=range] { width:100%; accent-color:#38bdf8; }
+  .pelvis-prog { display:none; align-items:center; gap:10px; margin-top:10px; font-size:12px; color:#c8e6ff; }
+  .pelvis-prog.on { display:flex; }
+  .pelvis-prog-bar { flex:1; height:6px; border-radius:999px; background:#1c2536; overflow:hidden; }
+  .pelvis-prog-fill { height:100%; width:0%; background:linear-gradient(90deg, #38bdf8, #4bd08a); transition:width .2s; }
 </style>
 </head>
 <body>
@@ -2603,6 +3041,7 @@ INDEX_HTML = r"""<!doctype html>
       <button class="nav" data-view="tasks"><span class="n">📋</span>任务<span class="nav-badge hidden" id="tasks-nav-badge"></span></button>
       <button class="nav" data-view="test"><span class="n">🧪</span>测试</button>
       <button class="nav" data-view="funscript"><span class="n">✎</span>脚本编辑器</button>
+      <button class="nav" data-view="pelvis"><span class="n">🦴</span>骨盆随动</button>
       <button class="nav" data-view="osr"><span class="n">🔌</span>OSR 设备<span class="osr-dot" id="osr-nav-dot"></span></button>
     </nav>
     <div class="foot">
@@ -2697,6 +3136,7 @@ INDEX_HTML = r"""<!doctype html>
           <button id="btn-scan-fs" class="ghost small">扫描脚本</button>
           <button id="btn-faststart" class="ghost small">优化原片</button>
           <button id="btn-dance-group" class="ghost small">提交动作分组</button>
+          <button id="btn-batch-scriptgen" class="ghost small" title="对勾选的视频批量自动生成 6 轴 Funscript（自动备份原脚本）">✨ 批量生成脚本</button>
           <button id="btn-reextract" class="ghost small">重新提取</button>
           <button id="btn-delete" class="ghost small" style="color:var(--bad)">删除</button>
         </div>
@@ -2933,9 +3373,10 @@ INDEX_HTML = r"""<!doctype html>
 
       <div class="panel">
         <div class="row" style="justify-content:space-between;margin-bottom:10px">
-          <div class="row" style="gap:8px">
+          <div class="row" style="gap:8px;flex-wrap:wrap">
             <b>连接方式</b>
             <span class="badge" id="osr-status-badge">未连接</span>
+            <span class="osr-safety-pill" id="osr-safety-pill" title="当前限速与限位保护摘要">限速保护中</span>
             <span class="muted" id="osr-status-detail"></span>
           </div>
           <div class="row" style="gap:6px">
@@ -3041,13 +3482,23 @@ INDEX_HTML = r"""<!doctype html>
           </div>
         </div>
 
-        <!-- 右：安全限幅与轴参数 -->
+        <!-- 右：限速与限位保护（机械纪元风格） -->
         <div class="panel">
           <div class="row" style="justify-content:space-between;margin-bottom:8px">
-            <b>安全限幅与轴映射</b>
+            <div class="row" style="gap:8px">
+              <b>限速与限位保护</b>
+              <span class="muted" id="osr-cfg-sync-tip" style="font-size:11px">修改自动生效</span>
+            </div>
             <button type="button" id="osr-save-cfg" class="ghost small">保存参数</button>
           </div>
-          <div class="row" style="gap:10px;margin-bottom:8px">
+          <div class="osr-preset-row">
+            <span class="muted" style="font-size:12px">快捷预设：</span>
+            <button type="button" class="ghost small" data-osr-preset="gentle" title="L0 20~80、辅轴 25~75、限速 2.0 次/秒">柔和保护</button>
+            <button type="button" class="ghost small" data-osr-preset="balanced" title="L0 10~90、辅轴 15~85、限速 4.0 次/秒">标准平衡</button>
+            <button type="button" class="ghost small" data-osr-preset="full" title="全轴 0~100、限速 8.0 次/秒">全速释放</button>
+            <button type="button" class="ghost small" data-osr-preset="reset" title="恢复出厂默认限位与限速">恢复默认</button>
+          </div>
+          <div class="row" style="gap:10px;margin-bottom:8px;flex-wrap:wrap">
             <label class="muted">TCode 精度
               <select id="osr-legacy" style="background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 7px">
                 <option value="0">4 位 0000~9999（SR6 / TCode v0.3）</option>
@@ -3062,16 +3513,37 @@ INDEX_HTML = r"""<!doctype html>
                 <option value="30">30ms (33Hz)</option>
               </select>
             </label>
+            <label class="muted">限位模式
+              <select id="osr-limit-mode" style="background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 7px" title="区间映射：把 0~100 等比映射到 [下限, 上限] 保留波形细节；硬截断：超出部分直接裁平">
+                <option value="map" selected>区间映射（保留峰谷）</option>
+                <option value="clamp">硬截断（超限裁平）</option>
+              </select>
+            </label>
           </div>
-          <div class="row" style="gap:10px;margin-bottom:8px">
-            <label class="muted" style="flex:1">全局行程幅度 <input type="range" id="osr-gscale" min="0" max="150" value="100" style="width:120px;vertical-align:middle"> <b id="osr-gscale-v">100%</b></label>
-            <label class="muted"><input type="checkbox" id="osr-ratelimit"> 速率限幅</label>
-            <label class="muted"><input type="number" id="osr-maxsps" value="4" min="0.5" max="10" step="0.5" style="width:54px;background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:3px 5px"> 次/秒</label>
+          <div class="row" style="gap:10px;margin-bottom:8px;flex-wrap:wrap">
+            <label class="muted" style="flex:1;min-width:180px">全局幅度 <input type="range" id="osr-gscale" min="0" max="150" value="100" style="width:110px;vertical-align:middle"> <b id="osr-gscale-v">100%</b></label>
+            <label class="muted"><input type="checkbox" id="osr-ratelimit" checked> 全局限速</label>
+            <label class="muted" style="display:inline-flex;align-items:center;gap:5px">
+              <input type="range" id="osr-maxsps-range" min="0.5" max="10" step="0.1" value="4" style="width:90px">
+              <input type="number" id="osr-maxsps" value="4" min="0.1" max="10" step="0.1" style="width:56px;background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:3px 5px">
+              <span>次/秒</span>
+              <span id="osr-maxsps-pct" style="font-size:11px;color:var(--dim)">(800%/s)</span>
+            </label>
           </div>
           <table class="osr-axis-table">
-            <thead><tr><th>轴</th><th>启用</th><th>反向</th><th>下限</th><th>上限</th><th>缩放%</th></tr></thead>
+            <thead>
+              <tr>
+                <th>轴</th>
+                <th>启</th>
+                <th>反</th>
+                <th>限位区间 [下限 ~ 上限]</th>
+                <th>缩放%</th>
+                <th title="单轴独立最大速度（%/秒），填 0 表示跟随全局限速">限速%/s</th>
+              </tr>
+            </thead>
             <tbody id="osr-axis-cfg-body"></tbody>
           </table>
+          <p class="muted" style="margin:6px 0 0;font-size:11px">提示：单轴限速填 <b>0</b> 跟随全局限速；如只想限制某个轴（例如扭转 R0=250%/s），可直接填写数值，修改后实时同步到控制器。</p>
         </div>
       </div>
 
@@ -3091,6 +3563,109 @@ INDEX_HTML = r"""<!doctype html>
           <button type="button" id="osr-raw-send" class="small">发送</button>
         </div>
         <div class="osr-log-box" id="osr-log-box">尚未连接设备。</div>
+      </div>
+    </div>
+
+    <!-- 独立菜单：骨盆随动（SR6 + PELVIS 混合引擎） -->
+    <div class="view" id="view-pelvis">
+      <h2>骨盆随动 · GVHMR + SMPL + SR6</h2>
+      <p class="sub">GVHMR + SMPL 重力对齐 3D 人体网格骨盆刚体动捕 + ViTPose-H 关键点 + OpenCV 双向 LK 光流 + 虚拟根部指向约束；彻底告别 MediaPipe，背身/侧身/下蹲悬停稳健随动。</p>
+
+      <div class="panel">
+        <div class="pelvis-top">
+          <input type="text" id="pelvis-search" placeholder="筛选视频…" style="width:160px">
+          <select id="pelvis-video-sel" style="flex:1;min-width:220px;background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 9px"></select>
+          <span class="badge" id="pelvis-cache-badge">未选择</span>
+          <button type="button" id="pelvis-btn-analyze">▶ 开始骨盆追踪提取</button>
+          <button type="button" id="pelvis-btn-reextract" class="ghost small" title="忽略旧缓存重新提取 MediaPipe 3D 与光流">🔄 重新提取</button>
+          <button type="button" id="pelvis-btn-writeback" class="ghost small" disabled title="将当前 6 轴骨盆随动脚本写回原视频目录（自动备份旧脚本）">💾 写回 6 轴脚本</button>
+          <button type="button" id="pelvis-btn-open-editor" class="ghost small" disabled>✎ 脚本编辑器</button>
+          <label class="osr-sync-lbl" title="播放时实时同步骨盆随动 6 轴位置到已连接的 OSR6 真机"><input type="checkbox" id="pelvis-osr-sync"> 联动 OSR6</label>
+          <select id="pelvis-speed" class="speed-sel" title="播放速度">
+            <option value="0.25">0.25x</option>
+            <option value="0.5">0.5x</option>
+            <option value="0.75">0.75x</option>
+            <option value="1" selected>1x</option>
+          </select>
+        </div>
+
+        <div class="pelvis-prog" id="pelvis-prog">
+          <div class="pelvis-prog-bar"><div class="pelvis-prog-fill" id="pelvis-prog-fill"></div></div>
+          <span id="pelvis-prog-text">准备中…</span>
+        </div>
+
+        <!-- 演示同款舞台：原视频 + 青色 PELVIS 锚点 + 随动引线 + 左下角 3D SR6 小窗 -->
+        <div class="pelvis-stage" id="pelvis-stage">
+          <video id="pelvis-video" controls playsinline preload="metadata"></video>
+          <canvas class="pelvis-overlay" id="pelvis-overlay"></canvas>
+          <div class="pelvis-hud-tl" id="pelvis-hud-tl">SH001 / SR6 + PELVIS</div>
+          <div class="pelvis-hud-tr" id="pelvis-hud-tr">0000 / 0000</div>
+          <div class="pelvis-sr6-pip" id="pelvis-sr6-pip">
+            <div class="pelvis-sr6-canvas" id="pelvis-sr6-emu"></div>
+            <div class="pelvis-sr6-bar">
+              <span id="pelvis-sr6-time">SR6 / 0.00 s</span>
+              <span>骨盆随动</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 实时 6 轴指示条 -->
+        <div class="pelvis-axes-strip" id="pelvis-axes-strip"></div>
+      </div>
+
+      <!-- 多源融合与可视化参数（毫秒级重解算） -->
+      <div class="panel">
+        <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+          <div class="row" style="gap:10px;flex-wrap:wrap">
+            <b>多源融合与随动参数（拖动毫秒级重解算）</b>
+            <span class="muted" id="pelvis-solve-msg" style="font-size:12px">选择视频并提取后即可实时预览与调参。</span>
+          </div>
+          <div class="row" style="gap:10px;flex-wrap:wrap;font-size:12px;color:var(--dim)">
+            <label><input type="checkbox" id="pelvis-show-ring" checked> 骨盆锚点与引线</label>
+            <label><input type="checkbox" id="pelvis-show-axes" checked> 局部坐标轴</label>
+            <label><input type="checkbox" id="pelvis-show-skel" checked> 躯干骨架</label>
+            <label><input type="checkbox" id="pelvis-show-trail" checked> 轨迹尾迹</label>
+            <label><input type="checkbox" id="pelvis-show-pip" checked> 3D SR6 小窗</label>
+          </div>
+        </div>
+
+        <div class="pelvis-param-grid">
+          <div class="pelvis-field">
+            <label>骨盆位置直随增益：<b id="plv-pos-v">1.00</b></label>
+            <input type="range" id="plv-pos" min="0.3" max="2.0" step="0.05" value="1.0">
+          </div>
+          <div class="pelvis-field">
+            <label>双向 LK 光流高频细节：<b id="plv-flow-v">0.45</b></label>
+            <input type="range" id="plv-flow" min="0.0" max="1.0" step="0.05" value="0.45">
+          </div>
+          <div class="pelvis-field">
+            <label>3D 骨盆旋转增益 (R0~R2)：<b id="plv-rot-v">1.05</b></label>
+            <input type="range" id="plv-rot" min="0.0" max="1.8" step="0.05" value="1.05">
+          </div>
+          <div class="pelvis-field">
+            <label>副平移轴增益 (L1/L2)：<b id="plv-trans-v">1.00</b></label>
+            <input type="range" id="plv-trans" min="0.0" max="1.8" step="0.05" value="1.00">
+          </div>
+          <div class="pelvis-field">
+            <label>时序平滑窗口：<b id="plv-smooth-v">5</b> 帧</label>
+            <input type="range" id="plv-smooth" min="1" max="15" step="2" value="5">
+          </div>
+          <div class="pelvis-field">
+            <label title="0.00 = 完全绝对位置随动（下蹲悬停不漂回50）；调高则缓慢回中">低频防漂移截止：<b id="plv-drift-v">0.06</b> Hz</label>
+            <input type="range" id="plv-drift" min="0.0" max="0.30" step="0.02" value="0.06">
+          </div>
+          <div class="pelvis-field">
+            <label>机械限速上限：<b id="plv-spd-v">380</b> pos/s</label>
+            <input type="range" id="plv-spd" min="150" max="500" step="10" value="380">
+          </div>
+          <div class="pelvis-field">
+            <label title="沿脊柱向下偏移锚点：0=髋关节中点，+0.18~0.28=骨盆底/阴部附近">锚点高度偏移(+向下)：<b id="plv-anchor-v">+0.18</b></label>
+            <input type="range" id="plv-anchor" min="-0.20" max="0.40" step="0.02" value="0.18">
+          </div>
+          <div class="pelvis-field" style="display:flex;align-items:flex-end;gap:10px;padding-bottom:4px">
+            <label style="margin:0;cursor:pointer;color:#fbbf24"><input type="checkbox" id="plv-inv-l0"> 反转 L0 上下方向</label>
+          </div>
+        </div>
       </div>
     </div>
   </main>
@@ -3494,7 +4069,7 @@ function funscriptBadge(v) {
 }
 
 // ---- 导航与页面滚动位置记忆 ----
-const _VIEW_LABELS = { library:"原文件", player:"播放", music:"音频分组", dance:"动作分组", tasks:"任务", test:"测试", osr:"OSR 设备", settings:"设置" };
+const _VIEW_LABELS = { library:"原文件", player:"播放", music:"音频分组", dance:"动作分组", tasks:"任务", test:"测试", pelvis:"骨盆随动", osr:"OSR 设备", settings:"设置" };
 const _mainEl = document.querySelector("main");
 if (_mainEl) {
   _mainEl.addEventListener("scroll", () => {
@@ -3592,6 +4167,10 @@ async function switchView(name, opts) {
     if (name==="settings") await refreshConfig();
     if (name==="tasks") await loadTasks();
     if (name==="osr") await osrRefreshUI(true);
+    if (name==="pelvis") {
+      if (!st.videos.length || st.dirty.library) await refreshLibrary();
+      await pelvisEnterView();
+    }
     if (name==="test") {
       if (!st.videos.length || st.dirty.library) await refreshLibrary();
       testPopulate();
@@ -3849,7 +4428,7 @@ function applyStatus(s) {
   const spin = $("#task-spinner");
   if (s.running || qCnt > 0) {
     spin.classList.remove("hidden");
-    $("#task-hover-title").textContent = (act && act.title) || ((s.kind === "dance" ? "动作分组" : "音乐分组") + "处理中");
+    $("#task-hover-title").textContent = (act && act.title) || ((s.kind === "dance" ? "动作分组" : s.kind === "scriptgen" ? "生成多轴脚本" : s.kind === "pelvis" ? "骨盆随动提取" : "音乐分组") + "处理中");
     $("#task-hover-stage").textContent = `${stLbl}${s.name ? " · " + s.name : ""}`;
     $("#task-hover-fill").style.width = pct + "%";
     $("#task-hover-count").textContent = s.total ? `${s.progress} / ${s.total} · ${pct}%` : "处理中…";
@@ -3925,7 +4504,7 @@ function renderTasks(tasks) {
   el.innerHTML = list.map(t => {
     const stateLabel = {pending:"排队中", running:"处理中", done:"完成", failed:"失败", canceled:"已取消"}[t.state] || t.state;
     const stateClass = {done:"done", failed:"bad", running:"running", pending:"pending", canceled:"dim"}[t.state] || "dim";
-    const kind = t.kind === "dance" ? "动作分组" : "音乐分组";
+    const kind = t.kind === "dance" ? "动作分组" : t.kind === "scriptgen" ? "生成多轴脚本" : t.kind === "pelvis" ? "骨盆随动提取" : "音乐分组";
     const title = t.title || kind;
     const sm = (t.detail && t.detail.summary);
     const summary = sm ? `完成 ${sm.done||0} · 失败 ${sm.error||0} · 未处理 ${sm.pending||0}` : "";
@@ -4112,6 +4691,21 @@ document.getElementById("btn-dance-group").addEventListener("click", async () =>
   const r = await post("/api/dance/submit", { ids });
   if (!r.ok) { alert(r.error || "提交失败"); return; }
   alert("已提交动作分组，后台处理中…");
+  poll();
+});
+document.getElementById("btn-batch-scriptgen").addEventListener("click", async () => {
+  const ids = [...st.sel];
+  if (!ids.length) { alert("请先勾选需要生成脚本的视频"); return; }
+  const presetInput = prompt(
+    `将为已勾选的 ${ids.length} 个视频批量生成 6 轴 Funscript（写入原目录前自动备份旧脚本）。\n\n请输入风格预设（默认 dance）：\n- dance：舞蹈节奏（含节拍吸附）\n- ride：骑乘起伏\n- pov：第一人称视角\n- gentle：柔和舒缓`,
+    "dance"
+  );
+  if (presetInput === null) return;
+  const preset = (presetInput.trim().toLowerCase() || "dance");
+  const skipExisting = confirm("如果视频目录下已经有脚本，是否跳过？\n\n点击「确定」= 仅生成无脚本视频（推荐）\n点击「取消」= 全部重新生成并备份覆盖原脚本");
+  const r = await post("/api/scriptgen/batch", { ids, preset, quality: "fast", skip_existing: skipExisting });
+  if (!r.ok) { alert(r.error || "提交批量生成失败"); return; }
+  alert(`已提交批量生成多轴脚本任务（#${r.task_id}，共 ${ids.length} 个视频，预设：${preset}），可在任务中心查看实时进度。`);
   poll();
 });
 document.getElementById("btn-preview").addEventListener("click", () => {
@@ -6221,7 +6815,21 @@ const OSR_BRIDGE = {
       const cb = el.querySelector("input[type=checkbox]");
       el.classList.toggle("on", this.connected && (!cb || cb.checked));
     });
+    this._syncHeartbeat();
     this.notifyEditor();
+  },
+  _syncHeartbeat() {
+    if (this.connected) {
+      if (!_osrStatusTimer) {
+        _osrStatusTimer = setInterval(async () => {
+          const s = await this.refresh();
+          if (s && st.activeView === "osr") osrRenderStatus(s, false);
+        }, 2500);
+      }
+    } else if (_osrStatusTimer) {
+      clearInterval(_osrStatusTimer);
+      _osrStatusTimer = null;
+    }
   },
   notifyEditor() {
     const f = document.getElementById("funscript-tool-frame");
@@ -6821,32 +7429,77 @@ function playerEnsureReady(opts, reloadScript) {
 let _osrConnTab = "wifi";
 let _osrStatusTimer = null;
 let _osrSerialScanned = false;
+let _osrAutoSaveTimer = null;
+
+function _osrUpdateRangeBar(tr) {
+  if (!tr) return;
+  const lo = Math.max(0, Math.min(100, Number(tr.querySelector('[data-f="min"]').value) || 0));
+  const hi = Math.max(0, Math.min(100, Number(tr.querySelector('[data-f="max"]').value) || 100));
+  const a = Math.min(lo, hi), b = Math.max(lo, hi);
+  const fill = tr.querySelector(".osr-range-fill");
+  if (fill) {
+    fill.style.left = a + "%";
+    fill.style.width = Math.max(2, b - a) + "%";
+  }
+}
+
+function _osrUpdateSafetyPill(cfg) {
+  const pill = $("#osr-safety-pill");
+  if (!pill) return;
+  const c = cfg || _osrReadConfigForm();
+  const rl = !!c.rate_limit;
+  const sps = Number(c.max_strokes_per_sec) || 4;
+  const modeTxt = (c.limit_mode || "map") === "clamp" ? "硬截断" : "区间映射";
+  const l0 = (c.axes && c.axes.L0) || { min: 0, max: 100 };
+  const rangeTxt = `L0:${Math.round(l0.min)}~${Math.round(l0.max)}`;
+  if (rl) {
+    pill.textContent = `限速 ${sps.toFixed(1)}次/s · ${rangeTxt} · ${modeTxt}`;
+    pill.classList.remove("warn");
+  } else {
+    pill.textContent = `未限速 · ${rangeTxt} · ${modeTxt}`;
+    pill.classList.add("warn");
+  }
+}
 
 function _osrBuildAxisCfgTable(axesCfg) {
   const tb = $("#osr-axis-cfg-body");
   if (!tb) return;
   tb.innerHTML = OSR_AXES.map(a => {
-    const c = (axesCfg && axesCfg[a]) || { enabled:true, invert:false, min:0, max:100, scale:100 };
+    const c = (axesCfg && axesCfg[a]) || { enabled:true, invert:false, min:0, max:100, scale:100, max_speed:0 };
+    const lo = Math.round(c.min ?? 0), hi = Math.round(c.max ?? 100);
+    const ms = Math.round(c.max_speed ?? 0);
     return `<tr data-ax="${a}">
       <td><b>${OSR_AXIS_LABELS[a]}</b></td>
       <td><input type="checkbox" data-f="enabled" ${c.enabled !== false ? "checked" : ""}></td>
       <td><input type="checkbox" data-f="invert" ${c.invert ? "checked" : ""}></td>
-      <td><input type="number" data-f="min" min="0" max="100" value="${Math.round(c.min ?? 0)}"></td>
-      <td><input type="number" data-f="max" min="0" max="100" value="${Math.round(c.max ?? 100)}"></td>
+      <td>
+        <div class="osr-range-cell">
+          <input type="number" data-f="min" min="0" max="100" value="${lo}">
+          <span>~</span>
+          <input type="number" data-f="max" min="0" max="100" value="${hi}">
+          <div class="osr-range-bar" title="有效行程范围"><div class="osr-range-fill" style="left:${Math.min(lo,hi)}%;width:${Math.max(2,Math.abs(hi-lo))}%"></div></div>
+        </div>
+      </td>
       <td><input type="number" data-f="scale" min="0" max="200" value="${Math.round(c.scale ?? 100)}"></td>
+      <td><input type="number" data-f="max_speed" min="0" max="2000" step="10" value="${ms}" title="0 表示跟随全局限速"></td>
     </tr>`;
   }).join("");
 }
+
 function _osrReadConfigForm() {
   const axes = {};
   document.querySelectorAll("#osr-axis-cfg-body tr[data-ax]").forEach(tr => {
     const a = tr.dataset.ax;
+    let lo = Math.max(0, Math.min(100, Number(tr.querySelector('[data-f="min"]').value) || 0));
+    let hi = Math.max(0, Math.min(100, Number(tr.querySelector('[data-f="max"]').value) || 100));
+    if (lo > hi) { const t = lo; lo = hi; hi = t; }
     axes[a] = {
       enabled: !!tr.querySelector('[data-f="enabled"]').checked,
       invert: !!tr.querySelector('[data-f="invert"]').checked,
-      min: Number(tr.querySelector('[data-f="min"]').value) || 0,
-      max: Number(tr.querySelector('[data-f="max"]').value) || 100,
-      scale: Number(tr.querySelector('[data-f="scale"]').value) || 100,
+      min: lo,
+      max: hi,
+      scale: Math.max(0, Math.min(200, Number(tr.querySelector('[data-f="scale"]').value) || 100)),
+      max_speed: Math.max(0, Math.min(2000, Number(tr.querySelector('[data-f="max_speed"]').value) || 0)),
     };
   });
   let transport = "udp";
@@ -6865,10 +7518,92 @@ function _osrReadConfigForm() {
     legacy: $("#osr-legacy").value === "1",
     interval_ms: parseInt($("#osr-interval").value, 10) || 15,
     global_scale: parseFloat($("#osr-gscale").value) || 100,
+    limit_mode: ($("#osr-limit-mode") && $("#osr-limit-mode").value) || "map",
     rate_limit: !!$("#osr-ratelimit").checked,
-    max_strokes_per_sec: parseFloat($("#osr-maxsps").value) || 4,
+    max_strokes_per_sec: Math.max(0.1, Math.min(10, parseFloat($("#osr-maxsps").value) || 4)),
     axes,
   };
+}
+
+function _osrSyncSpeedLabel() {
+  const sps = Math.max(0.1, Math.min(10, parseFloat($("#osr-maxsps").value) || 4));
+  const pct = $("#osr-maxsps-pct");
+  if (pct) pct.textContent = `(${Math.round(sps * 200)}%/s)`;
+  const rng = $("#osr-maxsps-range");
+  if (rng && Math.abs(parseFloat(rng.value) - sps) > 0.05) rng.value = String(Math.max(0.5, Math.min(10, sps)));
+}
+
+function _osrScheduleAutoSave() {
+  _osrUpdateSafetyPill();
+  const tip = $("#osr-cfg-sync-tip");
+  if (tip) tip.textContent = "同步中…";
+  if (_osrAutoSaveTimer) clearTimeout(_osrAutoSaveTimer);
+  _osrAutoSaveTimer = setTimeout(async () => {
+    _osrAutoSaveTimer = null;
+    try {
+      const r = await post("/api/osr/config", _osrReadConfigForm());
+      if (r && r.config) _osrUpdateSafetyPill(r.config);
+      if (tip) tip.textContent = "已实时生效";
+    } catch (e) {
+      if (tip) tip.textContent = "同步失败";
+    }
+  }, 180);
+}
+
+function _osrApplyPreset(name) {
+  const presets = {
+    gentle: {
+      rate_limit: true, max_strokes_per_sec: 2.0, limit_mode: "map", global_scale: 85,
+      axes: {
+        L0: { min: 20, max: 80, scale: 100, max_speed: 0 },
+        L1: { min: 25, max: 75, scale: 100, max_speed: 0 },
+        L2: { min: 25, max: 75, scale: 100, max_speed: 0 },
+        R0: { min: 25, max: 75, scale: 100, max_speed: 260 },
+        R1: { min: 25, max: 75, scale: 100, max_speed: 260 },
+        R2: { min: 25, max: 75, scale: 100, max_speed: 260 },
+      }
+    },
+    balanced: {
+      rate_limit: true, max_strokes_per_sec: 4.0, limit_mode: "map", global_scale: 100,
+      axes: {
+        L0: { min: 10, max: 90, scale: 100, max_speed: 0 },
+        L1: { min: 15, max: 85, scale: 100, max_speed: 0 },
+        L2: { min: 15, max: 85, scale: 100, max_speed: 0 },
+        R0: { min: 15, max: 85, scale: 100, max_speed: 0 },
+        R1: { min: 15, max: 85, scale: 100, max_speed: 0 },
+        R2: { min: 15, max: 85, scale: 100, max_speed: 0 },
+      }
+    },
+    full: {
+      rate_limit: true, max_strokes_per_sec: 8.0, limit_mode: "map", global_scale: 100,
+      axes: Object.fromEntries(OSR_AXES.map(a => [a, { min: 0, max: 100, scale: 100, max_speed: 0 }]))
+    },
+    reset: {
+      rate_limit: true, max_strokes_per_sec: 4.0, limit_mode: "map", global_scale: 100,
+      axes: Object.fromEntries(OSR_AXES.map(a => [a, { enabled: true, invert: false, min: 0, max: 100, scale: 100, max_speed: 0 }]))
+    }
+  };
+  const p = presets[name];
+  if (!p) return;
+  $("#osr-ratelimit").checked = !!p.rate_limit;
+  $("#osr-maxsps").value = String(p.max_strokes_per_sec);
+  $("#osr-limit-mode").value = p.limit_mode;
+  $("#osr-gscale").value = String(p.global_scale);
+  $("#osr-gscale-v").textContent = p.global_scale + "%";
+  _osrSyncSpeedLabel();
+  document.querySelectorAll("#osr-axis-cfg-body tr[data-ax]").forEach(tr => {
+    const ax = tr.dataset.ax;
+    const ap = p.axes[ax];
+    if (!ap) return;
+    if ("enabled" in ap) tr.querySelector('[data-f="enabled"]').checked = !!ap.enabled;
+    if ("invert" in ap) tr.querySelector('[data-f="invert"]').checked = !!ap.invert;
+    tr.querySelector('[data-f="min"]').value = String(ap.min);
+    tr.querySelector('[data-f="max"]').value = String(ap.max);
+    tr.querySelector('[data-f="scale"]').value = String(ap.scale);
+    tr.querySelector('[data-f="max_speed"]').value = String(ap.max_speed || 0);
+    _osrUpdateRangeBar(tr);
+  });
+  _osrScheduleAutoSave();
 }
 function _osrSetTab(mode) {
   _osrConnTab = mode;
@@ -6922,9 +7657,12 @@ function osrRenderStatus(s, fillForm) {
     $("#osr-interval").value = String(c.interval_ms || 15);
     $("#osr-gscale").value = String(Math.round(c.global_scale ?? 100));
     $("#osr-gscale-v").textContent = Math.round(c.global_scale ?? 100) + "%";
-    $("#osr-ratelimit").checked = !!c.rate_limit;
+    if ($("#osr-limit-mode")) $("#osr-limit-mode").value = c.limit_mode || "map";
+    $("#osr-ratelimit").checked = c.rate_limit !== false;
     $("#osr-maxsps").value = String(c.max_strokes_per_sec ?? 4);
+    _osrSyncSpeedLabel();
     _osrBuildAxisCfgTable(c.axes);
+    _osrUpdateSafetyPill(c);
     if (c.serial_port) {
       const sel = $("#osr-serial-port");
       if (![...sel.options].some(o => o.value === c.serial_port)) {
@@ -6956,7 +7694,36 @@ async function osrScanSerial() {
 document.querySelectorAll("#osr-conn-tabs .osr-tab").forEach(b => b.addEventListener("click", () => _osrSetTab(b.dataset.mode)));
 $("#osr-mini-txt").addEventListener("click", () => switchView("osr"));
 $("#osr-mini-estop").addEventListener("click", () => OSR_BRIDGE.estop());
-$("#osr-gscale").addEventListener("input", e => { $("#osr-gscale-v").textContent = e.target.value + "%"; });
+$("#osr-gscale").addEventListener("input", e => {
+  $("#osr-gscale-v").textContent = e.target.value + "%";
+  _osrScheduleAutoSave();
+});
+$("#osr-maxsps-range").addEventListener("input", e => {
+  $("#osr-maxsps").value = e.target.value;
+  _osrSyncSpeedLabel();
+  _osrScheduleAutoSave();
+});
+$("#osr-maxsps").addEventListener("input", () => {
+  _osrSyncSpeedLabel();
+  _osrScheduleAutoSave();
+});
+["#osr-ratelimit", "#osr-limit-mode", "#osr-legacy", "#osr-interval"].forEach(sel => {
+  const el = $(sel);
+  if (el) el.addEventListener("change", _osrScheduleAutoSave);
+});
+$("#osr-axis-cfg-body").addEventListener("input", e => {
+  const tr = e.target.closest("tr[data-ax]");
+  if (tr) _osrUpdateRangeBar(tr);
+  _osrScheduleAutoSave();
+});
+$("#osr-axis-cfg-body").addEventListener("change", e => {
+  const tr = e.target.closest("tr[data-ax]");
+  if (tr) _osrUpdateRangeBar(tr);
+  _osrScheduleAutoSave();
+});
+document.querySelectorAll("[data-osr-preset]").forEach(btn => {
+  btn.addEventListener("click", () => _osrApplyPreset(btn.dataset.osrPreset));
+});
 $("#osr-scan-serial").addEventListener("click", osrScanSerial);
 $("#osr-scan-wifi").addEventListener("click", async () => {
   const btn = $("#osr-scan-wifi");
@@ -7025,11 +7792,16 @@ $("#osr-scan-ble").addEventListener("click", async () => {
 });
 $("#osr-btn-connect").addEventListener("click", async () => {
   const btn = $("#osr-btn-connect");
+  const badge = $("#osr-status-badge");
   btn.disabled = true; btn.textContent = "连接中…";
+  if (badge) { badge.textContent = "连接中…"; badge.className = "badge pending"; }
   try {
     const r = await post("/api/osr/connect", _osrReadConfigForm());
     osrRenderStatus(r, false);
     if (!r.ok) alert("连接失败：" + (r.error || "未知错误"));
+  } catch (e) {
+    if (badge) { badge.textContent = "未连接"; badge.className = "badge"; }
+    alert("连接请求失败：" + (e && e.message ? e.message : e));
   } finally {
     btn.disabled = false; btn.textContent = "连接设备";
   }
@@ -7102,6 +7874,457 @@ document.querySelectorAll("[data-osr-quick]").forEach(btn => {
   });
 });
 $("#osr-refresh-status").addEventListener("click", () => osrRefreshUI(false));
+
+// ---- 独立菜单：骨盆随动（SR6 + PELVIS）逻辑 ----
+const PELVIS = {
+  vid: null,
+  preview: null,
+  emu: null,
+  emuTried: false,
+  rafId: null,
+  running: false,
+  solveTimer: null,
+  pollTimer: null,
+  lastEmuMs: 0,
+  barFills: {},
+  barVals: {},
+};
+
+(function initPelvisAxesStrip() {
+  const strip = $("#pelvis-axes-strip");
+  if (!strip) return;
+  const colors = { L0:"#38bdf8", L1:"#4bd08a", L2:"#ffb454", R0:"#c084fc", R1:"#60a5fa", R2:"#fb7185" };
+  strip.innerHTML = OSR_AXES.map(a => `
+    <div class="p-ax">
+      <div class="p-ax-top"><span>${OSR_AXIS_LABELS[a]}</span><span id="plv-ax-v-${a}">50</span></div>
+      <div class="p-ax-bar"><div class="p-ax-fill" id="plv-ax-f-${a}" style="background:${colors[a]};transform:scaleX(0.5)"></div></div>
+    </div>`).join("");
+  OSR_AXES.forEach(a => {
+    PELVIS.barFills[a] = $("#plv-ax-f-" + a);
+    PELVIS.barVals[a] = $("#plv-ax-v-" + a);
+  });
+})();
+
+async function _pelvisInitEmu() {
+  if (PELVIS.emu || PELVIS.emuTried) return;
+  PELVIS.emuTried = true;
+  const el = document.getElementById("pelvis-sr6-emu");
+  if (!el) return;
+  try {
+    const mod = await import("/vendor/osr-emu/osr-emu.dist.module.min.js");
+    PELVIS.emu = new mod.OSREmulator(el, { model: "SR6" });
+    PELVIS.emu.write("L05000I100 L15000I100 L25000I100 R05000I100 R15000I100 R25000I100\n");
+  } catch (e) {
+    console.warn("pelvis osr-emu load failed:", e);
+  }
+}
+
+function _pelvisReadParams() {
+  return {
+    position_gain: parseFloat($("#plv-pos").value) || 1.0,
+    flow_detail: parseFloat($("#plv-flow").value) || 0.45,
+    rot_gain: parseFloat($("#plv-rot").value) || 1.05,
+    trans_gain: parseFloat($("#plv-trans").value) || 1.00,
+    smooth_win: parseInt($("#plv-smooth").value, 10) || 5,
+    drift_hz: parseFloat($("#plv-drift").value) || 0.0,
+    max_speed: parseFloat($("#plv-spd").value) || 380,
+    anchor_offset: parseFloat($("#plv-anchor")?.value ?? "0.18") || 0.0,
+    invert_l0: !!$("#plv-inv-l0").checked,
+  };
+}
+
+function _pelvisPopulateVideos() {
+  const sel = $("#pelvis-video-sel");
+  if (!sel) return;
+  const q = ($("#pelvis-search")?.value || "").trim().toLowerCase();
+  const prev = sel.value || (PELVIS.vid != null ? String(PELVIS.vid) : "");
+  const list = (st.videos || []).filter(v => !q || (v.name || "").toLowerCase().includes(q));
+  sel.innerHTML = list.length
+    ? list.map(v => `<option value="${v.id}">${esc(v.name)} (${Math.round(v.duration || 0)}s)</option>`).join("")
+    : '<option value="">暂无匹配视频</option>';
+  if (prev && list.some(v => String(v.id) === prev)) sel.value = prev;
+}
+
+async function pelvisEnterView() {
+  _pelvisPopulateVideos();
+  await _pelvisInitEmu();
+  const sel = $("#pelvis-video-sel");
+  if (sel && sel.value && Number(sel.value) !== PELVIS.vid) {
+    await _pelvisSelectVideo(Number(sel.value));
+  } else {
+    _pelvisDrawCurrentFrame();
+  }
+}
+
+async function _pelvisSelectVideo(vid) {
+  PELVIS.vid = vid;
+  PELVIS.preview = null;
+  const v = $("#pelvis-video");
+  if (v) {
+    v.pause();
+    v.src = `/api/video/${vid}`;
+    v.playbackRate = parseFloat($("#pelvis-speed")?.value || "1") || 1;
+  }
+  $("#pelvis-btn-writeback").disabled = true;
+  $("#pelvis-btn-open-editor").disabled = false;
+  const badge = $("#pelvis-cache-badge");
+  if (badge) { badge.textContent = "查询中…"; badge.className = "badge"; }
+  try {
+    const r = await api(`/api/pelvis/status/${vid}`);
+    if (r && r.ok && r.has_cache) {
+      if (badge) { badge.textContent = "已缓存骨盆数据"; badge.className = "badge done"; }
+      await _pelvisSolveNow(false);
+    } else {
+      if (badge) { badge.textContent = "尚未提取"; badge.className = "badge"; }
+      $("#pelvis-solve-msg").textContent = "点击「▶ 开始骨盆追踪提取」运行 GVHMR + SMPL 3D 骨盆动捕（CUDA）+ 双向 LK 光流。";
+      _pelvisDrawCurrentFrame();
+    }
+  } catch (e) {
+    if (badge) { badge.textContent = "状态异常"; badge.className = "badge"; }
+  }
+}
+
+async function _pelvisSolveNow(silent) {
+  if (PELVIS.vid == null) return;
+  const msg = $("#pelvis-solve-msg");
+  try {
+    const r = await post(`/api/pelvis/solve/${PELVIS.vid}`, _pelvisReadParams());
+    if (!r || !r.ok) {
+      if (!silent && msg) msg.textContent = "解算失败：" + ((r && r.error) || "未知错误");
+      return;
+    }
+    PELVIS.preview = r.preview;
+    $("#pelvis-btn-writeback").disabled = false;
+    const badge = $("#pelvis-cache-badge");
+    if (badge) { badge.textContent = "已缓存 · 随动就绪"; badge.className = "badge done"; }
+    if (msg) {
+      const cnts = Object.entries(r.tracks_count || {}).map(([k, v]) => `${k}:${v}`).join(" ");
+      msg.textContent = `重解算完成 (${r.bake_ms}ms · ${r.preview.backend || "MediaPipe 3D"} · ${(r.preview.shot_bounds || []).length} 镜头) · ${cnts}`;
+    }
+    _pelvisDrawCurrentFrame();
+  } catch (e) {
+    if (!silent && msg) msg.textContent = "解算异常：" + e.message;
+  }
+}
+
+function _pelvisScheduleSolve() {
+  if (!PELVIS.preview || PELVIS.running) return;
+  if (PELVIS.solveTimer) clearTimeout(PELVIS.solveTimer);
+  PELVIS.solveTimer = setTimeout(() => {
+    PELVIS.solveTimer = null;
+    _pelvisSolveNow(true);
+  }, 180);
+}
+
+async function _pelvisPollTask(taskId) {
+  const prog = $("#pelvis-prog");
+  const fill = $("#pelvis-prog-fill");
+  const txt = $("#pelvis-prog-text");
+  try {
+    const d = await api(`/api/tasks/${taskId}`);
+    const t = d && d.task;
+    if (!t) { PELVIS.running = false; if (prog) prog.classList.remove("on"); return; }
+    const pct = Math.max(0, Math.min(100, Math.round(t.percent || 0)));
+    if (fill) fill.style.width = pct + "%";
+    if (txt) txt.textContent = `${t.stage || t.state} (${pct}%)`;
+    if (t.state === "done") {
+      PELVIS.running = false;
+      if (prog) prog.classList.remove("on");
+      $("#pelvis-btn-analyze").disabled = false;
+      await _pelvisSolveNow(false);
+      return;
+    }
+    if (t.state === "failed" || t.state === "canceled") {
+      PELVIS.running = false;
+      if (prog) prog.classList.remove("on");
+      $("#pelvis-btn-analyze").disabled = false;
+      $("#pelvis-solve-msg").textContent = t.state === "canceled" ? "提取已取消" : ("提取失败：" + (t.error || "请查看任务中心"));
+      return;
+    }
+    PELVIS.pollTimer = setTimeout(() => _pelvisPollTask(taskId), 800);
+  } catch (e) {
+    PELVIS.pollTimer = setTimeout(() => _pelvisPollTask(taskId), 1500);
+  }
+}
+
+async function _pelvisStartAnalyze(force) {
+  if (PELVIS.vid == null || PELVIS.running) return;
+  PELVIS.running = true;
+  $("#pelvis-btn-analyze").disabled = true;
+  $("#pelvis-solve-msg").textContent = force ? "正在重新运行 GVHMR + SMPL 3D 骨盆动捕与双向 LK 光流…" : "正在分析视频 GVHMR + SMPL 骨盆随动信号…";
+  try {
+    const r = await post(`/api/pelvis/analyze/${PELVIS.vid}`, { ..._pelvisReadParams(), force_recompute: !!force });
+    if (!r || !r.ok) {
+      PELVIS.running = false;
+      $("#pelvis-btn-analyze").disabled = false;
+      $("#pelvis-solve-msg").textContent = "启动失败：" + ((r && r.error) || "未知错误");
+      return;
+    }
+    if (r.cached) {
+      PELVIS.running = false;
+      $("#pelvis-btn-analyze").disabled = false;
+      PELVIS.preview = r.preview;
+      $("#pelvis-btn-writeback").disabled = false;
+      const badge = $("#pelvis-cache-badge");
+      if (badge) { badge.textContent = "已缓存 · 随动就绪"; badge.className = "badge done"; }
+      const cnts = Object.entries(r.tracks_count || {}).map(([k, v]) => `${k}:${v}`).join(" ");
+      $("#pelvis-solve-msg").textContent = `命中缓存秒级解算 (${r.bake_ms}ms) · ${cnts}`;
+      _pelvisDrawCurrentFrame();
+      return;
+    }
+    const prog = $("#pelvis-prog");
+    if (prog) prog.classList.add("on");
+    $("#pelvis-prog-fill").style.width = "5%";
+    $("#pelvis-prog-text").textContent = `已入队任务 #${r.task_id}…`;
+    _pelvisPollTask(r.task_id);
+  } catch (e) {
+    PELVIS.running = false;
+    $("#pelvis-btn-analyze").disabled = false;
+    $("#pelvis-solve-msg").textContent = "请求异常：" + e.message;
+  }
+}
+
+function _pelvisVideoRect(video, cw, ch) {
+  const vw = video && video.videoWidth ? video.videoWidth : 16;
+  const vh = video && video.videoHeight ? video.videoHeight : 9;
+  const scale = Math.min(cw / vw, ch / vh);
+  const rw = vw * scale, rh = vh * scale;
+  return { x: (cw - rw) * 0.5, y: (ch - rh) * 0.5, w: rw, h: rh };
+}
+
+function _pelvisDrawCurrentFrame() {
+  const stage = $("#pelvis-stage");
+  const cv = $("#pelvis-overlay");
+  const v = $("#pelvis-video");
+  if (!stage || !cv || !v) return;
+  const cw = stage.clientWidth || 800;
+  const ch = stage.clientHeight || 480;
+  if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
+  const ctx = cv.getContext("2d");
+  ctx.clearRect(0, 0, cw, ch);
+
+  const p = PELVIS.preview;
+  const curT = Number(v.currentTime || 0);
+  const sr6Time = $("#pelvis-sr6-time");
+  if (sr6Time) sr6Time.textContent = `SR6 / ${curT.toFixed(2)} s`;
+
+  if (!p || !p.n_frames) {
+    $("#pelvis-hud-tl").textContent = "SH001 / SR6 + PELVIS";
+    $("#pelvis-hud-tr").textContent = "未提取";
+    return;
+  }
+
+  const fps = p.fps || 30;
+  const idx = Math.max(0, Math.min(p.n_frames - 1, Math.round(curT * fps)));
+
+  // 查找当前所属镜头编号与镜头内帧号
+  let shotIdx = 1, shotRel = idx + 1, shotLen = p.n_frames;
+  for (let s = 0; s < (p.shot_bounds || []).length; s++) {
+    const [a, b] = p.shot_bounds[s];
+    if (idx >= a && idx <= b) {
+      shotIdx = s + 1;
+      shotRel = idx - a + 1;
+      shotLen = b - a + 1;
+      break;
+    }
+  }
+  const conf = (p.pose_conf && p.pose_conf[idx] != null) ? p.pose_conf[idx] : 0;
+  $("#pelvis-hud-tl").textContent = `SH${String(shotIdx * 10).padStart(3, "0")} / SR6 + PELVIS`;
+  $("#pelvis-hud-tr").textContent = `${String(shotRel).padStart(3, "0")} / ${String(shotLen).padStart(3, "0")} · 3D:${Math.round(conf * 100)}%`;
+
+  // 读取当前 6 轴数值并更新下方指示条 + 3D SR6 小窗 + OSR6 真机
+  const vals = {};
+  for (const ax of OSR_AXES) {
+    const arr = p.axes_30hz && p.axes_30hz[ax];
+    const val = arr && arr[idx] != null ? Number(arr[idx]) : 50;
+    vals[ax] = val;
+    if (PELVIS.barFills[ax]) PELVIS.barFills[ax].style.transform = `scaleX(${(val / 100).toFixed(3)})`;
+    if (PELVIS.barVals[ax]) PELVIS.barVals[ax].textContent = String(Math.round(val));
+  }
+
+  const nowMs = performance.now();
+  if (PELVIS.emu && nowMs - PELVIS.lastEmuMs >= 28) {
+    PELVIS.lastEmuMs = nowMs;
+    const cmd = OSR_AXES.map(a => {
+      const n = Math.max(0, Math.min(9999, Math.round((vals[a] / 100) * 9999)));
+      return a + String(n).padStart(4, "0") + "I45";
+    }).join(" ") + "\n";
+    try { PELVIS.emu.write(cmd); } catch (e) {}
+  }
+  if ($("#pelvis-osr-sync")?.checked && OSR_BRIDGE.connected && !v.paused) {
+    OSR_BRIDGE.pushAxes(vals, "pelvis-follow", false);
+  }
+
+  // 在视频真实区域内绘制：骨骼 + 尾迹 + 局部坐标轴 + 青色 PELVIS 圆环 + 动态随动引线
+  const vr = _pelvisVideoRect(v, cw, ch);
+  const toScreen = (nx, ny) => [vr.x + nx * vr.w, vr.y + ny * vr.h];
+  const pxy = p.pelvis_xy[idx] || [0.5, 0.5];
+  const [px, py] = toScreen(pxy[0], pxy[1]);
+
+  // 1) 轻量躯干/下肢骨架（VIS_KP_INDICES: 0=LSh,1=RSh,2=LHip,3=RHip,4=LKnee,5=RKnee,6=LAnk,7=RAnk）
+  if ($("#pelvis-show-skel")?.checked && p.skel_2d && p.skel_2d[idx]) {
+    const sk = p.skel_2d[idx];
+    const pairs = [[0,1],[0,2],[1,3],[2,3],[2,4],[4,6],[3,5],[5,7]];
+    ctx.save();
+    ctx.strokeStyle = "rgba(120, 210, 255, 0.55)";
+    ctx.lineWidth = 2;
+    for (const [i0, i1] of pairs) {
+      const a = sk[i0], b = sk[i1];
+      if (!a || !b || (a[0] === 0 && a[1] === 0) || (b[0] === 0 && b[1] === 0)) continue;
+      const [x0, y0] = toScreen(a[0], a[1]);
+      const [x1, y1] = toScreen(b[0], b[1]);
+      ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+    }
+    ctx.fillStyle = "rgba(180, 235, 255, 0.85)";
+    for (const pt of sk) {
+      if (!pt || (pt[0] === 0 && pt[1] === 0)) continue;
+      const [jx, jy] = toScreen(pt[0], pt[1]);
+      ctx.beginPath(); ctx.arc(jx, jy, 3, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // 2) 骨盆运动轨迹尾迹（最近 25 帧）
+  if ($("#pelvis-show-trail")?.checked) {
+    const t0 = Math.max(0, idx - 25);
+    ctx.save();
+    for (let k = t0 + 1; k <= idx; k++) {
+      const a = p.pelvis_xy[k - 1], b = p.pelvis_xy[k];
+      if (!a || !b) continue;
+      const alpha = ((k - t0) / 25) * 0.75;
+      const [x0, y0] = toScreen(a[0], a[1]);
+      const [x1, y1] = toScreen(b[0], b[1]);
+      ctx.strokeStyle = `rgba(79, 240, 210, ${alpha.toFixed(2)})`;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // 3) 骨盆局部坐标系正交轴矢量 (e_x 髋轴, e_y 脊柱纵轴)
+  if ($("#pelvis-show-axes")?.checked && p.pelvis_axes_2d && p.pelvis_axes_2d[idx]) {
+    const [ex, ey] = p.pelvis_axes_2d[idx];
+    const len = 34;
+    ctx.save();
+    ctx.lineWidth = 2.2;
+    ctx.strokeStyle = "#f59e0b";
+    ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px + ex[0] * len, py + ex[1] * len); ctx.stroke();
+    ctx.strokeStyle = "#34d399";
+    ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px + ey[0] * len, py + ey[1] * len); ctx.stroke();
+    ctx.restore();
+  }
+
+  // 4) 青色 PELVIS 追踪圆环 + 演示视频同款动态随动引线连至左下角 3D SR6 小窗
+  if ($("#pelvis-show-ring")?.checked) {
+    const pip = $("#pelvis-sr6-pip");
+    if (pip && pip.style.display !== "none") {
+      const sr = stage.getBoundingClientRect();
+      const pr = pip.getBoundingClientRect();
+      const ax = (pr.right - sr.left);
+      const ay = (pr.top - sr.top) + pr.height * 0.48;
+      ctx.save();
+      ctx.strokeStyle = "rgba(180, 225, 245, 0.72)";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(px, py);
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.save();
+    ctx.shadowColor = "rgba(72, 245, 215, 0.9)";
+    ctx.shadowBlur = 12;
+    ctx.strokeStyle = "#52f7dc";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(px, py, 9, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = "#08202c";
+    ctx.beginPath();
+    ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function _pelvisLoop() {
+  PELVIS.rafId = null;
+  const v = $("#pelvis-video");
+  if (!v || st.activeView !== "pelvis") return;
+  _pelvisDrawCurrentFrame();
+  if (!v.paused && !v.ended) {
+    PELVIS.rafId = requestAnimationFrame(_pelvisLoop);
+  }
+}
+
+(function bindPelvisEvents() {
+  const v = $("#pelvis-video");
+  if (v) {
+    v.addEventListener("play", () => { if (!PELVIS.rafId) PELVIS.rafId = requestAnimationFrame(_pelvisLoop); });
+    v.addEventListener("pause", () => {
+      if (PELVIS.rafId) { cancelAnimationFrame(PELVIS.rafId); PELVIS.rafId = null; }
+      _pelvisDrawCurrentFrame();
+      if ($("#pelvis-osr-sync")?.checked && OSR_BRIDGE.connected) OSR_BRIDGE.hold();
+    });
+    v.addEventListener("seeked", _pelvisDrawCurrentFrame);
+    v.addEventListener("loadedmetadata", _pelvisDrawCurrentFrame);
+  }
+  $("#pelvis-search")?.addEventListener("input", _pelvisPopulateVideos);
+  $("#pelvis-video-sel")?.addEventListener("change", e => {
+    if (e.target.value) _pelvisSelectVideo(Number(e.target.value));
+  });
+  $("#pelvis-btn-analyze")?.addEventListener("click", () => _pelvisStartAnalyze(false));
+  $("#pelvis-btn-reextract")?.addEventListener("click", () => _pelvisStartAnalyze(true));
+  $("#pelvis-btn-open-editor")?.addEventListener("click", () => {
+    if (PELVIS.vid == null) return;
+    loadFunscriptTool(PELVIS.vid);
+    switchView("funscript", { skipLoad: true });
+  });
+  $("#pelvis-btn-writeback")?.addEventListener("click", async () => {
+    if (PELVIS.vid == null || !PELVIS.preview) return;
+    if (!confirm("确定将当前骨盆随动 6 轴脚本写回原视频目录？（已有脚本会自动备份快照）")) return;
+    const r = await post(`/api/pelvis/writeback/${PELVIS.vid}`, _pelvisReadParams());
+    if (!r || !r.ok) { alert("写回失败：" + ((r && r.error) || "未知错误")); return; }
+    alert("已成功写回 6 轴骨盆随动脚本：\n" + (r.written || []).join("、"));
+    markDataDirty();
+  });
+  $("#pelvis-speed")?.addEventListener("change", e => {
+    const v = $("#pelvis-video");
+    if (v) v.playbackRate = parseFloat(e.target.value) || 1;
+  });
+  $("#pelvis-show-pip")?.addEventListener("change", e => {
+    const pip = $("#pelvis-sr6-pip");
+    if (pip) pip.style.display = e.target.checked ? "flex" : "none";
+    _pelvisDrawCurrentFrame();
+  });
+  ["#pelvis-show-ring", "#pelvis-show-axes", "#pelvis-show-skel", "#pelvis-show-trail"].forEach(s => {
+    $(s)?.addEventListener("change", _pelvisDrawCurrentFrame);
+  });
+  const bindPlvRange = (id, vid, d) => {
+    const el = $(id), vl = $(vid);
+    if (!el) return;
+    el.addEventListener("input", () => {
+      if (vl) vl.textContent = d > 0 ? Number(el.value).toFixed(d) : String(Math.round(Number(el.value)));
+      _pelvisScheduleSolve();
+    });
+  };
+  bindPlvRange("#plv-pos", "#plv-pos-v", 2);
+  bindPlvRange("#plv-flow", "#plv-flow-v", 2);
+  bindPlvRange("#plv-rot", "#plv-rot-v", 2);
+  bindPlvRange("#plv-trans", "#plv-trans-v", 2);
+  bindPlvRange("#plv-smooth", "#plv-smooth-v", 0);
+  bindPlvRange("#plv-drift", "#plv-drift-v", 2);
+  bindPlvRange("#plv-spd", "#plv-spd-v", 0);
+  const ancEl = $("#plv-anchor"), ancVl = $("#plv-anchor-v");
+  if (ancEl) {
+    ancEl.addEventListener("input", () => {
+      const val = Number(ancEl.value);
+      if (ancVl) ancVl.textContent = (val >= 0 ? "+" : "") + val.toFixed(2);
+      _pelvisScheduleSolve();
+    });
+  }
+  $("#plv-inv-l0")?.addEventListener("change", _pelvisScheduleSolve);
+})();
 
 // ---- 启动 ----
 (async function init(){ await refreshConfig(); OSR_BRIDGE.refresh(); if (st.configured) { switchView("library"); } })();
