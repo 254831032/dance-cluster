@@ -45,7 +45,17 @@ flowchart TB
 
 ## 2. 运行环境、模型权重与代码结构
 
-### 2.1 双虚拟环境隔离设计
+### 2.1 目录分工与双虚拟环境隔离设计
+本机涉及三个物理目录，职责严格区分如下（**源码一律以 C 盘主仓库为准**）：
+
+| 目录路径 | 角色与职责 | 说明 |
+| :--- | :--- | :--- |
+| **`C:\Users\Administrator\Documents\deepseek-harness\default-workspace\dance-cluster`** | **唯一最新源码仓库（Git 主仓 `origin/master`）** | 包含全部最新代码（`dancecluster/scriptgen/`、`models/scriptgen/*.onnx`、`tools/train_scriptgen/`、`dance-cluster.spec`），也是打包 `DanceCluster.exe` 的唯一源头 |
+| **`E:\dance-native`** | **运行时环境与 GVHMR 大权重宿主机目录** | 仅复用其中的 `.venv`、`.venv-gvhmr` 与 `GVHMR/`（`run_pelvis_gvhmr.py` 及 5.6GB 权重）；该目录下残存的 12 月 6 日旧版 `dancecluster/` 已弃用，**切勿修改或作为基准** |
+| **`E:\VideoDiff`** | **成品交付与用户工作目录** | 存放打包好的 `DanceCluster.exe`、用户辅助脚本与同步文档副本 |
+
+> **本机 Git 路径**：未加入系统 `PATH`，随 GitHub Desktop 位于 `C:\Users\Administrator\AppData\Local\GitHubDesktop\app-3.7.0\resources\app\git\cmd\git.exe`。
+
 为兼顾主程序轻量打包（PyInstaller）与前沿 3D 动捕（PyTorch CUDA），采用双环境解耦架构：
 
 | 环境 | 路径 | 关键依赖与版本 | 职责 |
@@ -100,8 +110,8 @@ tools/train_scriptgen/  # 离线基准评测与 Phase 4 TCN 训练管线（不�
 ### Step 1：视频解码与硬件预处理
 - **实现**：`service._decode_video_frames_ffmpeg` 与 `hmr_helper.run_gvhmr_on_video`。
 - **做法**：
-  - 优先调用 FFmpeg NVDEC 硬件解码（`cuda`）并输出 `30.0 fps` 统一时间轴的轻量灰度帧（`max_side=416`）与缩略图（给切镜检测与双向 LK 光流）；
-  - 当视频原帧率高于 `15 fps` 时，先用 FFmpeg NVDEC + `h264_nvenc`（低速降级 `libx264 ultrafast`）转码为 `15.0 fps` 临时短片喂给 GVHMR，显存和推理计算量直接减半，避免长片 12GB 显存 OOM。
+  - 通过 FFmpeg 多线程软解（失败自动回退 `d3d11va`）流式输出 `30.0 fps` 统一时间轴的轻量灰度帧（`max_side=416`，`keep_rgb=False` 省去 ~75% 内存峰值）与缩略图（给切镜检测与双向 LK 光流）；
+  - 当视频原帧率高于 `15 fps` 时，先用 FFmpeg NVDEC + `h264_nvenc`（降级 `libx264 ultrafast`）转码为 `15.0 fps` 临时短片喂给 GVHMR（含其内置 ViTPose-H 2D 关键点提取），显存与推理计算量直接减半，避免长片 12GB 显存 OOM。
 
 ### Step 2：切镜检测与镜头硬隔离
 - **实现**：`shot_detect.py`。
@@ -119,12 +129,12 @@ tools/train_scriptgen/  # 离线基准评测与 Phase 4 TCN 训练管线（不�
    - **躯干尺度与双膝宽度**：同步保存肩-髋距离 `torso_h`、躯干局部 2D 正交基 `pelvis_axes_2d`，以及 8 个核心可视化/几何关节点 `skel_2d`（左右肩/髋/膝/踝）。
 4. **3D 骨盆刚体姿态（HMR 2.0 FP16 + GVHMR & SMPL-X FP32）**：
    - 输出重力对齐世界坐标系下的 SMPL-X 骨盆旋转矩阵 `R_glob` 与全局 3D 平移 `transl_glob`。
-   - **局部朝向解耦欧拉角**（`hmr_helper._rotmats_to_pelvis_euler`）：
-     1. 先从骨盆前向向量 `R_glob[:, :, 2]` 在水平面 `(x, z)` 投影求偏航角 $\text{yaw} = \text{atan2}(f_x, f_z)$；
-     2. **左乘反偏航旋转矩阵** $R_{\text{local}} = R_y(-\text{yaw}) \cdot R_{\text{glob}}$，将骨盆旋转统一拉回“面朝正前”的局部坐标系；
-     3. 在 $R_{\text{local}}$ 中提取无串扰的 **侧倾 `roll`** 与 **俯仰 `pitch`**（实测 `0° / 180° / ±90°` 任意转身下 `roll/pitch` 交叉串扰 = `0.000°`）。
-   - **局部前后/左右平移投影**：使用平滑后的每帧偏航角，将 3D 全局水平位移投影到骨盆局部前后轴（`surge_3d`）和左右轴（`sway_3d`）。
-5. **15fps → 30fps 无过冲重采样**：采用 `scipy.interpolate.PchipInterpolator`（分段保单调三次 Hermite 插值），将 15fps 3D 序列对齐到 30fps，在保持平滑的同时**绝不产生三次样条（CubicSpline）式的波峰过冲振铃**。
+   - **局部朝向解耦欧拉角（Swing-Twist 分解）**（`hmr_helper._rotmats_to_pelvis_euler`）：
+     1. 通过四元数 `(w, y)` 分量对旋转矩阵做绕世界重力 Y 轴的 **Swing-Twist 分解**，提取纯绕重力轴的水平偏航角 $\text{yaw} = 2\text{atan2}(q_y, q_w)$（在大俯仰 `60°` + 侧倾 `15°` 测地倾斜下 `yaw` 串扰降至 `0.000°`）；
+     2. **左乘反偏航旋转矩阵** $R_{\text{local}} = R_y(-\text{yaw}) \cdot R_{\text{glob}}$，在人物自身局部系提取无串扰的 **侧倾 `roll`** 与 **俯仰 `pitch`**；
+     3. 同步从相机系 `incam_orient` 提取相对镜头的朝向余弦 `facing_sign`（正身 `≈ -1`、背身 `≈ +1`、侧身 `≈ 0`），用于 2D 画面横移与 3D 身体系符号对齐。
+   - **速度投影局部平移**：先求世界系帧间速度 `(vx, vz)`，再投影到逐帧平滑骨盆朝向并积分得到 `surge_3d / sway_3d`（原地偏心转身零虚假位移）。
+5. **15fps → 30fps 严格时间戳无过冲重采样**：采用真实物理时间轴 `i/src_fps -> j/dst_fps`（末帧漂移从 `33.3ms` 降至 `<0.03ms`）+ `PchipInterpolator`（分段保单调三次 Hermite 插值），且对缺失关键点先做短缺口补齐 + 长缺口 `NaN` 隔离，彻底杜绝 `(0,0)` 半路插值尖刺。
 
 #### 3B. AI 多轴引擎（极速流 / 3D 精修 + TCN 校准）
 - 使用 `YOLO11n-pose (ONNX CUDA)` 追踪主目标并提取 2D 骨骼；开启「3D 精修」时补充 MediaPipe Pose Landmarker 3D 骨架局部基解算；结合 `librosa` HPSS 提取打击乐节拍用于可选节拍吸附；最后送入 **1D-TCN 残差校准头**（`tcn_calibrator.onnx`，在 141 支本地黄金基准库上以多轴真实脚本蒸馏训练），直接提升 `L0` 节奏精准度与副轴相关性。
@@ -132,24 +142,25 @@ tools/train_scriptgen/  # 离线基准评测与 Phase 4 TCN 训练管线（不�
 ### Step 4：去背景双向 LK 光流（高频微动细节保留）
 - **实现**：`optical_flow.py`。
 - **算法**：
-  1. 在每帧背景区域（人物主框之外）稀疏撒点并做金字塔 Lucas-Kanade 光流，使用 **RANSAC 单应性矩阵（Homography）** 估计全局相机平移/缩放/旋转；
-  2. 在人物骨盆底区域（`pelvis_xy` 沿脊柱下移 `0.18 * torso_h`）撒特征点，执行**前向-后向双向 LK 追踪**，仅保留往返误差（FB-Error）达标的内点，内点比例记为 `flow_conf`；
-  3. 扣除背景单应性预测位移后，计算净前景的 4 个高频运动特征：竖直速度 `flow_vy`、水平速度 `flow_vx`、径向散度 `flow_div`、旋度 `flow_curl`。
+  1. 在每帧背景区域（人物主框之外）稀疏撒点并做金字塔 Lucas-Kanade 光流，使用 **RANSAC 4-DOF 相似仿射变换（`cv2.estimateAffinePartial2D`）** 估计全局相机平移/缩放/旋转；
+  2. 在人物骨盆底区域（提取期固定沿等尺度脊柱下移 `0.18 * torso_h`）撒特征点，执行**前向-后向双向 LK 追踪**，仅保留往返误差（FB-Error）达标的内点，内点比例记为 `flow_conf`；
+  3. 扣除背景仿射预测位移后，计算净前景的 4 个高频运动特征：竖直速度 `flow_vy`、水平速度 `flow_vx`、径向散度 `flow_div`、旋度 `flow_curl`。
 
 ### Step 5：信号持久化缓存（一次提取，毫秒级重解算）
-- 骨盆随动引擎将所有 30fps 对齐的 2D/3D 信号与光流一次性压缩写入 `<cache_dir>/pelvis_follow.npz`（`PELVIS_CACHE_VERSION = 3`，带文件大小校验）。
-- 前端任何滑块拖动（增益、平滑、锚点偏移、防漂移、限速等）仅调用 `solve_pelvis_6dof`，**150–450ms 内返回全新 6 轴曲线与关键帧**，完全无需重跑 GPU 视觉模型。
+- 骨盆随动引擎将所有 30fps 对齐的 2D/3D 信号与光流一次性压缩写入 `<cache_dir>/pelvis_follow.npz`（`PELVIS_CACHE_VERSION = 3`，内存 LRU 缓存避免重复解压）。
+- 前端任何滑块拖动仅调用 `solve_pelvis_6dof(..., include_static=False)`（不重发静态骨架数据，响应体积从 `5.9 MB` 压至 `200–520 KB`），**90–230ms 内返回全新限速关键帧 `tracks`**；前端 3D 模拟器、轴指示条与 OSR6 真机直接按 `tracks` 线性插值播放（**所见即所得**）。
 
 ### Step 6：6-DOF 骨盆随动核心解算算法（`pelvis_tracker.solve_pelvis_6dof`）
 
 1. **预处理：首尾异常点钳位 + 零振铃高斯基线高通**
    - `_clamp_shot_edge_outliers`：用局部 MAD 检测并替换镜头首尾 1–3 帧的冷启动/黑屏淡入孤立异常点；
    - `_highpass_per_shot`：采用零振铃高斯基线减除 `seg - gaussian_filter1d(seg, sigma=0.22*fps/fc, mode="nearest")`，彻底杜绝 IIR 滤波器（`sosfiltfilt`）镜像填充引发的阶跃振铃。
-2. **骨盆底锚点上身解耦**
-   - `anchor_offset`（默认 `+0.18`，将追踪点从髋中点下移至骨盆底/会阴附近）使用**镜头常量中位躯干高 `ref_h`** 与**慢平滑方向 `ey_smooth`** 计算偏移，彻底隔离抬手扶脖/耸肩等上身动作对骨盆纵坐标的污染。
+2. **骨盆底锚点上身解耦与等尺度 2D 几何**
+   - `anchor_offset`（默认 `+0.18`，实时微调 2D 追踪点下移至骨盆底/会阴附近；提取期光流 ROI 固定 0.18）使用**镜头常量中位躯干高 `ref_h`** 与**慢平滑方向 `ey_smooth`** 计算偏移，彻底隔离抬手扶脖/耸肩等上身动作对骨盆纵坐标的污染；
+   - 全部 2D 横向几何（`raw_dx_2d`、`knee_w`、`torso_h`）按画幅宽高比 `aspect_wh` 换算至等尺度高度坐标，彻底消除横屏（16:9）与竖屏（9:16）间 `3.2x` 的尺度失真。
 3. **`L0`（上下主轴）解算**
    - 计算去直流高频上下运动 `up_hp` 及其包络 `dy_env`，定义辅助通道活跃门控 `l0_active = clip((dy_env - 0.013) / 0.012, 0, 1)`；
-   - **2D 骨盆主信号 `1.0x` 直通（绝不被门控归零）**，仅在活跃段（`l0_active > 0`）对高频往复分量施加温和局部包络补偿（Soft AGC，最高 `1.7x`），防止长镜头中拉直上身等轻幅清晰段被全局最大幅度压扁；
+   - **2D 骨盆高频往复分量 `1.0x` 直通（绝不被门控归零）**，活跃段叠加温和局部包络补偿（Soft AGC，最高 `1.7x`）并适度居中低频重心偏移（`1 - 0.45 * act`），极限波峰经双曲正切软膝压缩（硬削顶率降至 `<0.5%`）；
    - 融合公式：`l0_sig = 0.88 * l0_2d_part + 0.12 * y_3d_nodrift * l0_active + 0.12 * w_flow * l0_active * gated_hf(hf_l0)`。
 4. **`L1`（前后推进）与 `R2`（俯仰）—— 滑窗 Gram-Schmidt 自适应圆周相位解算**
    - **物理原理**：骑乘/磨蹭画圈存在正反两种方向（下去前推 vs 上去前推），甚至同一镜头中途换向。在 $(L_0, L_1)$ 椭圆轨迹中，前后推进 `L1` 与垂直速度 `up_vel = d(up_hp)/dt` 存在 90° 相位锁定关系，方向正负由旋转方向决定；
@@ -159,9 +170,10 @@ tools/train_scriptgen/  # 离线基准评测与 Phase 4 TCN 训练管线（不�
      - 静止段或纯垂直上下 → `c_phase ≈ 0`，经 `0.08` 软死区自动归零；
    - **融合公式**：
      - `l1_sig = 0.92 * phase_coef * up_vel_n + 0.38 * th_n + 0.25 * kw_orth_n + 0.18 * surge_hp_n * surge_gate`
-     - `r2_sig = 0.44 * (-pitch_rel_n) - 0.22 * th_n - 0.85 * l1_sig`（融合低频真实 3D 俯仰角与虚拟根部支点反向耦合：前推 `L1+` 自然伴随后仰 `R2-`，后拉 `L1-` 伴随前倾 `R2+`）。
-5. **`L2 / R0 / R1` 副轴物理尺度直映（不强行按镜头拉满）**
-   - 按人体真实骨盆生理行程标尺（`roll: 0.24 rad`, `yaw: 0.35 rad`, `pitch: 0.34 rad`, `sway: 0.14 m`）+ 软死区直接映射至 `[4, 96]`，人物不动时稳停在 `50`，杜绝静止段噪声被放大。
+     - `r2_sig = 0.44 * (-pitch_rel_n) - 0.22 * th_n - 0.85 * l1_sig`（以虚拟根部支点几何反向俯仰为主、3D 骨盆俯仰为辅：在 SR6 物理结构中，上身前趴/后仰并不等同于下体接触支点俯仰，而骨盆前推 `L1+` 受下端支点约束必然伴随后仰 `R2-`、后拉 `L1-` 伴随前倾 `R2+`，与人工脚本实测 `corr(GT_L1, GT_R2) = -0.95` 一致）。
+5. **`L2 / R0 / R1` 副轴物理尺度直映（含朝向镜像对齐与去转身处理）**
+   - 2D 画面横移 `raw_dx_2d` 先乘朝向镜像符号 `mirror_sign = -facing_sign`（正身 `+1`、背身 `-1`、侧身 `0`），确保正/背身下 2D 横移与 3D `sway/roll` 始终同向协同；
+   - `R0` 对 `yaw_3d` 做 `0.25Hz` 高通剥离慢速转身（避免 95° 转身误顶满 `R0`），仅保留真实扭胯往复；按人体生理标尺（`roll: 0.24 rad`, `yaw: 0.35 rad`, `pitch: 0.34 rad`, `sway: 0.14 m`）+ 软死区直接映射至 `[4, 96]`。
 6. **虚拟根部指向锥约束（`root_solver.apply_virtual_root_workspace_cone`）**
    - 联合限制 `(L0, L1, L2, R0, R1, R2)` 在 SR6 六连杆物理可达空间锥内，防止多轴同时极限输出导致连杆奇异或机械卡死。
 
@@ -187,7 +199,8 @@ tools/train_scriptgen/  # 离线基准评测与 Phase 4 TCN 训练管线（不�
 | **9** | **锚点下移至骨盆底/会阴附近** | 默认髋中点位于腰胯中部，视觉与手感偏高 | 新增 `anchor_offset` 滑块（默认 `+0.18`），沿躯干轴向向下偏移追踪点与光流采样 ROI | 追踪环与物理受力中心精准贴合骨盆底区域，且支持实时微调 |
 | **10** | **`远坂凛` `L1/R2` 联动偏弱 → `01 (20)` 反向画圈彻底反相失效** | 最初为拉高 `远坂凛` `L1` 叠加了光流散度 `flow_div`，但低机位仰拍下 `flow_div` 与垂直速度强绑定（`+0.78`），一遇到反向画圈（上去前推/下去后拉）的 `01 (20)` 就翻号成强反相（`-0.53`），把 `L1` 抵消反转 | 剔除 `flow_div` 直接项，在 `pelvis_tracker.py` 实现 **8s 滑窗 Gram-Schmidt 正交自适应圆周相位解算（`_sliding_orth_and_corr`）**，利用正交膝宽 `-kw_orth` 与躯干透视 `th_hp` 自动判别正/反向画圈及中途换向，并用 `-0.85 * l1_sig` 耦合 `R2` | `01 (20)` 前 30s `L1 r` 从 **`-0.320 → +0.722`**，`R2 r` 从 **`-0.074 → +0.701`**；60–75s 中途换向自动跟到 **`+0.831`**；`远坂凛` 同步提升至 `L1 +0.741 / R2 +0.744` |
 | **11** | **`01 (20)` `0–5s L0` 贴底死机 & `15–30s L1/R2` 缩水/滞后** | ① 第 0 帧冷启动异常点（`py=0.57`）经 `sosfiltfilt(0.04Hz)` 镜像填充产生长达 15 秒的阶跃振铃，把 0–5s 压死在 `2.0`；② 原始膝宽 `-kw_hp` 与 `+L0` 有 91% 垂直同相耦合，直接加入 `L1` 抵消了斜椭圆分量并造成 `60–90ms` 滞后 | ① 新增 `_clamp_shot_edge_outliers` + 将 `_highpass_per_shot` 替换为**零振铃高斯基线高通**；② 膝宽项改用 Gram-Schmidt 正交化后的 `kw_orth` 并提升双膝可见相位权重至 `0.78` | `01 (20) 0–5s` `L0 r` 从 **`+0.324 → +0.946`**；`20–30s` `L1 r` 升至 **`+0.803`**，振幅恢复满格 |
-| **12** | **`01 (20)` `1:30–1:45` 抬手扶脖段 `L0` 变小 & 2D 骨盆门控误伤** | ① 下移锚点用了逐帧瞬时 `torso_h`，抬手扶脖时肩膀大幅晃动通过 `0.18 * torso_h` 串进 `L0`；② 该段真实上下幅度缩小为平时 52%，又被 `l0_active` 门控误乘 `0.42` 二次腰斩 | ① 锚点下移改用镜头常量 `ref_h` + 慢平滑方向 `ey_smooth`，彻底与上身解耦；② **取消对 2D 骨盆主信号的 `l0_active` 衰减（永远 `1.0x` 直通）**，`l0_active` 仅门控辅助漂移/噪声/AGC 通道；③ 活跃段启用最高 `1.7x` 柔和局部包络 AGC | `01 (20) 1:30–1:45` `L0 r` 从 `+0.752 → +0.834`，`std` 从 `12.5 → 21.8`（原脚本 `24.4`）；`ARAP 0–30s` 静止段反而更稳（`std 4.1`） |
+| **12** | **`01 (20)` `1:30–1:45` 抬手扶脖段 `L0` 变小 & 2D 骨盆门控误伤** | ① 下移锚点用了逐帧瞬时 `torso_h`，抬手扶脖时肩膀大幅晃动通过 `0.18 * torso_h` 串进 `L0`；② 该段真实上下幅度缩小为平时 52%，又被 `l0_active` 门控误乘 `0.42` 二次腰斩 | ① 锚点下移改用镜头常量 `ref_h` + 慢平滑方向 `ey_smooth`，彻底与上身解耦；② **取消对 2D 骨盆高频往复的 `l0_active` 衰减**，`l0_active` 仅门控辅助漂移/噪声/AGC 通道；③ 活跃段启用最高 `1.7x` 柔和局部包络 AGC | `01 (20) 1:30–1:45` `L0 r` 从 `+0.752 → +0.834`，`std` 从 `12.5 → 21.8`（原脚本 `24.4`）；`ARAP 0–30s` 静止段更稳（`std 4.1`） |
+| **13** | **全链路深度代码审查与 9 项工程加固** | 审查发现：竖屏 2D 尺度畸变 `3.2x`、背身 2D/3D 符号反相、预览与写回曲线不一致、前端滑块 `0` 值失效、大俯仰+侧倾 `yaw` 串扰与转身饱和 `R0`、缺失点 `(0,0)` 插值尖刺、重采样末帧 `33.3ms` 漂移、RGB 解码内存峰值与 5.9MB 调参 JSON 浪费 | ① `hmr_helper.py` 改 Swing-Twist 分解、速度投影平移、真实时间戳重采样、短缺口补齐+长缺口 `NaN`、导出 `aspect_wh` 与 `facing_sign`；② `pelvis_tracker.py` 实现横竖屏等尺度归一化、朝向镜像符号、R0 `0.25Hz` 去转身、L0 软膝压缩、npz LRU 缓存与 `include_static=False`；③ `baker.py` 向量化 DP 与纯 Python 限速；④ `service.py` 加 `keep_rgb=False`；⑤ `webui.py` 修复 `0` 值解析、统一默认值、前端改按 `tracks` 插值实现所见即所得并加请求序号防竞态 | 竖屏/横屏比 **`1.000x`**；重采样漂移 **`0.02ms`**；`RIN` 解算提速 **`491ms → 228ms`**、拖动包体 **`5.9MB → 527KB`**；`L0` 硬削顶 **`8% → 0.0–0.4%`**；`01 (20)` `L1` 再升至 **`+0.744` / `+0.900`** |
 
 ---
 

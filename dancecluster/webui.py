@@ -664,12 +664,10 @@ def _run_pelvis_task(ctx: task_manager.TaskContext, payload: dict) -> None:
     if row is None:
         raise RuntimeError("视频不存在")
     force = bool(payload.get("force_recompute", False))
-    mp_stride = int(payload.get("mp_stride") or 2)
     data = scriptgen.pelvis_tracker.extract_pelvis_signals(
         row["path"],
         cache_dir=row["cache_dir"],
         analysis_fps=30.0,
-        mp_stride=mp_stride,
         force_recompute=force,
         ctx=ctx,
     )
@@ -2260,27 +2258,31 @@ def pelvis_analyze(video_id):
     params = scriptgen.pelvis_tracker.PelvisSolveParams.from_dict(body)
 
     if not force and scriptgen.pelvis_tracker.has_valid_pelvis_cache(row["cache_dir"], row["path"]):
+        cp = scriptgen.pelvis_tracker.pelvis_cache_path(row["cache_dir"])
         try:
-            cp = scriptgen.pelvis_tracker.pelvis_cache_path(row["cache_dir"])
             data = scriptgen.pelvis_tracker.load_pelvis_cache(cp)
-            solved = scriptgen.pelvis_tracker.solve_pelvis_6dof(data, params=params)
-            counts = {ax: len(acts) for ax, acts in solved["tracks"].items()}
-            return jsonify({
-                "ok": True,
-                "cached": True,
-                "video_id": int(video_id),
-                "video_name": row["name"],
-                "bake_ms": solved["bake_ms"],
-                "tracks_count": counts,
-                "preview": solved["preview"],
-            })
         except Exception:
-            pass
+            data = None
+        if data is not None:
+            try:
+                solved = scriptgen.pelvis_tracker.solve_pelvis_6dof(data, params=params, include_static=True)
+                counts = {ax: len(acts) for ax, acts in solved["tracks"].items()}
+                return jsonify({
+                    "ok": True,
+                    "cached": True,
+                    "video_id": int(video_id),
+                    "video_name": row["name"],
+                    "bake_ms": solved["bake_ms"],
+                    "tracks_count": counts,
+                    "tracks": solved["tracks"],
+                    "preview": solved["preview"],
+                })
+            except Exception as exc:
+                return jsonify({"ok": False, "error": f"已命中缓存但骨盆解算异常：{exc}"}), 500
 
     payload = {
         "video_id": int(video_id),
         "force_recompute": force,
-        "mp_stride": int(body.get("mp_stride") or 2),
     }
     tid, err = submit_task("pelvis", payload, title=f"骨盆随动提取 · {row['name']}")
     if err:
@@ -2299,15 +2301,17 @@ def pelvis_solve(video_id):
         return jsonify({"ok": False, "error": "该视频尚未提取骨盆随动数据，请先点击「开始骨盆追踪提取」"}), 404
     body = request.get_json(force=True, silent=True) or {}
     params = scriptgen.pelvis_tracker.PelvisSolveParams.from_dict(body)
+    include_static = bool(body.get("include_static", True))
     try:
         data = scriptgen.pelvis_tracker.load_pelvis_cache(cp)
-        solved = scriptgen.pelvis_tracker.solve_pelvis_6dof(data, params=params)
+        solved = scriptgen.pelvis_tracker.solve_pelvis_6dof(data, params=params, include_static=include_static)
         counts = {ax: len(acts) for ax, acts in solved["tracks"].items()}
         return jsonify({
             "ok": True,
             "video_id": int(video_id),
             "bake_ms": solved["bake_ms"],
             "tracks_count": counts,
+            "tracks": solved["tracks"],
             "preview": solved["preview"],
         })
     except Exception as exc:
@@ -3577,7 +3581,7 @@ INDEX_HTML = r"""<!doctype html>
           <select id="pelvis-video-sel" style="flex:1;min-width:220px;background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 9px"></select>
           <span class="badge" id="pelvis-cache-badge">未选择</span>
           <button type="button" id="pelvis-btn-analyze">▶ 开始骨盆追踪提取</button>
-          <button type="button" id="pelvis-btn-reextract" class="ghost small" title="忽略旧缓存重新提取 MediaPipe 3D 与光流">🔄 重新提取</button>
+          <button type="button" id="pelvis-btn-reextract" class="ghost small" title="忽略旧缓存重新提取 GVHMR + SMPL-X 3D 骨盆与双向光流">🔄 重新提取</button>
           <button type="button" id="pelvis-btn-writeback" class="ghost small" disabled title="将当前 6 轴骨盆随动脚本写回原视频目录（自动备份旧脚本）">💾 写回 6 轴脚本</button>
           <button type="button" id="pelvis-btn-open-editor" class="ghost small" disabled>✎ 脚本编辑器</button>
           <label class="osr-sync-lbl" title="播放时实时同步骨盆随动 6 轴位置到已连接的 OSR6 真机"><input type="checkbox" id="pelvis-osr-sync"> 联动 OSR6</label>
@@ -3635,8 +3639,8 @@ INDEX_HTML = r"""<!doctype html>
             <input type="range" id="plv-pos" min="0.3" max="2.0" step="0.05" value="1.0">
           </div>
           <div class="pelvis-field">
-            <label>双向 LK 光流高频细节：<b id="plv-flow-v">0.45</b></label>
-            <input type="range" id="plv-flow" min="0.0" max="1.0" step="0.05" value="0.45">
+            <label>双向 LK 光流高频细节：<b id="plv-flow-v">0.35</b></label>
+            <input type="range" id="plv-flow" min="0.0" max="1.0" step="0.05" value="0.35">
           </div>
           <div class="pelvis-field">
             <label>3D 骨盆旋转增益 (R0~R2)：<b id="plv-rot-v">1.05</b></label>
@@ -3651,8 +3655,8 @@ INDEX_HTML = r"""<!doctype html>
             <input type="range" id="plv-smooth" min="1" max="15" step="2" value="5">
           </div>
           <div class="pelvis-field">
-            <label title="0.00 = 完全绝对位置随动（下蹲悬停不漂回50）；调高则缓慢回中">低频防漂移截止：<b id="plv-drift-v">0.06</b> Hz</label>
-            <input type="range" id="plv-drift" min="0.0" max="0.30" step="0.02" value="0.06">
+            <label title="0.00 = 完全绝对位置随动（下蹲悬停不漂回50）；调高则缓慢回中">低频防漂移截止：<b id="plv-drift-v">0.04</b> Hz</label>
+            <input type="range" id="plv-drift" min="0.0" max="0.30" step="0.02" value="0.04">
           </div>
           <div class="pelvis-field">
             <label>机械限速上限：<b id="plv-spd-v">380</b> pos/s</label>
@@ -7878,7 +7882,10 @@ $("#osr-refresh-status").addEventListener("click", () => osrRefreshUI(false));
 // ---- 独立菜单：骨盆随动（SR6 + PELVIS）逻辑 ----
 const PELVIS = {
   vid: null,
+  staticVid: null,
+  solveSeq: 0,
   preview: null,
+  tracks: null,
   emu: null,
   emuTried: false,
   rafId: null,
@@ -7919,18 +7926,41 @@ async function _pelvisInitEmu() {
   }
 }
 
+function _pelvisNum(sel, def) {
+  const el = $(sel);
+  const v = el != null ? parseFloat(el.value) : NaN;
+  return Number.isFinite(v) ? v : def;
+}
+
 function _pelvisReadParams() {
+  const sw = parseInt($("#plv-smooth")?.value, 10);
   return {
-    position_gain: parseFloat($("#plv-pos").value) || 1.0,
-    flow_detail: parseFloat($("#plv-flow").value) || 0.45,
-    rot_gain: parseFloat($("#plv-rot").value) || 1.05,
-    trans_gain: parseFloat($("#plv-trans").value) || 1.00,
-    smooth_win: parseInt($("#plv-smooth").value, 10) || 5,
-    drift_hz: parseFloat($("#plv-drift").value) || 0.0,
-    max_speed: parseFloat($("#plv-spd").value) || 380,
-    anchor_offset: parseFloat($("#plv-anchor")?.value ?? "0.18") || 0.0,
-    invert_l0: !!$("#plv-inv-l0").checked,
+    position_gain: _pelvisNum("#plv-pos", 1.0),
+    flow_detail: _pelvisNum("#plv-flow", 0.35),
+    rot_gain: _pelvisNum("#plv-rot", 1.05),
+    trans_gain: _pelvisNum("#plv-trans", 1.00),
+    smooth_win: Number.isFinite(sw) ? sw : 5,
+    drift_hz: _pelvisNum("#plv-drift", 0.04),
+    max_speed: _pelvisNum("#plv-spd", 380),
+    anchor_offset: _pelvisNum("#plv-anchor", 0.18),
+    invert_l0: !!$("#plv-inv-l0")?.checked,
   };
+}
+
+function _pelvisSampleTrack(acts, tMs) {
+  if (!acts || !acts.length) return 50;
+  const n = acts.length;
+  if (tMs <= acts[0][0]) return acts[0][1];
+  if (tMs >= acts[n - 1][0]) return acts[n - 1][1];
+  let lo = 0, hi = n - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (acts[mid][0] <= tMs) lo = mid; else hi = mid;
+  }
+  const [t0, p0] = acts[lo];
+  const [t1, p1] = acts[hi];
+  const dt = t1 - t0;
+  return dt > 0 ? p0 + (p1 - p0) * ((tMs - t0) / dt) : p0;
 }
 
 function _pelvisPopulateVideos() {
@@ -7958,7 +7988,10 @@ async function pelvisEnterView() {
 
 async function _pelvisSelectVideo(vid) {
   PELVIS.vid = vid;
+  PELVIS.staticVid = null;
+  PELVIS.solveSeq++;
   PELVIS.preview = null;
+  PELVIS.tracks = null;
   const v = $("#pelvis-video");
   if (v) {
     v.pause();
@@ -7986,23 +8019,35 @@ async function _pelvisSelectVideo(vid) {
 
 async function _pelvisSolveNow(silent) {
   if (PELVIS.vid == null) return;
+  const reqVid = PELVIS.vid;
+  const seq = ++PELVIS.solveSeq;
+  const needStatic = (PELVIS.staticVid !== reqVid) || !PELVIS.preview || !PELVIS.preview.skel_2d;
   const msg = $("#pelvis-solve-msg");
   try {
-    const r = await post(`/api/pelvis/solve/${PELVIS.vid}`, _pelvisReadParams());
+    const payload = { ..._pelvisReadParams(), include_static: needStatic };
+    const r = await post(`/api/pelvis/solve/${reqVid}`, payload);
+    if (seq !== PELVIS.solveSeq || reqVid !== PELVIS.vid) return;
     if (!r || !r.ok) {
       if (!silent && msg) msg.textContent = "解算失败：" + ((r && r.error) || "未知错误");
       return;
     }
-    PELVIS.preview = r.preview;
+    if (needStatic || !PELVIS.preview) {
+      PELVIS.preview = r.preview;
+      PELVIS.staticVid = reqVid;
+    } else {
+      PELVIS.preview = { ...PELVIS.preview, ...r.preview };
+    }
+    PELVIS.tracks = r.tracks || null;
     $("#pelvis-btn-writeback").disabled = false;
     const badge = $("#pelvis-cache-badge");
     if (badge) { badge.textContent = "已缓存 · 随动就绪"; badge.className = "badge done"; }
     if (msg) {
       const cnts = Object.entries(r.tracks_count || {}).map(([k, v]) => `${k}:${v}`).join(" ");
-      msg.textContent = `重解算完成 (${r.bake_ms}ms · ${r.preview.backend || "MediaPipe 3D"} · ${(r.preview.shot_bounds || []).length} 镜头) · ${cnts}`;
+      msg.textContent = `重解算完成 (${r.bake_ms}ms · ${PELVIS.preview.backend || "GVHMR + SMPL-X 3D"} · ${(PELVIS.preview.shot_bounds || []).length} 镜头) · ${cnts}`;
     }
     _pelvisDrawCurrentFrame();
   } catch (e) {
+    if (seq !== PELVIS.solveSeq || reqVid !== PELVIS.vid) return;
     if (!silent && msg) msg.textContent = "解算异常：" + e.message;
   }
 }
@@ -8064,6 +8109,8 @@ async function _pelvisStartAnalyze(force) {
       PELVIS.running = false;
       $("#pelvis-btn-analyze").disabled = false;
       PELVIS.preview = r.preview;
+      PELVIS.tracks = r.tracks || null;
+      PELVIS.staticVid = PELVIS.vid;
       $("#pelvis-btn-writeback").disabled = false;
       const badge = $("#pelvis-cache-badge");
       if (badge) { badge.textContent = "已缓存 · 随动就绪"; badge.className = "badge done"; }
@@ -8132,11 +8179,12 @@ function _pelvisDrawCurrentFrame() {
   $("#pelvis-hud-tl").textContent = `SH${String(shotIdx * 10).padStart(3, "0")} / SR6 + PELVIS`;
   $("#pelvis-hud-tr").textContent = `${String(shotRel).padStart(3, "0")} / ${String(shotLen).padStart(3, "0")} · 3D:${Math.round(conf * 100)}%`;
 
-  // 读取当前 6 轴数值并更新下方指示条 + 3D SR6 小窗 + OSR6 真机
+  // 直接按最终写回的限速关键帧轨 tracks 做线性插值（所见即所得：3D 预览、指示条、OSR6 真机与写回脚本 100% 一致）
   const vals = {};
+  const curMs = curT * 1000;
   for (const ax of OSR_AXES) {
-    const arr = p.axes_30hz && p.axes_30hz[ax];
-    const val = arr && arr[idx] != null ? Number(arr[idx]) : 50;
+    const acts = PELVIS.tracks && PELVIS.tracks[ax];
+    const val = acts && acts.length ? _pelvisSampleTrack(acts, curMs) : 50;
     vals[ax] = val;
     if (PELVIS.barFills[ax]) PELVIS.barFills[ax].style.transform = `scaleX(${(val / 100).toFixed(3)})`;
     if (PELVIS.barVals[ax]) PELVIS.barVals[ax].textContent = String(Math.round(val));

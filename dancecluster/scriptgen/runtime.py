@@ -55,11 +55,11 @@ def ensure_cuda_dll_paths() -> list[str]:
             if hasattr(sys, "_MEIPASS"):
                 search_roots.append(Path(getattr(sys, "_MEIPASS")))
             search_roots.append(Path(sys.executable).resolve().parent)
-            # 冻结单文件 exe 不内嵌 1.6GB 的 nvidia CUDA/cuDNN 运行库，自动复用本机虚拟环境 DLL
+            # 冻结单文件 exe 不内嵌 1.6GB 的 nvidia CUDA/cuDNN 运行库，自动复用主环境 DLL
+            # 注意：严禁把独立的 .venv-gvhmr (cu124 / cuDNN 9.1) 混入主进程，否则会与主环境 cuDNN 9.29 发生符号冲突！
             for ext_sp in (
                 os.environ.get("DANCECLUSTER_CUDA_SITE_PACKAGES", ""),
                 r"E:\dance-native\.venv\Lib\site-packages",
-                r"E:\dance-native\.venv-gvhmr\Lib\site-packages",
             ):
                 if ext_sp:
                     ep = Path(ext_sp)
@@ -73,16 +73,28 @@ def ensure_cuda_dll_paths() -> list[str]:
                 search_roots.append(p)
 
         cand_dirs: list[Path] = []
+        has_nvidia_cudnn = False
         for root in search_roots:
             nv_dir = root / "nvidia"
             if nv_dir.is_dir():
-                for sub in nv_dir.iterdir():
+                found_here = []
+                for sub in sorted(nv_dir.iterdir()):
                     b = sub / "bin"
                     if b.is_dir():
-                        cand_dirs.append(b)
-            torch_lib = root / "torch" / "lib"
-            if torch_lib.is_dir():
-                cand_dirs.append(torch_lib)
+                        found_here.append(b)
+                        if sub.name.lower() == "cudnn":
+                            has_nvidia_cudnn = True
+                if found_here:
+                    cand_dirs.extend(found_here)
+                    if has_nvidia_cudnn:
+                        break
+        # 仅在未找到 nvidia/cudnn/bin 时才回退 torch/lib，杜绝双版本 cudnn64_9.dll 混载
+        if not has_nvidia_cudnn:
+            for root in search_roots:
+                torch_lib = root / "torch" / "lib"
+                if torch_lib.is_dir():
+                    cand_dirs.append(torch_lib)
+                    break
 
         cur_path = os.environ.get("PATH", "")
         seen = {x.lower() for x in cur_path.split(os.pathsep) if x}

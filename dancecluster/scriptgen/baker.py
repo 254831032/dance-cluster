@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 
 import numpy as np
@@ -265,37 +266,40 @@ def _normalize_to_positions(
 
 
 def _douglas_peucker(pts: list[tuple[int, float]], epsilon: float) -> list[tuple[int, float]]:
-    """按位置误差容差精简共线冗余采样点，保留真实变速拐点。"""
-    if len(pts) <= 2 or epsilon <= 0:
+    """按位置误差容差精简共线冗余采样点（NumPy 向量化距离计算），保留真实变速拐点。"""
+    n = len(pts)
+    if n <= 2 or epsilon <= 0:
         return pts
 
-    keep = [False] * len(pts)
+    t_arr = np.fromiter((p[0] for p in pts), dtype=np.float64, count=n)
+    p_arr = np.fromiter((p[1] for p in pts), dtype=np.float64, count=n)
+    keep = np.zeros(n, dtype=bool)
     keep[0] = True
     keep[-1] = True
-    stack = [(0, len(pts) - 1)]
+    stack = [(0, n - 1)]
 
     while stack:
         i0, i1 = stack.pop()
         if i1 - i0 <= 1:
             continue
-        t0, p0 = pts[i0]
-        t1, p1 = pts[i1]
-        dt = max(1.0, float(t1 - t0))
-        max_err = -1.0
-        max_idx = -1
-        for k in range(i0 + 1, i1):
-            tk, pk = pts[k]
-            interp_p = p0 + (p1 - p0) * ((tk - t0) / dt)
-            err = abs(pk - interp_p)
-            if err > max_err:
-                max_err = err
-                max_idx = k
-        if max_err > epsilon and max_idx > i0:
+        t0 = t_arr[i0]
+        p0 = p_arr[i0]
+        dt = max(1.0, t_arr[i1] - t0)
+        slope = (p_arr[i1] - p0) / dt
+        errs = np.abs(p_arr[i0 + 1:i1] - (p0 + slope * (t_arr[i0 + 1:i1] - t0)))
+        rel = int(np.argmax(errs))
+        if float(errs[rel]) > epsilon:
+            max_idx = i0 + 1 + rel
             keep[max_idx] = True
             stack.append((i0, max_idx))
             stack.append((max_idx, i1))
 
-    return [pt for pt, k in zip(pts, keep) if k]
+    return [pts[i] for i in np.flatnonzero(keep)]
+
+
+def _clip0100(v: float) -> int:
+    iv = int(round(v))
+    return 0 if iv < 0 else (100 if iv > 100 else iv)
 
 
 def _extract_keyframes(
@@ -310,33 +314,36 @@ def _extract_keyframes(
     if n == 0:
         return []
     if n == 1:
-        return [[int(round(times_ms[0])), int(round(pos[0]))]]
+        return [[int(round(float(times_ms[0]))), _clip0100(float(pos[0]))]]
 
     # 1) 提取全部显著局部极值点 + 起止锚点
-    dense = [(int(round(times_ms[i])), float(pos[i])) for i in range(n)]
+    t_ints = np.rint(times_ms).astype(np.int64).tolist()
+    p_floats = np.asarray(pos, dtype=np.float64).tolist()
+    dense = list(zip(t_ints, p_floats))
     simplified = _douglas_peucker(dense, epsilon=max(0.8, dp_epsilon))
 
     # 2) 过滤振幅过小的微颤往复，并强制最小时间间距 min_dt_ms
-    cleaned: list[list[int]] = [[simplified[0][0], int(round(np.clip(simplified[0][1], 0, 100)))]]
+    prom_thr = max(1.5, min_prominence * 0.40)
+    cleaned: list[list[int]] = [[simplified[0][0], _clip0100(simplified[0][1])]]
+    last_idx = len(simplified) - 1
     for idx in range(1, len(simplified)):
         t, p = simplified[idx]
-        p_i = int(round(np.clip(p, 0, 100)))
+        p_i = _clip0100(p)
         prev_t, prev_p = cleaned[-1]
         dt = t - prev_t
         if dt < min_dt_ms:
-            # 间隔过密时：若当前点比上一点更极端（更高峰或更低谷），替换上一点以保住极值
             if len(cleaned) >= 2:
                 prev2_p = cleaned[-2][1]
                 going_up = prev_p >= prev2_p
                 if (going_up and p_i > prev_p) or (not going_up and p_i < prev_p):
                     cleaned[-1] = [t, p_i]
             continue
-        if idx < len(simplified) - 1 and abs(p_i - prev_p) < max(1.5, min_prominence * 0.40) and dt < 450:
+        if idx < last_idx and abs(p_i - prev_p) < prom_thr and dt < 450:
             continue
         cleaned.append([t, p_i])
 
     # 确保收尾锚点存在
-    end_t, end_p = dense[-1][0], int(round(np.clip(dense[-1][1], 0, 100)))
+    end_t, end_p = dense[-1][0], _clip0100(dense[-1][1])
     if end_t - cleaned[-1][0] >= min_dt_ms:
         cleaned.append([end_t, end_p])
     return cleaned
@@ -387,10 +394,10 @@ def _enforce_physical_safety(actions: list[list[int]], max_speed: float, min_dt_
         return actions
 
     # 1) 最小时间间距清洗
-    filtered: list[list[int]] = [[max(0, int(actions[0][0])), int(np.clip(actions[0][1], 0, 100))]]
+    filtered: list[list[int]] = [[max(0, int(actions[0][0])), _clip0100(float(actions[0][1]))]]
     for raw_t, raw_p in actions[1:]:
         t = int(raw_t)
-        p = int(np.clip(round(raw_p), 0, 100))
+        p = _clip0100(float(raw_p))
         if t - filtered[-1][0] < min_dt_ms:
             continue
         filtered.append([t, p])
@@ -402,31 +409,34 @@ def _enforce_physical_safety(actions: list[list[int]], max_speed: float, min_dt_
     eff_speed = max(50.0, float(max_speed) - 1.5)
     ts = [pt[0] for pt in filtered]
     ps = [float(pt[1]) for pt in filtered]
+    m_len = len(ps)
 
     # 前向限速 + 后向限速取平均中心化，再做一次严格前向硬夹紧
     fwd = list(ps)
-    for i in range(1, len(fwd)):
+    for i in range(1, m_len):
         max_dp = eff_speed * ((ts[i] - ts[i - 1]) / 1000.0)
-        if abs(fwd[i] - fwd[i - 1]) > max_dp:
-            fwd[i] = fwd[i - 1] + np.copysign(max_dp, fwd[i] - fwd[i - 1])
+        diff = fwd[i] - fwd[i - 1]
+        if abs(diff) > max_dp:
+            fwd[i] = fwd[i - 1] + math.copysign(max_dp, diff)
 
     bwd = list(ps)
-    for i in range(len(bwd) - 2, -1, -1):
+    for i in range(m_len - 2, -1, -1):
         max_dp = eff_speed * ((ts[i + 1] - ts[i]) / 1000.0)
-        if abs(bwd[i] - bwd[i + 1]) > max_dp:
-            bwd[i] = bwd[i + 1] + np.copysign(max_dp, bwd[i] - bwd[i + 1])
+        diff = bwd[i] - bwd[i + 1]
+        if abs(diff) > max_dp:
+            bwd[i] = bwd[i + 1] + math.copysign(max_dp, diff)
 
-    mid = [0.5 * (a + b) for a, b in zip(fwd, bwd)]
-    out_ints = [int(np.clip(round(mid[0]), 0, 100))]
-    for i in range(1, len(mid)):
+    spd_f = float(max_speed)
+    out_ints = [_clip0100(0.5 * (fwd[0] + bwd[0]))]
+    for i in range(1, m_len):
         dt_sec = (ts[i] - ts[i - 1]) / 1000.0
         # 严格保证取整后整数步长 abs(p_i - p_{i-1}) / dt_sec <= max_speed
-        max_int_dp = int(np.floor(float(max_speed) * dt_sec + 1e-6))
-        target_p = int(np.clip(round(mid[i]), 0, 100))
+        max_int_dp = int(math.floor(spd_f * dt_sec + 1e-6))
+        target_p = _clip0100(0.5 * (fwd[i] + bwd[i]))
         prev_p = out_ints[-1]
         if abs(target_p - prev_p) > max_int_dp:
             target_p = prev_p + (max_int_dp if target_p > prev_p else -max_int_dp)
-        out_ints.append(int(np.clip(target_p, 0, 100)))
+        out_ints.append(0 if target_p < 0 else (100 if target_p > 100 else target_p))
 
     return [[t, p] for t, p in zip(ts, out_ints)]
 

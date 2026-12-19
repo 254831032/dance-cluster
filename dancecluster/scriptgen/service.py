@@ -24,6 +24,7 @@ def _decode_video_frames_ffmpeg(
     max_side: int = 512,
     use_hwaccel: bool = True,
     cancel_check=None,
+    keep_rgb: bool = True,
 ) -> tuple[list[np.ndarray], list[np.ndarray], np.ndarray, np.ndarray]:
     """通过 FFmpeg（优先 CUDA/D3D11VA 硬解）流式解码并缩放到固定分析帧率与分辨率。
 
@@ -74,24 +75,25 @@ def _decode_video_frames_ffmpeg(
         try:
             assert proc.stdout is not None
             while True:
-                if cancel_check and (len(frames_rgb) % 30 == 0):
+                if cancel_check and (len(frames_gray) % 30 == 0):
                     cancel_check()
                 raw = proc.stdout.read(frame_bytes)
                 if not raw or len(raw) < frame_bytes:
                     break
                 ok_read = True
-                rgb = np.frombuffer(raw, dtype=np.uint8).reshape((out_h, out_w, 3)).copy()
-                frames_rgb.append(rgb)
-                frames_gray.append(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
-                thumbs_list.append(cv2.resize(rgb, (48, 27), interpolation=cv2.INTER_AREA))
+                rgb_view = np.frombuffer(raw, dtype=np.uint8).reshape((out_h, out_w, 3))
+                if keep_rgb:
+                    frames_rgb.append(rgb_view.copy())
+                frames_gray.append(cv2.cvtColor(rgb_view, cv2.COLOR_RGB2GRAY))
+                thumbs_list.append(cv2.resize(rgb_view, (48, 27), interpolation=cv2.INTER_AREA))
             proc.wait(timeout=10)
         except BaseException:
             proc.kill()
             raise
-        if ok_read and len(frames_rgb) >= 2:
+        if ok_read and len(frames_gray) >= 2:
             break
 
-    n = len(frames_rgb)
+    n = len(frames_gray)
     thumbs = np.stack(thumbs_list, axis=0) if thumbs_list else np.zeros((0, 27, 48, 3), dtype=np.uint8)
     # FFmpeg -vf fps=F 已将可变帧率 VFR 视频按严格 PTS 重采样到均匀时间轴
     times_ms = (np.arange(n, dtype=np.float64) * (1000.0 / float(analysis_fps)))

@@ -11,6 +11,8 @@ GVHMR + SMPL 重力对齐 3D 骨盆刚体动捕 + ViTPose-H 高精度关键点 +
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,10 +44,22 @@ class PelvisSolveParams:
     def from_dict(cls, d: dict | None) -> "PelvisSolveParams":
         b = d or {}
         p = cls()
-        for k in ("position_gain", "flow_detail", "rot_gain", "trans_gain", "drift_hz", "max_speed", "dp_epsilon", "anchor_offset"):
+        bounds = {
+            "position_gain": (0.0, 2.5),
+            "flow_detail": (0.0, 1.0),
+            "rot_gain": (0.0, 2.5),
+            "trans_gain": (0.0, 2.5),
+            "drift_hz": (0.0, 0.5),
+            "max_speed": (60.0, 600.0),
+            "dp_epsilon": (0.5, 8.0),
+            "anchor_offset": (-0.35, 0.45),
+        }
+        for k, (lo, hi) in bounds.items():
             if b.get(k) is not None:
                 try:
-                    setattr(p, k, float(b[k]))
+                    v = float(b[k])
+                    if np.isfinite(v):
+                        setattr(p, k, max(lo, min(hi, v)))
                 except (TypeError, ValueError):
                     pass
         if b.get("smooth_win") is not None:
@@ -194,13 +208,12 @@ def extract_pelvis_signals(
     hmr = hmr_helper.run_gvhmr_on_video(vp, analysis_fps=analysis_fps, static_cam=False, ctx=ctx)
     _cancel()
 
-    # 2) 轻量灰度帧 + 切镜检测 + 去背景双向 LK 光流（用于保留高频微动细节）
+    # 2) 轻量灰度帧 + 切镜检测 + 去背景双向 LK 光流（keep_rgb=False 省去 ~75% 内存峰值）
     if ctx:
         ctx.set_phase("grouping", f"切镜隔离与双向 LK 光流提取：{vp.name}")
-    frames_rgb, frames_gray, thumbs, times_ms = service._decode_video_frames_ffmpeg(
-        vp, analysis_fps=analysis_fps, max_side=416, use_hwaccel=True, cancel_check=_cancel
+    _, frames_gray, thumbs, times_ms = service._decode_video_frames_ffmpeg(
+        vp, analysis_fps=analysis_fps, max_side=416, use_hwaccel=True, cancel_check=_cancel, keep_rgb=False
     )
-    frames_rgb.clear()
     n = len(frames_gray)
     if n < 4:
         raise RuntimeError(f"视频帧数过少（{n} 帧）：{vp.name}")
@@ -210,9 +223,12 @@ def extract_pelvis_signals(
     shot_cuts_ms = np.array([int(round(s.start_ms)) for s in shots[1:]], dtype=np.int32)
 
     # 对齐 GVHMR 输出帧数与 FFmpeg 30fps 帧数（通常误差 <= 1 帧）
+    aspect_wh = float(hmr.get("aspect_wh", 16.0 / 9.0))
+    facing_sign = _align_len(hmr["facing_sign"], n) if "facing_sign" in hmr else np.full(n, -1.0, dtype=np.float32)
     pelvis_xy = _align_len(hmr["pelvis_xy"], n)
     torso_h = _align_len(hmr["torso_h"], n)
     skel_2d = _align_len(hmr["skel_2d"], n)
+    skel_valid = _align_len(hmr["skel_valid"], n) if "skel_valid" in hmr else np.ones((n, skel_2d.shape[1]), dtype=np.uint8)
     pelvis_axes_2d = _align_len(hmr["pelvis_axes_2d"], n)
     pose3d_conf = _align_len(hmr["pose3d_conf"], n)
     y_3d = _align_len(hmr["y_3d"], n)
@@ -224,11 +240,10 @@ def extract_pelvis_signals(
     bboxes = _align_len(hmr["bbx_xyxy"], n)
 
     # 用 ViTPose 2D 构造兼容 optical_flow 的 (N, 17, 3) 关键点与主目标框
-    # 将光流采样中心默认沿脊柱反方向下移 0.18 * torso_h，对准骨盆底/接触区域
-    flow_anchor_xy = np.clip(
-        pelvis_xy - (0.18 * torso_h)[:, None] * pelvis_axes_2d[:, 1],
-        0.0, 1.0,
-    )
+    # 将光流采样中心默认沿等尺度脊柱反方向下移 0.18 * torso_h，对准骨盆底/接触区域
+    flow_anchor_xy = pelvis_xy.copy()
+    flow_anchor_xy[:, 0] = np.clip(pelvis_xy[:, 0] - (0.18 * torso_h * pelvis_axes_2d[:, 1, 0]) / max(aspect_wh, 0.25), 0.0, 1.0)
+    flow_anchor_xy[:, 1] = np.clip(pelvis_xy[:, 1] - (0.18 * torso_h * pelvis_axes_2d[:, 1, 1]), 0.0, 1.0)
     kp_dummy = np.zeros((n, 17, 3), dtype=np.float32)
     kp_dummy[:, 11, :2] = flow_anchor_xy
     kp_dummy[:, 12, :2] = flow_anchor_xy
@@ -257,12 +272,15 @@ def extract_pelvis_signals(
         "version": np.array(PELVIS_CACHE_VERSION, dtype=np.int32),
         "video_size": np.array(vp.stat().st_size, dtype=np.int64),
         "fps": np.array(analysis_fps, dtype=np.float32),
+        "aspect_wh": np.array(aspect_wh, dtype=np.float32),
+        "facing_sign": facing_sign.astype(np.float32),
         "frame_times_ms": times_ms.astype(np.float32),
         "shot_bounds": shot_bounds,
         "shot_cuts_ms": shot_cuts_ms,
         "pelvis_xy": pelvis_xy.astype(np.float32),
         "torso_h": torso_h.astype(np.float32),
         "skel_2d": skel_2d.astype(np.float32),
+        "skel_valid": skel_valid.astype(np.uint8),
         "pelvis_axes_2d": pelvis_axes_2d.astype(np.float32),
         "pose3d_conf": pose3d_conf.astype(np.float32),
         "y_3d": y_3d.astype(np.float32),
@@ -281,14 +299,51 @@ def extract_pelvis_signals(
 
     if cdir is not None:
         cdir.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(str(pelvis_cache_path(cdir)), **data)
+        cp = pelvis_cache_path(cdir)
+        np.savez_compressed(str(cp), **data)
+        _invalidate_pelvis_lru(cp)
 
     return data
 
 
+_NPZ_LRU: "OrderedDict[tuple[str, int, int], dict]" = OrderedDict()
+_NPZ_LRU_LOCK = threading.Lock()
+_NPZ_LRU_MAX = 6
+
+
+def _invalidate_pelvis_lru(npz_path: Path) -> None:
+    p_str = str(npz_path.resolve())
+    with _NPZ_LRU_LOCK:
+        for k in [k for k in _NPZ_LRU if k[0] == p_str]:
+            _NPZ_LRU.pop(k, None)
+
+
 def load_pelvis_cache(npz_path: str | Path) -> dict:
-    with np.load(str(npz_path), allow_pickle=False) as f:
-        return {k: f[k] for k in f.files}
+    p = Path(npz_path).resolve()
+    st = p.stat()
+    key = (str(p), st.st_mtime_ns, st.st_size)
+    with _NPZ_LRU_LOCK:
+        cached = _NPZ_LRU.get(key)
+        if cached is not None:
+            _NPZ_LRU.move_to_end(key)
+            return cached
+    with np.load(str(p), allow_pickle=False) as f:
+        loaded = {k: f[k] for k in f.files}
+    with _NPZ_LRU_LOCK:
+        _NPZ_LRU[key] = loaded
+        _NPZ_LRU.move_to_end(key)
+        while len(_NPZ_LRU) > _NPZ_LRU_MAX:
+            _NPZ_LRU.popitem(last=False)
+    return loaded
+
+
+def _soft_knee(x: np.ndarray, knee: float = 36.0, limit: float = 48.0) -> np.ndarray:
+    """超过 knee 的极限波峰采用双曲正切软膝压缩，保留峰值圆润形状，避免大面积硬削顶贴边。"""
+    ax = np.abs(x)
+    span = max(1.0, limit - knee)
+    excess = np.maximum(0.0, ax - knee)
+    out_mag = np.where(ax <= knee, ax, knee + span * np.tanh(excess / (span * 1.15)))
+    return np.sign(x) * out_mag
 
 
 def _normalize_per_shot_absolute(
@@ -298,7 +353,7 @@ def _normalize_per_shot_absolute(
     min_scale: float = 0.05,
     max_span: float = 45.0,
 ) -> np.ndarray:
-    """按镜头鲁棒归一化绝对位置/姿态曲线：保留低频下蹲/悬停/倾斜姿态，不强行拉回 50。"""
+    """按镜头鲁棒归一化绝对位置/姿态曲线：保留低频下蹲/悬停/倾斜姿态，极限波峰采用软膝压缩。"""
     n = len(sig)
     out = np.full(n, 50.0, dtype=np.float32)
     for s, e in shot_bounds:
@@ -316,7 +371,8 @@ def _normalize_per_shot_absolute(
             w = (k + 1) / float(m + 1)
             taper[k] *= w
             taper[-(k + 1)] *= w
-        mapped = 50.0 + np.clip((centered / scale) * max_span * float(gain), -48.0, 48.0) * taper
+        raw_delta = (centered / scale) * max_span * float(gain)
+        mapped = 50.0 + _soft_knee(raw_delta, knee=36.0, limit=48.0) * taper
         out[s_i:e_i + 1] = np.clip(mapped, 2.0, 98.0)
     return out
 
@@ -370,7 +426,11 @@ def _sliding_orth_and_corr(
     return orth_out, corr_out
 
 
-def solve_pelvis_6dof(data: dict, params: PelvisSolveParams | None = None) -> dict:
+def solve_pelvis_6dof(
+    data: dict,
+    params: PelvisSolveParams | None = None,
+    include_static: bool = True,
+) -> dict:
     """毫秒级 GVHMR+SMPL 3D 骨盆刚体 + 双向 LK 光流融合 6 轴解算。"""
     if params is None:
         params = PelvisSolveParams()
@@ -382,6 +442,12 @@ def solve_pelvis_6dof(data: dict, params: PelvisSolveParams | None = None) -> di
     n = len(times_ms)
     if n < 2:
         return {"pos_30hz": {}, "tracks": {}, "bake_ms": 0.0}
+
+    has_aspect = "aspect_wh" in data
+    aspect_wh = float(np.atleast_1d(data.get("aspect_wh", 16.0 / 9.0))[0])
+    aspect_wh = max(0.25, min(4.0, aspect_wh))
+    # 将水平归一化位移统一换算至 16:9 等尺度基准，彻底消除竖屏(9:16) 3.2x 尺度畸变且兼容旧缓存
+    x_aspect_scale = aspect_wh / (16.0 / 9.0)
 
     raw_pelvis_xy = _clamp_shot_edge_outliers(np.asarray(data["pelvis_xy"], dtype=np.float32), shot_bounds, 3)
     torso_h = np.maximum(0.06, _clamp_shot_edge_outliers(np.asarray(data["torso_h"], dtype=np.float32), shot_bounds, 3))
@@ -398,27 +464,43 @@ def solve_pelvis_6dof(data: dict, params: PelvisSolveParams | None = None) -> di
         sig_ey = max(5.0, fps * 0.4)
         ey_smooth[s_i:e_i + 1, 0] = ndimage.gaussian_filter1d(seg_ey[:, 0].astype(np.float64), sig_ey, mode="nearest")
         ey_smooth[s_i:e_i + 1, 1] = ndimage.gaussian_filter1d(seg_ey[:, 1].astype(np.float64), sig_ey, mode="nearest")
-    pelvis_xy = np.clip(
-        raw_pelvis_xy - (ao * ref_h_arr)[:, None] * ey_smooth,
-        0.0, 1.0,
-    ).astype(np.float32)
+    pelvis_xy = raw_pelvis_xy.copy()
+    x_div = aspect_wh if has_aspect else 1.0
+    pelvis_xy[:, 0] = np.clip(raw_pelvis_xy[:, 0] - (ao * ref_h_arr * ey_smooth[:, 0]) / x_div, 0.0, 1.0)
+    pelvis_xy[:, 1] = np.clip(raw_pelvis_xy[:, 1] - (ao * ref_h_arr * ey_smooth[:, 1]), 0.0, 1.0)
     pose_conf = np.clip(np.asarray(data.get("pose3d_conf", np.ones(n)), dtype=np.float32), 0.0, 1.0)
     flow_conf = np.clip(np.asarray(data.get("flow_conf", np.zeros(n)), dtype=np.float32), 0.0, 1.0)
 
     # 1) SMPL 重力对齐全局 3D 骨盆平移 (y_3d 上下, surge_3d 前后, sway_3d 左右) + 2D 关键点特征
-    y_3d = np.asarray(data.get("y_3d", np.zeros(n)), dtype=np.float32)
-    surge_3d = np.asarray(data.get("surge_3d", np.zeros(n)), dtype=np.float32)
-    sway_3d = np.asarray(data.get("sway_3d", np.zeros(n)), dtype=np.float32)
+    y_3d = _clamp_shot_edge_outliers(np.asarray(data.get("y_3d", np.zeros(n)), dtype=np.float32), shot_bounds, 2)
+    surge_3d = _clamp_shot_edge_outliers(np.asarray(data.get("surge_3d", np.zeros(n)), dtype=np.float32), shot_bounds, 2)
+    sway_3d = _clamp_shot_edge_outliers(np.asarray(data.get("sway_3d", np.zeros(n)), dtype=np.float32), shot_bounds, 2)
     skel_2d = np.asarray(data.get("skel_2d", np.zeros((n, 8, 2))), dtype=np.float32)
 
     if skel_2d.ndim == 3 and skel_2d.shape[1] >= 6:
-        knee_w = np.linalg.norm(skel_2d[:, 4] - skel_2d[:, 5], axis=-1).astype(np.float32)
-        knee_valid = (
-            (np.linalg.norm(skel_2d[:, 4], axis=-1) > 1e-3)
-            & (np.linalg.norm(skel_2d[:, 5], axis=-1) > 1e-3)
-            & (skel_2d[:, 4, 1] < 0.992)
-            & (skel_2d[:, 5, 1] < 0.992)
-        ).astype(np.float32)
+        kd_x = (skel_2d[:, 4, 0] - skel_2d[:, 5, 0]) * x_aspect_scale
+        kd_y = skel_2d[:, 4, 1] - skel_2d[:, 5, 1]
+        knee_w = np.hypot(kd_x, kd_y).astype(np.float32)
+        if "skel_valid" in data:
+            sv = np.asarray(data["skel_valid"])
+            base_kv = (sv[:, 4] > 0) & (sv[:, 5] > 0) & (skel_2d[:, 4, 1] < 0.992) & (skel_2d[:, 5, 1] < 0.992)
+        else:
+            # 兼容旧缓存：剔除缺失点(0,0)插值出的边缘/半路伪帧
+            base_kv = (
+                (skel_2d[:, 4, 0] > 0.01) & (skel_2d[:, 5, 0] > 0.01)
+                & (skel_2d[:, 4, 1] > 0.05) & (skel_2d[:, 5, 1] > 0.05)
+                & (skel_2d[:, 4, 1] < 0.992) & (skel_2d[:, 5, 1] < 0.992)
+            )
+        # 剔除单帧缺失插值产生的 >45% 瞬时膝宽尖刺
+        kv_clean = base_kv.copy()
+        for s, e in shot_bounds:
+            s_i, e_i = int(s), int(e)
+            seg_kw = knee_w[s_i:e_i + 1]
+            seg_kv = base_kv[s_i:e_i + 1]
+            if int(seg_kv.sum()) > 15:
+                med_k = max(0.03, float(np.median(seg_kw[seg_kv])))
+                kv_clean[s_i:e_i + 1] = seg_kv & (np.abs(seg_kw - med_k) < 0.55 * med_k)
+        knee_valid = kv_clean.astype(np.float32)
     else:
         knee_w = np.zeros(n, dtype=np.float32)
         knee_valid = np.zeros(n, dtype=np.float32)
@@ -433,7 +515,7 @@ def solve_pelvis_6dof(data: dict, params: PelvisSolveParams | None = None) -> di
     for s, e in shot_bounds:
         s_i, e_i = int(s), int(e)
         ref_h = max(0.06, float(np.median(torso_h[s_i:e_i + 1])))
-        raw_dx_2d[s_i:e_i + 1] = (pelvis_xy[s_i:e_i + 1, 0] - float(np.median(pelvis_xy[s_i:e_i + 1, 0]))) / ref_h
+        raw_dx_2d[s_i:e_i + 1] = ((pelvis_xy[s_i:e_i + 1, 0] - float(np.median(pelvis_xy[s_i:e_i + 1, 0]))) * x_aspect_scale) / ref_h
         raw_dy_2d[s_i:e_i + 1] = -(pelvis_xy[s_i:e_i + 1, 1] - float(np.median(pelvis_xy[s_i:e_i + 1, 1]))) / ref_h
         y_3d_rel[s_i:e_i + 1] = y_3d[s_i:e_i + 1] - float(np.median(y_3d[s_i:e_i + 1]))
         surge_rel[s_i:e_i + 1] = surge_3d[s_i:e_i + 1] - float(np.median(surge_3d[s_i:e_i + 1]))
@@ -551,20 +633,29 @@ def solve_pelvis_6dof(data: dict, params: PelvisSolveParams | None = None) -> di
 
     # R0 / R1 / R2 旋转轴（按真实人体骨盆生理行程标尺直映，并修正 R2 极性与高频补全）：
     yaw_3d = np.unwrap(np.asarray(data.get("yaw_3d", np.zeros(n)), dtype=np.float64)).astype(np.float32)
-    roll_3d = np.asarray(data.get("roll_3d", np.zeros(n)), dtype=np.float32)
-    pitch_3d = np.asarray(data.get("pitch_3d", np.zeros(n)), dtype=np.float32)
+    roll_3d = _clamp_shot_edge_outliers(np.asarray(data.get("roll_3d", np.zeros(n)), dtype=np.float32), shot_bounds, 2)
+    pitch_3d = _clamp_shot_edge_outliers(np.asarray(data.get("pitch_3d", np.zeros(n)), dtype=np.float32), shot_bounds, 2)
 
-    yaw_rel = np.zeros(n, dtype=np.float32)
+    # 人物相对镜头朝向镜像符号（正身 mirror_sign≈+1，背身≈-1，侧身平滑归 0）：
+    # 保证 2D 画面横移 (raw_dx_2d) 与 3D 身体局部系 (sway_3d / roll_3d) 在正身/背身下始终同向叠加、绝不反号抵消！
+    if "facing_sign" in data:
+        facing_sm = _gauss_smooth_per_shot(np.clip(np.asarray(data["facing_sign"], dtype=np.float32), -1.0, 1.0), shot_bounds, max(9, int(fps * 0.5)))
+        mirror_sign = -facing_sm
+    else:
+        mirror_sign = _gauss_smooth_per_shot((-np.cos(yaw_3d)).astype(np.float32), shot_bounds, max(9, int(fps * 0.5)))
+    dx_body_2d = raw_dx_2d * mirror_sign
+
+    # R0 扭转：对 yaw_3d 做 0.25Hz 高通剥离慢速转身（避免人物转身 95° 被误判为持续满幅扭胯），仅保留真实扭胯往复！
+    yaw_rel = _highpass_per_shot(yaw_3d, shot_bounds, fps, 0.25)
     roll_rel = np.zeros(n, dtype=np.float32)
     pitch_rel = np.zeros(n, dtype=np.float32)
     for s, e in shot_bounds:
         s_i, e_i = int(s), int(e)
-        yaw_rel[s_i:e_i + 1] = yaw_3d[s_i:e_i + 1] - float(np.median(yaw_3d[s_i:e_i + 1]))
         roll_rel[s_i:e_i + 1] = roll_3d[s_i:e_i + 1] - float(np.median(roll_3d[s_i:e_i + 1]))
         pitch_rel[s_i:e_i + 1] = pitch_3d[s_i:e_i + 1] - float(np.median(pitch_3d[s_i:e_i + 1]))
 
-    # R1 (侧倾 Roll)：SMPL-X 3D 骨盆侧倾 + 2D 横向位移轻微切向耦合
-    r1_sig = (_soft_deadzone(roll_rel, 0.015) / 0.24) - 0.28 * (_soft_deadzone(raw_dx_2d, 0.014) / 0.14)
+    # R1 (侧倾 Roll)：SMPL-X 3D 骨盆侧倾 + 朝向对齐后的 2D 横向位移轻微切向耦合
+    r1_sig = (_soft_deadzone(roll_rel, 0.015) / 0.24) - 0.28 * (_soft_deadzone(dx_body_2d, 0.014) / 0.14)
     # R0 (扭转 Yaw)：SMPL-X 3D 扭胯 + 侧倾协同
     r0_sig = (_soft_deadzone(yaw_rel, 0.020) / 0.35) + 0.18 * r1_sig + 0.12 * w_flow * _gated_hf(hf_r0, 0.025)
     # R2 (俯仰 Pitch)：
@@ -577,10 +668,10 @@ def solve_pelvis_6dof(data: dict, params: PelvisSolveParams | None = None) -> di
         - 0.85 * l1_sig
     )
 
-    # L2 (左右摇摆)：原地摇摆/扭胯时骨盆横向位移与侧倾/扭转协同
+    # L2 (左右摇摆)：原地摇摆/扭胯时骨盆横向位移与侧倾/扭转协同（2D 横移已乘朝向镜像符号）
     l2_sig = (
         0.50 * (_soft_deadzone(sway_nodrift, 0.014) / 0.14)
-        + 0.30 * (_soft_deadzone(raw_dx_2d, 0.018) / 0.18)
+        + 0.30 * (_soft_deadzone(dx_body_2d, 0.018) / 0.18)
         + 0.35 * r1_sig
         + 0.22 * r0_sig
         + 0.15 * w_flow * _gated_hf(hf_l2, 0.020)
@@ -639,19 +730,19 @@ def solve_pelvis_6dof(data: dict, params: PelvisSolveParams | None = None) -> di
 
     bake_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
-    preview = {
+    preview: dict = {
         "fps": round(fps, 2),
         "n_frames": n,
         "shot_bounds": shot_bounds.tolist(),
         "shot_cuts_ms": [int(x) for x in np.asarray(data.get("shot_cuts_ms", [])).tolist()],
         "backend": str(np.atleast_1d(data.get("backend", "GVHMR + SMPL (CUDA)"))[0]),
         "pelvis_xy": np.round(pelvis_xy, 4).tolist(),
-        "pelvis_axes_2d": np.round(np.asarray(data["pelvis_axes_2d"], dtype=np.float32), 3).tolist(),
-        "skel_2d": np.round(np.asarray(data["skel_2d"], dtype=np.float32), 4).tolist(),
-        "pose_conf": np.round(pose_conf, 2).tolist(),
-        "flow_conf": np.round(flow_conf, 2).tolist(),
-        "axes_30hz": {ax: np.round(pos_30hz[ax], 1).tolist() for ax in STD_AXES},
     }
+    if include_static:
+        preview["pelvis_axes_2d"] = np.round(np.asarray(data["pelvis_axes_2d"], dtype=np.float32), 3).tolist()
+        preview["skel_2d"] = np.round(np.asarray(data["skel_2d"], dtype=np.float32), 4).tolist()
+        preview["pose_conf"] = np.round(pose_conf, 2).tolist()
+        preview["flow_conf"] = np.round(flow_conf, 2).tolist()
 
     return {
         "pos_30hz": pos_30hz,
