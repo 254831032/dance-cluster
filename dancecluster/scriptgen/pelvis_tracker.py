@@ -235,6 +235,7 @@ def extract_pelvis_signals(
     surge_3d = _align_len(hmr["surge_3d"], n)
     sway_3d = _align_len(hmr["sway_3d"], n)
     yaw_3d = _align_len(hmr["yaw_3d"], n)
+    twist_spine_3d = _align_len(hmr["twist_spine_3d"], n) if "twist_spine_3d" in hmr else np.zeros(n, dtype=np.float32)
     roll_3d = _align_len(hmr["roll_3d"], n)
     pitch_3d = _align_len(hmr["pitch_3d"], n)
     bboxes = _align_len(hmr["bbx_xyxy"], n)
@@ -287,6 +288,7 @@ def extract_pelvis_signals(
         "surge_3d": surge_3d.astype(np.float32),
         "sway_3d": sway_3d.astype(np.float32),
         "yaw_3d": yaw_3d.astype(np.float32),
+        "twist_spine_3d": twist_spine_3d.astype(np.float32),
         "roll_3d": roll_3d.astype(np.float32),
         "pitch_3d": pitch_3d.astype(np.float32),
         "flow_vx": flw["flow_vx"].astype(np.float32),
@@ -645,8 +647,16 @@ def solve_pelvis_6dof(
         mirror_sign = _gauss_smooth_per_shot((-np.cos(yaw_3d)).astype(np.float32), shot_bounds, max(9, int(fps * 0.5)))
     dx_body_2d = raw_dx_2d * mirror_sign
 
-    # R0 扭转：对 yaw_3d 做 0.25Hz 高通剥离慢速转身（避免人物转身 95° 被误判为持续满幅扭胯），仅保留真实扭胯往复！
+    # R0 扭转：优先使用 SMPL-X 脊柱链相对胸腔扭转 Q = R_chest^T @ R_pelvis（彻底对人物转身/绕圈免疫）；
+    # 兼容旧缓存（无 twist_spine_3d 时平滑退回 0.25Hz 高通 yaw_3d）
     yaw_rel = _highpass_per_shot(yaw_3d, shot_bounds, fps, 0.25)
+    has_spine_twist = ("twist_spine_3d" in data) and (float(np.std(data["twist_spine_3d"])) > 1e-4)
+    twist_rel = np.zeros(n, dtype=np.float32)
+    if has_spine_twist:
+        ts_raw = _clamp_shot_edge_outliers(np.asarray(data["twist_spine_3d"], dtype=np.float32), shot_bounds, 2)
+        for s, e in shot_bounds:
+            s_i, e_i = int(s), int(e)
+            twist_rel[s_i:e_i + 1] = ts_raw[s_i:e_i + 1] - float(np.median(ts_raw[s_i:e_i + 1]))
     roll_rel = np.zeros(n, dtype=np.float32)
     pitch_rel = np.zeros(n, dtype=np.float32)
     for s, e in shot_bounds:
@@ -656,8 +666,16 @@ def solve_pelvis_6dof(
 
     # R1 (侧倾 Roll)：SMPL-X 3D 骨盆侧倾 + 朝向对齐后的 2D 横向位移轻微切向耦合
     r1_sig = (_soft_deadzone(roll_rel, 0.015) / 0.24) - 0.28 * (_soft_deadzone(dx_body_2d, 0.014) / 0.14)
-    # R0 (扭转 Yaw)：SMPL-X 3D 扭胯 + 侧倾协同
-    r0_sig = (_soft_deadzone(yaw_rel, 0.020) / 0.35) + 0.18 * r1_sig + 0.12 * w_flow * _gated_hf(hf_r0, 0.025)
+    # R0 (扭转 Twist)：优先骨盆相对胸腔扭转（彻底隔绝快速转身串轴），并辅以轻度侧倾/光流协同
+    if has_spine_twist:
+        r0_sig = (
+            0.85 * (_soft_deadzone(twist_rel, 0.018) / 0.28)
+            + 0.22 * (_soft_deadzone(yaw_rel, 0.025) / 0.35)
+            + 0.16 * r1_sig
+            + 0.10 * w_flow * _gated_hf(hf_r0, 0.025)
+        )
+    else:
+        r0_sig = (_soft_deadzone(yaw_rel, 0.020) / 0.35) + 0.18 * r1_sig + 0.12 * w_flow * _gated_hf(hf_r0, 0.025)
     # R2 (俯仰 Pitch)：
     # - 修正极性为 -pitch_rel（低频前趴/后仰姿态保持，且压住 2.2° 以下静止微颤）；
     # - 叠加高频躯干仰俯 -th_n 与虚拟根部支点反向耦合 (-0.85 * L1)：

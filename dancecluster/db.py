@@ -706,6 +706,11 @@ class Store:
             self.conn.execute("DELETE FROM pair_cache WHERE a_id=? OR b_id=?", (vid, vid))
         self.conn.commit()
 
+    def clear_pair_cache(self, kind: str = "music") -> int:
+        cur = self.conn.execute("DELETE FROM pair_cache WHERE kind = ?", (kind,))
+        self.conn.commit()
+        return int(cur.rowcount)
+
     def set_groups(self, assignments: list[tuple[int, int, int, float]]) -> None:
         """assignments: [(video_id, music_group, dance_group, confidence)]"""
         self.conn.executemany(
@@ -856,6 +861,298 @@ class Store:
         self.ensure_groups(group_type, refresh)
         return {"old_key": old_key, "new_key": target_key}
 
+    def merge_groups(self, group_type: str, src_key: int, dst_key: int) -> dict:
+        """将 src_key 分组的全部视频合并到 dst_key，并智能保留已命名歌名。"""
+        src_k = int(src_key)
+        dst_k = int(dst_key)
+        if src_k == dst_k:
+            raise ValueError("源分组与目标分组相同")
+        col = "music_group" if group_type == "music" else "dance_group"
+        src_cnt = self.conn.execute(f"SELECT COUNT(*) FROM videos WHERE {col} = ?", (src_k,)).fetchone()[0]
+        dst_cnt = self.conn.execute(f"SELECT COUNT(*) FROM videos WHERE {col} = ?", (dst_k,)).fetchone()[0]
+        if src_cnt == 0:
+            raise ValueError(f"源分组 #{src_k} 不存在或为空")
+        if dst_cnt == 0:
+            raise ValueError(f"目标分组 #{dst_k} 不存在或为空")
+
+        src_g = self.conn.execute(
+            "SELECT name, renamed FROM groups WHERE group_type = ? AND group_key = ?",
+            (group_type, src_k),
+        ).fetchone()
+        dst_g = self.conn.execute(
+            "SELECT name, renamed FROM groups WHERE group_type = ? AND group_key = ?",
+            (group_type, dst_k),
+        ).fetchone()
+
+        self.conn.execute(
+            f"UPDATE videos SET {col} = ?, updated_at = ? WHERE {col} = ?",
+            (dst_k, _now(), src_k),
+        )
+        # 若目标组未手动命名而源组已命名，继承源组歌名
+        if (not dst_g or not dst_g["renamed"]) and src_g and src_g["renamed"] and src_g["name"]:
+            self.conn.execute(
+                "INSERT INTO groups (group_type, group_key, name, renamed) VALUES (?, ?, ?, 1) "
+                "ON CONFLICT(group_type, group_key) DO UPDATE SET name = excluded.name, renamed = 1",
+                (group_type, dst_k, src_g["name"]),
+            )
+        self.conn.execute(
+            "DELETE FROM groups WHERE group_type = ? AND group_key = ?",
+            (group_type, src_k),
+        )
+        self.conn.commit()
+        self.ensure_groups(group_type, [dst_k])
+        final_g = self.conn.execute(
+            "SELECT name, renamed FROM groups WHERE group_type = ? AND group_key = ?",
+            (group_type, dst_k),
+        ).fetchone()
+        return {
+            "moved": int(src_cnt),
+            "src_key": src_k,
+            "dst_key": dst_k,
+            "dst_name": (final_g["name"] if final_g else self._member_stem(group_type, dst_k)),
+            "dst_renamed": bool(final_g["renamed"]) if final_g else False,
+        }
+
+    def split_group_videos(
+        self,
+        group_type: str,
+        video_ids: list[int],
+        new_name: str | None = None,
+        separate: bool = False,
+    ) -> dict:
+        """将指定视频从当前分组拆分出来。
+
+        - separate=False（默认）：把选中的视频合并拆出为 1 个新分组（可指定 new_name；默认取首个视频文件名）。
+        - separate=True：把选中的每个视频各自拆成独立的新分组。
+        """
+        if group_type not in ("music", "dance"):
+            raise ValueError("group_type 必须是 music 或 dance")
+        # 保序去重
+        vids: list[int] = []
+        seen: set[int] = set()
+        for raw_id in (video_ids or []):
+            vid = int(raw_id)
+            if vid not in seen:
+                seen.add(vid)
+                vids.append(vid)
+        if not vids:
+            raise ValueError("请至少选择 1 个要拆出的视频")
+
+        col = "music_group" if group_type == "music" else "dance_group"
+        marks = ",".join("?" * len(vids))
+        rows = self.conn.execute(
+            f"SELECT id, {col} AS gkey FROM videos WHERE id IN ({marks})",
+            vids,
+        ).fetchall()
+        found = {int(r["id"]): (int(r["gkey"]) if r["gkey"] is not None else None) for r in rows}
+        vids = [v for v in vids if v in found]
+        if not vids:
+            raise ValueError("所选视频不存在")
+
+        old_keys = sorted({k for k in found.values() if k is not None})
+        # 校验：把同一组的全部成员合并拆成 1 个新组没有意义，提示至少保留 1 个或改用「各自独立成组」
+        if not separate and len(old_keys) == 1:
+            src_total = self.conn.execute(
+                f"SELECT COUNT(*) FROM videos WHERE {col} = ?",
+                (old_keys[0],),
+            ).fetchone()[0]
+            if len(vids) >= int(src_total):
+                raise ValueError("不能将组内全部视频拆成同一个新组，请至少保留 1 个视频在原组，或选择「各自独立成组」")
+        if separate and len(old_keys) == 1 and len(vids) == 1:
+            src_total = self.conn.execute(
+                f"SELECT COUNT(*) FROM videos WHERE {col} = ?",
+                (old_keys[0],),
+            ).fetchone()[0]
+            if int(src_total) <= 1:
+                raise ValueError("该分组仅有 1 个视频，无需拆分")
+
+        # 分配全新分组编号（避开 videos 与 groups 表中已有最大编号）
+        max_v = self.conn.execute(f"SELECT COALESCE(MAX({col}), 0) FROM videos").fetchone()[0]
+        max_g = self.conn.execute(
+            "SELECT COALESCE(MAX(group_key), 0) FROM groups WHERE group_type = ?",
+            (group_type,),
+        ).fetchone()[0]
+        next_key = max(int(max_v or 0), int(max_g or 0)) + 1
+
+        now = _now()
+        created_keys: list[int] = []
+        clean_name = (new_name or "").strip()
+
+        if separate:
+            for vid in vids:
+                k = next_key
+                next_key += 1
+                self.conn.execute(
+                    f"UPDATE videos SET {col} = ?, updated_at = ? WHERE id = ?",
+                    (k, now, vid),
+                )
+                created_keys.append(k)
+        else:
+            k = next_key
+            self.conn.executemany(
+                f"UPDATE videos SET {col} = ?, updated_at = ? WHERE id = ?",
+                [(k, now, vid) for vid in vids],
+            )
+            created_keys.append(k)
+
+        refresh_keys: list[int] = list(created_keys)
+        for ok in old_keys:
+            rem = self.conn.execute(
+                f"SELECT COUNT(*) FROM videos WHERE {col} = ?", (ok,)
+            ).fetchone()[0]
+            if int(rem) == 0:
+                self.conn.execute(
+                    "DELETE FROM groups WHERE group_type = ? AND group_key = ?",
+                    (group_type, ok),
+                )
+            else:
+                refresh_keys.append(ok)
+
+        self.conn.commit()
+        self.ensure_groups(group_type, refresh_keys)
+
+        if not separate and clean_name and created_keys:
+            self.rename_group(group_type, created_keys[0], clean_name)
+
+        created_info = []
+        for ck in created_keys:
+            grow = self.conn.execute(
+                "SELECT name, renamed FROM groups WHERE group_type = ? AND group_key = ?",
+                (group_type, ck),
+            ).fetchone()
+            cnt = self.conn.execute(
+                f"SELECT COUNT(*) FROM videos WHERE {col} = ?", (ck,)
+            ).fetchone()[0]
+            created_info.append({
+                "key": ck,
+                "name": grow["name"] if grow else self._member_stem(group_type, ck),
+                "renamed": bool(grow["renamed"]) if grow else False,
+                "count": int(cnt),
+            })
+
+        return {
+            "moved": len(vids),
+            "old_keys": old_keys,
+            "created_keys": created_keys,
+            "groups": created_info,
+        }
+
+    def merge_same_name_groups(self, group_type: str, name: str | None = None) -> dict:
+        """一键合并同名分组。
+
+        - name 指定时：将所有名称严格等于 name 的活跃分组并入成员最多的一组；
+        - name 为 None 时：扫描并合并所有「已命名（renamed=1）」的同名分组（不误并默认文件名撞车的未命名组）。
+        """
+        if group_type not in ("music", "dance"):
+            raise ValueError("group_type 必须是 music 或 dance")
+        col = "music_group" if group_type == "music" else "dance_group"
+        rows = self.conn.execute(
+            f"""
+            SELECT g.group_key, TRIM(g.name) AS gname, g.renamed, COUNT(v.id) AS cnt
+            FROM groups g
+            JOIN videos v ON v.{col} = g.group_key
+            WHERE g.group_type = ? AND TRIM(COALESCE(g.name, '')) != ''
+            GROUP BY g.group_key
+            """,
+            (group_type,),
+        ).fetchall()
+
+        by_name: dict[str, list[dict]] = {}
+        for r in rows:
+            nm = str(r["gname"])
+            if name is not None:
+                if nm != name.strip():
+                    continue
+            else:
+                if not r["renamed"]:
+                    continue
+            by_name.setdefault(nm, []).append({
+                "key": int(r["group_key"]),
+                "name": nm,
+                "renamed": int(r["renamed"] or 0),
+                "count": int(r["cnt"] or 0),
+            })
+
+        merged_names: list[dict] = []
+        total_merged_groups = 0
+        total_moved_videos = 0
+        for nm, items in sorted(by_name.items()):
+            if len(items) < 2:
+                continue
+            # 目标组优先选：已命名 > 视频数多 > 组号小
+            items.sort(key=lambda x: (-x["renamed"], -x["count"], x["key"]))
+            dst = items[0]
+            srcs = items[1:]
+            moved_here = 0
+            for src in srcs:
+                res = self.merge_groups(group_type, src["key"], dst["key"])
+                moved_here += int(res["moved"])
+                total_merged_groups += 1
+            total_moved_videos += moved_here
+            merged_names.append({
+                "name": nm,
+                "dst_key": dst["key"],
+                "merged_keys": [s["key"] for s in srcs],
+                "moved": moved_here,
+            })
+
+        return {
+            "merged_names": merged_names,
+            "merged_group_count": total_merged_groups,
+            "moved_videos": total_moved_videos,
+        }
+
+    def snapshot_renamed_video_groups(self, group_type: str) -> dict[int, tuple[int, str]]:
+        """记录重聚类前每个视频所属的「已命名分组」：{video_id: (old_group_key, old_name)}。"""
+        col = "music_group" if group_type == "music" else "dance_group"
+        renamed = {
+            int(r["group_key"]): str(r["name"])
+            for r in self.conn.execute(
+                "SELECT group_key, name FROM groups WHERE group_type = ? AND renamed = 1 AND name IS NOT NULL AND name != ''",
+                (group_type,),
+            )
+        }
+        if not renamed:
+            return {}
+        out: dict[int, tuple[int, str]] = {}
+        for r in self.conn.execute(f"SELECT id, {col} AS gkey FROM videos WHERE {col} IS NOT NULL"):
+            gk = int(r["gkey"])
+            if gk in renamed:
+                out[int(r["id"])] = (gk, renamed[gk])
+        return out
+
+    def restore_renamed_groups(self, group_type: str, old_map: dict[int, tuple[int, str]], new_assignments: list[tuple[int, int]]) -> int:
+        """重聚类落盘后，按新组内成员投票自动把旧的已命名歌名精准迁移到新组号，彻底杜绝串位。"""
+        self.conn.execute("DELETE FROM groups WHERE group_type = ?", (group_type,))
+        by_new: dict[int, list[int]] = {}
+        for vid, new_k in new_assignments:
+            by_new.setdefault(int(new_k), []).append(int(vid))
+
+        migrated = 0
+        for new_k, vids in by_new.items():
+            votes: dict[str, list[int]] = {}  # name -> [count, min_old_key]
+            for vid in vids:
+                info = old_map.get(vid)
+                if not info:
+                    continue
+                old_k, old_name = info
+                if old_name not in votes:
+                    votes[old_name] = [0, old_k]
+                votes[old_name][0] += 1
+                if old_k < votes[old_name][1]:
+                    votes[old_name][1] = old_k
+            if votes:
+                best_name = sorted(votes.items(), key=lambda kv: (-kv[1][0], kv[1][1]))[0][0]
+                self.conn.execute(
+                    "INSERT INTO groups (group_type, group_key, name, renamed) VALUES (?, ?, ?, 1)",
+                    (group_type, new_k, best_name),
+                )
+                migrated += 1
+        self.conn.commit()
+        self.ensure_groups(group_type, set(by_new.keys()))
+        self.prune_groups(group_type)
+        return migrated
+
     def groups_overview(self, group_type: str) -> list[dict]:
         """返回 [{key, name, members:[{id,name,status}]}]，name 未命名时用默认。"""
         col = "music_group" if group_type == "music" else "dance_group"
@@ -891,6 +1188,126 @@ class Store:
                 "members": members,
             })
         return out
+
+    def music_similarity_order(self) -> dict:
+        """基于已有音频特征（和声 chroma 频谱 + BPM + pair_cache 音频相似度）计算分组相近排序链。
+
+        返回 {'order': [group_key, ...], 'sim_prev': {str(group_key): float}}，不触发重新提取。
+        """
+        groups = self.groups_overview("music")
+        n = len(groups)
+        if n <= 1:
+            return {"order": [g["key"] for g in groups], "sim_prev": {}}
+
+        rep_ids = [g["members"][0]["id"] for g in groups if g["members"]]
+        feats = self.audio_features_bulk(rep_ids)
+
+        vid_to_grp = {m["id"]: g["key"] for g in groups for m in g["members"]}
+        inter_pc: dict[tuple[int, int], float] = {}
+        for r in self.conn.execute(
+            "SELECT a_id, b_id, value FROM pair_cache WHERE kind = 'music' AND value > 0.05"
+        ):
+            ga = vid_to_grp.get(int(r["a_id"]))
+            gb = vid_to_grp.get(int(r["b_id"]))
+            if ga is None or gb is None or ga == gb:
+                continue
+            pair = (ga, gb) if ga < gb else (gb, ga)
+            val = float(r["value"])
+            if val > inter_pc.get(pair, 0.0):
+                inter_pc[pair] = val
+
+        tempos = {
+            int(r["id"]): float(r["tempo"] or 0.0)
+            for r in self.conn.execute("SELECT id, tempo FROM videos WHERE music_group IS NOT NULL")
+        }
+
+        g_keys = [g["key"] for g in groups]
+        embs = []
+        bpms = np.zeros(n, dtype=np.float32)
+        for i, g in enumerate(groups):
+            vid = g["members"][0]["id"]
+            f = feats.get(vid) or {}
+            c = f.get("chroma")
+            b = tempos.get(vid, 0.0)
+            while b > 180.0:
+                b /= 2.0
+            while 0.0 < b < 60.0:
+                b *= 2.0
+            bpms[i] = b
+            if c is not None and getattr(c, "size", 0) > 0:
+                mc = c.mean(axis=1)
+                mc = mc - mc.mean()
+                mag = np.abs(np.fft.rfft(mc))[1:]
+                mag = mag / (np.linalg.norm(mag) + 1e-9)
+                sc = c.std(axis=1)
+                sc = sc - sc.mean()
+                smag = np.abs(np.fft.rfft(sc))[1:]
+                smag = smag / (np.linalg.norm(smag) + 1e-9)
+                vec = np.concatenate([mag, smag * 0.6]).astype(np.float32)
+            else:
+                vec = np.zeros(24, dtype=np.float32)
+            nrm = float(np.linalg.norm(vec))
+            embs.append(vec / nrm if nrm > 1e-9 else vec)
+
+        E = np.vstack(embs).astype(np.float32)
+        h_sim = np.clip(E @ E.T, 0.0, 1.0)
+        valid_bpm = (bpms > 0).astype(np.float32)
+        bpm_diff = np.abs(bpms[:, None] - bpms[None, :])
+        b_sim = np.exp(-bpm_diff / 18.0) * (valid_bpm[:, None] * valid_bpm[None, :])
+        S = 0.65 * h_sim + 0.35 * b_sim
+
+        idx_of = {k: i for i, k in enumerate(g_keys)}
+        for (ga, gb), v in inter_pc.items():
+            ia, ib = idx_of.get(ga), idx_of.get(gb)
+            if ia is not None and ib is not None:
+                boosted = 0.85 + 0.15 * v
+                if boosted > S[ia, ib]:
+                    S[ia, ib] = S[ib, ia] = boosted
+
+        np.fill_diagonal(S, -1.0)
+        visited = [False] * n
+        order_idx: list[int] = []
+        prev_sims: list[float] = []
+
+        def _best_unvisited_pair() -> int:
+            best_v, best_i = -1.0, -1
+            for ii in range(n):
+                if visited[ii]:
+                    continue
+                row = S[ii]
+                for jj in range(n):
+                    if not visited[jj] and row[jj] > best_v:
+                        best_v = float(row[jj])
+                        best_i = ii
+            if best_i < 0:
+                for ii in range(n):
+                    if not visited[ii]:
+                        return ii
+            return best_i
+
+        while len(order_idx) < n:
+            if not order_idx:
+                cur = _best_unvisited_pair()
+                prev_sims.append(0.0)
+            else:
+                last = order_idx[-1]
+                best_j, best_v = -1, -1.0
+                for jj in range(n):
+                    if not visited[jj] and S[last, jj] > best_v:
+                        best_v = float(S[last, jj])
+                        best_j = jj
+                if best_j >= 0 and best_v >= 0.72:
+                    cur = best_j
+                    prev_sims.append(best_v)
+                else:
+                    cur = _best_unvisited_pair()
+                    prev_sims.append(float(max(0.0, S[last, cur])))
+            visited[cur] = True
+            order_idx.append(cur)
+
+        ordered_keys = [g_keys[i] for i in order_idx]
+        sim_map = {str(g_keys[order_idx[r]]): round(float(prev_sims[r]), 3) for r in range(n)}
+        return {"order": ordered_keys, "sim_prev": sim_map}
 
     # ---------- 状态 / 去重 / 重提取 / 删除 ----------
     def reset_stale_extracting(self) -> None:

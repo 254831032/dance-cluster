@@ -800,6 +800,57 @@ def _tempo_conflict(ta: float, tb: float, tol: float = 0.06) -> bool:
     return abs(fa - fb) / ((fa + fb) / 2) > tol
 
 
+def _bridge_strong_music_clusters(
+    labels: np.ndarray,
+    music_sim: np.ndarray,
+    audios: list[dict | None],
+) -> np.ndarray:
+    """在层次聚类后，用高置信度同曲边（Union-Find）合并被平均连接拆开的同曲子簇。"""
+    n = len(labels)
+    if n < 2:
+        return labels
+    parent = {int(l): int(l) for l in np.unique(labels)}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    # 仅检查跨簇且相似度 >= 0.74 的候选边，开销极低（全库仅百余对）
+    cand_i, cand_j = np.where(np.triu(music_sim, k=1) >= 0.74)
+    for idx in range(len(cand_i)):
+        i, j = int(cand_i[idx]), int(cand_j[idx])
+        li, lj = find(int(labels[i])), find(int(labels[j]))
+        if li == lj:
+            continue
+        ai, aj = audios[i], audios[j]
+        if ai is None or aj is None:
+            continue
+        if audio.is_strong_bridge(ai, aj):
+            union(li, lj)
+
+    # 重排为紧凑的 1..K 标签
+    remap: dict[int, int] = {}
+    out = np.empty(n, dtype=labels.dtype)
+    nxt = 1
+    for i in range(n):
+        r = find(int(labels[i]))
+        if r not in remap:
+            remap[r] = nxt
+            nxt += 1
+        out[i] = remap[r]
+    return out
+
+
 def group(records: list[Record], cfg: AppConfig, progress=None) -> Result:
     store = Store(db_path(cfg))
     try:
@@ -837,13 +888,16 @@ def group(records: list[Record], cfg: AppConfig, progress=None) -> Result:
         music_sim = _music_matrix(audios, ids, store, progress=progress)
         if progress:
             progress(len(records), len(records), "正在聚类并保存分组结果…", "grouping")
+        # 重聚类前先快照「视频 -> 已命名旧组名」，防止新组号重新编号导致歌名串位
+        old_renamed_map = store.snapshot_renamed_video_groups("music")
         music_labels = clustering.cluster_from_distances(
             1.0 - music_sim, threshold=1.0 - cfg.match.music_threshold
         )
-        store.set_music_groups([(records[i].id, int(music_labels[i])) for i in range(len(records))])
+        music_labels = _bridge_strong_music_clusters(music_labels, music_sim, audios)
+        assignments = [(records[i].id, int(music_labels[i])) for i in range(len(records))]
+        store.set_music_groups(assignments)
         store.set_music_states([(records[i].id, 2 if audios[i] is not None else 0) for i in range(len(records))])
-        store.ensure_groups("music", set(int(x) for x in music_labels))
-        store.prune_groups("music")
+        store.restore_renamed_groups("music", old_renamed_map, assignments)
         return Result(
             records=records,
             music_sim=music_sim,

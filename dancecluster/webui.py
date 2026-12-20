@@ -402,6 +402,9 @@ def _run_music_task(ctx: task_manager.TaskContext, payload: dict) -> None:
     store = _store()
     try:
         store.reset_stale_extracting()
+        if payload.get("recluster_only"):
+            dropped = store.clear_pair_cache("music")
+            ctx.log(f"已清空旧版音乐相似度缓存（{dropped} 条），将按新版双向偏移 + 双验证算法重算（不重抽音频，保留全部已识别歌名）…")
     finally:
         store.close()
 
@@ -1450,6 +1453,20 @@ def groups():
         store.close()
 
 
+@app.get("/api/groups/music_similar_order")
+def groups_music_similar_order():
+    """按音乐和声、BPM 与音频指纹相似度计算音频分组的相近排序链。"""
+    try:
+        store = _store()
+    except RuntimeError:
+        return jsonify({"ok": False, "order": [], "sim_prev": {}}), 400
+    try:
+        res = store.music_similarity_order()
+        return jsonify({"ok": True, **res})
+    finally:
+        store.close()
+
+
 @app.post("/api/groups/rename")
 def groups_rename():
     body = request.get_json(force=True, silent=True) or {}
@@ -1464,6 +1481,84 @@ def groups_rename():
         return jsonify({"ok": True})
     finally:
         store.close()
+
+
+@app.post("/api/groups/merge")
+def groups_merge():
+    """将 src_key 分组的所有视频合并到 dst_key，并保留已命名歌名。"""
+    body = request.get_json(force=True, silent=True) or {}
+    gtype = str(body.get("type", "music"))
+    if gtype not in ("music", "dance"):
+        return jsonify({"ok": False, "error": "type 必须是 music 或 dance"}), 400
+    try:
+        src_key = int(body.get("src_key"))
+        dst_key = int(body.get("dst_key"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "缺少 src_key 或 dst_key"}), 400
+    store = _store()
+    try:
+        res = store.merge_groups(gtype, src_key, dst_key)
+        return jsonify({"ok": True, **res})
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+    finally:
+        store.close()
+
+
+@app.post("/api/groups/split")
+def groups_split():
+    """将分组内选中的视频拆出为 1 个新分组或各自独立成组。"""
+    body = request.get_json(force=True, silent=True) or {}
+    gtype = str(body.get("type", "music"))
+    if gtype not in ("music", "dance"):
+        return jsonify({"ok": False, "error": "type 必须是 music 或 dance"}), 400
+    raw_ids = body.get("video_ids")
+    if not isinstance(raw_ids, list) or not raw_ids:
+        return jsonify({"ok": False, "error": "请选择要拆出的视频"}), 400
+    try:
+        vids = [int(x) for x in raw_ids]
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "video_ids 格式无效"}), 400
+    new_name = str(body.get("name") or "").strip() or None
+    separate = bool(body.get("separate", False))
+    store = _store()
+    try:
+        res = store.split_group_videos(gtype, vids, new_name=new_name, separate=separate)
+        return jsonify({"ok": True, **res})
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+    finally:
+        store.close()
+
+
+@app.post("/api/groups/merge_same_name")
+def groups_merge_same_name():
+    """一键合并指定名称的同名分组（name 为空时合并全部已命名同名分组）。"""
+    body = request.get_json(force=True, silent=True) or {}
+    gtype = str(body.get("type", "music"))
+    if gtype not in ("music", "dance"):
+        return jsonify({"ok": False, "error": "type 必须是 music 或 dance"}), 400
+    raw_name = body.get("name")
+    name = str(raw_name).strip() if raw_name is not None and str(raw_name).strip() else None
+    store = _store()
+    try:
+        res = store.merge_same_name_groups(gtype, name=name)
+        return jsonify({"ok": True, **res})
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+    finally:
+        store.close()
+
+
+@app.post("/api/music/recluster")
+def music_recluster():
+    """按新版评分算法重算全库音频分组（复用已有音频特征，不重抽音频，自动保留所有已识别歌名）。"""
+    tid = _task_mgr.submit(
+        "music",
+        {"recluster_only": True},
+        title="按新版算法重算音频分组（保留已识别歌名）",
+    )
+    return jsonify({"ok": True, "task_id": tid})
 
 
 @app.post("/api/music/acr_config")
@@ -3623,9 +3718,18 @@ INDEX_HTML = r"""<!doctype html>
   .msel-panel.open { display:block; }
   .msel-panel label { display:flex; gap:7px; align-items:center; padding:4px 8px; cursor:pointer; font-size:13px; border-radius:6px; }
   .msel-panel label:hover { background:#1c222d; }
-  .mv-item { padding:6px 8px; border-radius:6px; cursor:pointer; font-size:13px; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .mv-item { display:flex; align-items:center; gap:6px; padding:6px 8px; border-radius:6px; cursor:pointer; font-size:13px; color:var(--text); }
   .mv-item:hover { background:#1c222d; }
   .mv-item.on { background:#2a3346; }
+  .mv-item.is-cur { border-left:3px solid var(--ok); padding-left:6px; }
+  .mv-item .mv-name { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .mv-item .mv-cur-badge { flex-shrink:0; font-size:10px; padding:1px 6px; border-radius:999px; background:rgba(75,208,138,.18); color:var(--ok); border:1px solid rgba(75,208,138,.45); font-weight:600; }
+  .mv-item .mv-meta { flex-shrink:0; font-size:11px; color:var(--dim); }
+  .group-dup-badge { font-size:11px; padding:1px 7px; border-radius:999px; background:rgba(240,180,41,.14); color:var(--warn); border:1px solid rgba(240,180,41,.4); white-space:nowrap; }
+  button.group-dup-badge { cursor:pointer; font-weight:500; transition:background .15s, border-color .15s; }
+  button.group-dup-badge:hover { background:rgba(240,180,41,.28); border-color:rgba(240,180,41,.7); }
+  .group-sim-badge { font-size:11px; padding:1px 7px; border-radius:999px; background:rgba(56,189,248,.14); color:#7dd3fc; border:1px solid rgba(56,189,248,.38); }
+  .group-search-bar select { background:#1c222d; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:6px 8px; font-size:12px; }
   #script-select-modal { gap:16px; }
   #script-select-modal .modal-box { margin:0; }
   .ss-preview-panel { width:380px; max-width:30vw; flex-shrink:0; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px; box-shadow:0 12px 40px rgba(0,0,0,.5); max-height:90vh; overflow:auto; display:flex; flex-direction:column; }
@@ -3741,6 +3845,18 @@ INDEX_HTML = r"""<!doctype html>
   .mir-meta { font-size:11px; color:var(--dim); max-width:160px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex-shrink:0; }
   .mir-apply-btn { background:var(--ok); color:#0b1410; border:none; font-weight:600; }
   .member.search-hit { border-color:var(--accent); box-shadow:0 0 0 1px rgba(91,140,255,.55); background:rgba(91,140,255,.08); }
+  .group.split-mode { border-color:rgba(240,180,41,.55); box-shadow:0 0 0 1px rgba(240,180,41,.25); }
+  .group-split-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:8px 0 2px; padding:8px 10px; border-radius:8px; border:1px solid rgba(240,180,41,.45); background:rgba(240,180,41,.09); }
+  .group-split-bar .gsb-label { font-size:12px; color:var(--warn); font-weight:600; white-space:nowrap; }
+  .group-split-bar .gsb-input { flex:1; min-width:170px; max-width:280px; padding:4px 8px; font-size:12px; border-color:rgba(240,180,41,.42); }
+  .group-split-bar .gsb-primary { background:var(--warn); color:#1a1304; border:none; font-weight:600; }
+  .group-split-bar .gsb-primary:hover:not(:disabled) { filter:brightness(1.08); }
+  .group-split-bar button:disabled { opacity:.42; cursor:not-allowed; }
+  .group.split-mode .member { cursor:pointer; position:relative; border:1px solid rgba(255,255,255,.09); border-radius:8px; padding:4px; transition:border-color .15s, background .15s, box-shadow .15s; }
+  .group.split-mode .member:hover { border-color:rgba(240,180,41,.6); background:rgba(240,180,41,.07); }
+  .group.split-mode .member::after { content:""; position:absolute; top:8px; right:8px; width:18px; height:18px; border-radius:50%; border:2px solid rgba(255,255,255,.78); background:rgba(12,15,21,.7); box-sizing:border-box; pointer-events:none; }
+  .group.split-mode .member.split-sel { border-color:var(--warn); background:rgba(240,180,41,.16); box-shadow:0 0 0 1px rgba(240,180,41,.5); }
+  .group.split-mode .member.split-sel::after { content:"✓"; display:flex; align-items:center; justify-content:center; font-size:11px; font-weight:700; color:#1a1304; background:var(--warn); border-color:var(--warn); }
   .group-hit-badge { font-size:11px; padding:2px 7px; border-radius:999px; background:rgba(91,140,255,.18); color:#9bc0ff; border:1px solid rgba(91,140,255,.4); }
   .tasks-head h2 { margin:0; }
   .tasks-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
@@ -4206,6 +4322,15 @@ INDEX_HTML = r"""<!doctype html>
       <div class="group-search-bar">
         <input type="text" id="music-search" placeholder="搜索分组名称或组内文件名…" autocomplete="off">
         <button type="button" id="music-search-clear" class="ghost small hidden">清空</button>
+        <select id="music-sort" title="选择音频分组的排列顺序">
+          <option value="id">排序：按组号（默认）</option>
+          <option value="similar">排序：音乐相似度相近</option>
+          <option value="count">排序：视频数（多 → 少）</option>
+          <option value="name">排序：按组名（同名相邻）</option>
+          <option value="unrenamed">排序：未命名优先</option>
+        </select>
+        <button type="button" id="btn-music-recluster" class="ghost small" title="按新版双向偏移 + 双验证算法重新计算音频分组（不重抽音频，完整保留所有已识别的歌名）">🔄 重算分组</button>
+        <button type="button" id="btn-music-merge-dups" class="ghost small hidden" style="color:var(--warn);border-color:rgba(240,180,41,.42)" title="将所有已识别/已命名的同名分组一键合并为同一组">🔗 合并同名组</button>
         <span class="muted" id="music-search-stat"></span>
       </div>
       <div class="music-id-bar">
@@ -4541,6 +4666,20 @@ INDEX_HTML = r"""<!doctype html>
               <span id="osr-maxsps-pct" style="font-size:11px;color:var(--dim)">(800%/s)</span>
             </label>
           </div>
+          <div class="row" style="gap:12px;margin-bottom:8px;flex-wrap:wrap">
+            <label class="muted" title="L0 处于顶/底极限区（&lt;25 或 &gt;75）时平滑收束 R1/R2 合成倾角半径（最低 45%），防止大行程叠加大幅俯仰/侧倾撞舵机限位">
+              <input type="checkbox" id="osr-workspace-guard" checked> 机械工作空间护栏
+            </label>
+            <label class="muted" title="起播、切视频或暂停超过 0.35s 恢复时，从当前位置 Smoothstep 平滑渐入目标曲线，防止第一帧猛抽">安全缓启
+              <select id="osr-soft-ramp" style="background:#0c0f15;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 7px">
+                <option value="0">关闭</option>
+                <option value="0.5">0.5 秒</option>
+                <option value="1" selected>1.0 秒（推荐）</option>
+                <option value="1.5">1.5 秒</option>
+                <option value="2">2.0 秒</option>
+              </select>
+            </label>
+          </div>
           <table class="osr-axis-table">
             <thead>
               <tr>
@@ -4832,6 +4971,7 @@ INDEX_HTML = r"""<!doctype html>
         <div id="detail-move-list" class="msel-panel" style="width:100%"></div>
       </div>
       <button id="detail-move-btn" class="ghost small">移入此组</button>
+      <button id="detail-split-btn" class="ghost small" title="将该视频从当前音乐组中单独拆出为新分组">✂ 拆出为新组</button>
     </div>
     <div class="row detail-actions">
       <button id="detail-preview">预览</button>
@@ -6177,27 +6317,54 @@ function closeDetail() {
 }
 document.getElementById("detail-close").addEventListener("click", closeDetail);
 let moveGroups = [];      // [[key, name], ...]
-let moveSelected = null;  // 目标组 key；null = 新建分组
+let moveCounts = new Map();
+let moveDupNames = new Set();
+let moveCurrentKey = null; // 当前视频原本所在的组 key
+let moveSelected = null;   // 目标组 key；null = 新建分组
 function populateMoveGroup(currentKey) {
-  moveGroups = groupOptions().m;
-  moveSelected = currentKey != null ? currentKey : null;
+  const opts = groupOptions();
+  moveGroups = opts.m;
+  moveCounts = opts.mCounts;
+  moveDupNames = opts.mDup;
+  moveCurrentKey = currentKey != null ? currentKey : null;
+  moveSelected = moveCurrentKey;
   const inp = $("#detail-move-search");
   if (!inp) return;
   const cur = moveGroups.find(([k]) => k === moveSelected);
-  inp.value = cur ? cur[1] : "";
+  if (cur) {
+    const cnt = moveCounts.get(cur[0]) || 0;
+    inp.value = moveDupNames.has(cur[1]) ? `${cur[1]} (#${cur[0]} · ${cnt}个)` : cur[1];
+  } else {
+    inp.value = "";
+  }
+  const splitBtn = $("#detail-split-btn");
+  if (splitBtn) {
+    const curCnt = moveCurrentKey != null ? (moveCounts.get(moveCurrentKey) || 0) : 0;
+    const canSplit = moveCurrentKey != null && curCnt >= 2;
+    splitBtn.disabled = !canSplit;
+    splitBtn.title = canSplit
+      ? `将该视频从当前分组（共 ${curCnt} 个）单独拆出为新分组`
+      : "当前分组仅有 1 个视频或尚未分组，无需拆分";
+  }
   renderMoveList("");
 }
 function renderMoveList(q) {
   const list = $("#detail-move-list");
   if (!list) return;
   list.innerHTML = "";
-  const ql = (q || "").trim().toLowerCase();
+  const ql = (q || "").replace(/\s*\(#\d+\s*·\s*\d+个\)\s*$/, "").trim().toLowerCase();
   const items = moveGroups.filter(([k, name]) =>
-    !ql || String(name).toLowerCase().includes(ql) || String(k).includes(ql)
+    !ql || String(name).toLowerCase().includes(ql) || String(k).includes(ql) || ("#" + k).includes(ql)
   );
+  // 命中搜索时把当前分组置顶，方便重名时一眼分辨
+  items.sort((a, b) => {
+    const ac = a[0] === moveCurrentKey ? 0 : 1;
+    const bc = b[0] === moveCurrentKey ? 0 : 1;
+    return ac !== bc ? ac - bc : a[0] - b[0];
+  });
   const newItem = document.createElement("div");
   newItem.className = "mv-item" + (moveSelected == null ? " on" : "");
-  newItem.textContent = "＋ 新建分组";
+  newItem.innerHTML = `<span class="mv-name">＋ 新建分组</span>`;
   newItem.addEventListener("click", () => {
     moveSelected = null;
     $("#detail-move-search").value = "";
@@ -6206,12 +6373,17 @@ function renderMoveList(q) {
   });
   list.appendChild(newItem);
   items.forEach(([k, name]) => {
+    const isCur = moveCurrentKey != null && k === moveCurrentKey;
+    const cnt = moveCounts.get(k) || 0;
     const it = document.createElement("div");
-    it.className = "mv-item" + (moveSelected === k ? " on" : "");
-    it.textContent = name;
+    it.className = "mv-item" + (moveSelected === k ? " on" : "") + (isCur ? " is-cur" : "");
+    it.title = `${name}（#${k} · ${cnt} 个视频${isCur ? " · 当前分组" : ""}）`;
+    it.innerHTML = `<span class="mv-name">${esc(name)}</span>`
+      + (isCur ? `<span class="mv-cur-badge">当前分组</span>` : "")
+      + `<span class="mv-meta">#${k} · ${cnt}个</span>`;
     it.addEventListener("click", () => {
       moveSelected = k;
-      $("#detail-move-search").value = name;
+      $("#detail-move-search").value = moveDupNames.has(name) ? `${name} (#${k} · ${cnt}个)` : name;
       list.classList.remove("open");
     });
     list.appendChild(it);
@@ -6229,6 +6401,17 @@ document.getElementById("detail-move-btn").addEventListener("click", async () =>
   if (st.running) { alert("识别进行中，请先取消再移动"); return; }
   const r = await post("/api/videos/move_group", { video_id: st.detailId, group_type: "music", target_group: moveSelected });
   if (!r.ok) { alert(r.error || "移动失败"); return; }
+  closeDetail();
+  markDataDirty("library", "music");
+  if (st.activeView === "library") refreshLibrary();
+  else if (st.activeView === "music") loadGroups("music");
+});
+document.getElementById("detail-split-btn").addEventListener("click", async () => {
+  if (st.detailId == null) return;
+  if (st.running) { alert("识别进行中，请先取消再拆分"); return; }
+  if (!confirm("确定将当前视频从所在音乐组中单独拆出为一个新分组吗？")) return;
+  const r = await post("/api/groups/split", { type: "music", video_ids: [st.detailId], separate: false });
+  if (!r.ok) { alert(r.error || "拆分失败"); return; }
   closeDetail();
   markDataDirty("library", "music");
   if (st.activeView === "library") refreshLibrary();
@@ -6375,8 +6558,18 @@ async function openScriptSelect() {
   const gOpts = groupOptions();
   const musMap = new Map(gOpts.m);
   const danMap = new Map(gOpts.d);
-  $("#ss-music").innerHTML = `<option value="">全部音乐组</option>` + mus.map(g => `<option value="${g}">${esc(musMap.get(g) || ("音乐组 " + g))}</option>`).join("");
-  $("#ss-dance").innerHTML = `<option value="">全部动作组</option>` + dan.map(g => `<option value="${g}">${esc(danMap.get(g) || ("动作组 " + g))}</option>`).join("");
+  $("#ss-music").innerHTML = `<option value="">全部音乐组</option>` + mus.map(g => {
+    const nm = musMap.get(g) || ("音乐组 " + g);
+    const curTag = (d.music_group != null && g === d.music_group) ? "（当前分组）" : "";
+    const dupTag = gOpts.mDup.has(nm) ? ` [#${g}·${gOpts.mCounts.get(g)||0}个]` : "";
+    return `<option value="${g}">${esc(nm + dupTag + curTag)}</option>`;
+  }).join("");
+  $("#ss-dance").innerHTML = `<option value="">全部动作组</option>` + dan.map(g => {
+    const nm = danMap.get(g) || ("动作组 " + g);
+    const curTag = (d.dance_group != null && g === d.dance_group) ? "（当前分组）" : "";
+    const dupTag = gOpts.dDup.has(nm) ? ` [#${g}·${gOpts.dCounts.get(g)||0}个]` : "";
+    return `<option value="${g}">${esc(nm + dupTag + curTag)}</option>`;
+  }).join("");
   if (d.music_group != null) $("#ss-music").value = String(d.music_group);
   // 右侧：当前要关联的视频动态预览
   $("#ss-cur-name").textContent = $("#detail-name").textContent || "";
@@ -6793,11 +6986,28 @@ function renderAssignSelect() {
 // ---- 搜索 / 分组过滤 ----
 function groupOptions() {
   const m = new Map(); const d = new Map();
+  const mCounts = new Map(); const dCounts = new Map();
   st.videos.forEach(v => {
-    if (v.music_group != null) m.set(v.music_group, v.music_name || ("M"+v.music_group));
-    if (v.dance_group != null) d.set(v.dance_group, v.dance_name || ("D"+v.dance_group));
+    if (v.music_group != null) {
+      m.set(v.music_group, v.music_name || ("M"+v.music_group));
+      mCounts.set(v.music_group, (mCounts.get(v.music_group) || 0) + 1);
+    }
+    if (v.dance_group != null) {
+      d.set(v.dance_group, v.dance_name || ("D"+v.dance_group));
+      dCounts.set(v.dance_group, (dCounts.get(v.dance_group) || 0) + 1);
+    }
   });
-  return { m: [...m.entries()].sort((a,b)=>a[0]-b[0]), d: [...d.entries()].sort((a,b)=>a[0]-b[0]) };
+  const _dups = (mp) => {
+    const c = new Map();
+    for (const nm of mp.values()) c.set(nm, (c.get(nm) || 0) + 1);
+    return new Set([...c.entries()].filter(([, n]) => n > 1).map(([nm]) => nm));
+  };
+  return {
+    m: [...m.entries()].sort((a,b)=>a[0]-b[0]),
+    d: [...d.entries()].sort((a,b)=>a[0]-b[0]),
+    mCounts, dCounts,
+    mDup: _dups(m), dDup: _dups(d),
+  };
 }
 
 function _syncGroupNameLocally(type, gkey, newName) {
@@ -6840,7 +7050,7 @@ function updateMselLabel(btnId, selected) {
   const b = document.getElementById(btnId);
   b.textContent = selected.size ? b.dataset.label + " (" + selected.size + ") ▾" : b.dataset.label + " ▾";
 }
-function renderMsel(panelId, btnId, options, selected) {
+function renderMsel(panelId, btnId, options, selected, counts, dupNames) {
   const panel = document.getElementById(panelId);
   panel.innerHTML = "";
   panel.onclick = e => e.stopPropagation();  // 点面板内部不触发「点外部关闭」
@@ -6855,14 +7065,17 @@ function renderMsel(panelId, btnId, options, selected) {
       updateMselLabel(btnId, selected);
     });
     lab.appendChild(cb);
-    lab.appendChild(document.createTextNode(name));
+    const labelTxt = (dupNames && dupNames.has(name))
+      ? `${name} (#${key} · ${(counts && counts.get(key)) || 0}个)`
+      : name;
+    lab.appendChild(document.createTextNode(labelTxt));
     panel.appendChild(lab);
   });
 }
 function renderGroupFilters() {
-  const { m, d } = groupOptions();
-  renderMsel("msel-music", "msel-music-btn", m, st.fMusic);
-  renderMsel("msel-dance", "msel-dance-btn", d, st.fDance);
+  const { m, d, mCounts, dCounts, mDup, dDup } = groupOptions();
+  renderMsel("msel-music", "msel-music-btn", m, st.fMusic, mCounts, mDup);
+  renderMsel("msel-dance", "msel-dance-btn", d, st.fDance, dCounts, dDup);
   updateMselLabel("msel-music-btn", st.fMusic);
   updateMselLabel("msel-dance-btn", st.fDance);
 }
@@ -7215,6 +7428,66 @@ function gridCard(v) {
 const _groupStore = { music: null, dance: null };
 const _groupSearchTimer = { music: null, dance: null };
 
+function _updateGroupSplitBar(grp) {
+  const bar = grp ? grp.querySelector(".group-split-bar") : null;
+  if (!bar) return;
+  const members = [...grp.querySelectorAll(".member[data-vid]")];
+  const total = members.length;
+  const sel = members.filter(m => m.classList.contains("split-sel"));
+  const n = sel.length;
+  const lbl = bar.querySelector(".gsb-label");
+  if (lbl) lbl.textContent = `✂ 点击下方视频勾选要拆出的成员（已选 ${n} / ${total} 个）`;
+  const btnNew = bar.querySelector(".gsb-merge-new");
+  if (btnNew) {
+    btnNew.disabled = (n === 0 || n >= total);
+    btnNew.textContent = n > 0 ? `✂ 拆成 1 个新组 (${n})` : "✂ 拆成 1 个新组";
+    btnNew.title = n >= total ? "全部选中时请点击「各自独立成组」，或至少保留 1 个视频在原组" : "把已选视频一起移入 1 个新建分组";
+  }
+  const btnSep = bar.querySelector(".gsb-separate");
+  if (btnSep) {
+    btnSep.disabled = (n === 0 || total < 2);
+    btnSep.textContent = n > 1 ? `✂ 各自独立成组 (${n})` : "✂ 各自独立成组";
+    btnSep.title = "把每个已选视频分别拆成单独的新分组";
+  }
+  const btnAll = bar.querySelector(".gsb-all");
+  if (btnAll) btnAll.textContent = (n >= total && total > 0) ? "清空" : "全选";
+}
+
+function _exitGroupSplitMode(grp) {
+  if (!grp) return;
+  grp.classList.remove("split-mode");
+  const bar = grp.querySelector(".group-split-bar");
+  if (bar) bar.remove();
+  grp.querySelectorAll(".member.split-sel").forEach(m => m.classList.remove("split-sel"));
+  const btn = grp.querySelector(".group-split-btn");
+  if (btn) btn.textContent = "✂ 拆分";
+}
+
+function _toggleGroupSplitMode(grp, type) {
+  if (!grp) return;
+  if (grp.classList.contains("split-mode")) {
+    _exitGroupSplitMode(grp);
+    return;
+  }
+  const members = grp.querySelectorAll(".member[data-vid]");
+  if (members.length < 2) return;
+  grp.classList.add("split-mode");
+  const head = grp.querySelector(".group-head");
+  const btn = grp.querySelector(".group-split-btn");
+  if (btn) btn.textContent = "✕ 退出拆分";
+  const bar = document.createElement("div");
+  bar.className = "group-split-bar";
+  bar.dataset.gtype = type;
+  bar.innerHTML = `<span class="gsb-label"></span>`
+    + `<input type="text" class="gsb-input" placeholder="新分组名（留空默认取首个视频名）">`
+    + `<button type="button" class="small gsb-primary gsb-merge-new" disabled>✂ 拆成 1 个新组</button>`
+    + `<button type="button" class="ghost small gsb-separate" disabled>✂ 各自独立成组</button>`
+    + `<button type="button" class="ghost small gsb-all">全选</button>`
+    + `<button type="button" class="ghost small gsb-cancel">取消</button>`;
+  if (head) head.insertAdjacentElement("afterend", bar);
+  _updateGroupSplitBar(grp);
+}
+
 ["music", "dance"].forEach(type => {
   const box = document.getElementById(type + "-groups");
   if (box) {
@@ -7246,9 +7519,73 @@ const _groupSearchTimer = { music: null, dance: null };
       } else if (e.key === "Escape" && e.target.classList.contains("gic-input")) {
         const bar = e.target.closest(".group-id-confirm");
         if (bar) bar.remove();
+      } else if (e.key === "Escape" && e.target.classList.contains("gsb-input")) {
+        _exitGroupSplitMode(e.target.closest(".group"));
       }
     });
     box.addEventListener("click", async e => {
+      const splitToggle = e.target.closest(".group-split-btn");
+      if (splitToggle) {
+        _toggleGroupSplitMode(splitToggle.closest(".group"), type);
+        return;
+      }
+      const gsbCancel = e.target.closest(".gsb-cancel");
+      if (gsbCancel) {
+        _exitGroupSplitMode(gsbCancel.closest(".group"));
+        return;
+      }
+      const gsbAll = e.target.closest(".gsb-all");
+      if (gsbAll) {
+        const grp = gsbAll.closest(".group");
+        if (grp) {
+          const members = [...grp.querySelectorAll(".member[data-vid]")];
+          const allSel = members.length > 0 && members.every(m => m.classList.contains("split-sel"));
+          members.forEach(m => m.classList.toggle("split-sel", !allSel));
+          _updateGroupSplitBar(grp);
+        }
+        return;
+      }
+      const gsbAct = e.target.closest(".gsb-merge-new, .gsb-separate");
+      if (gsbAct) {
+        if (gsbAct.disabled) return;
+        if (st.running) { alert("任务进行中，请先等待或取消后再拆分"); return; }
+        const grp = gsbAct.closest(".group");
+        const bar = gsbAct.closest(".group-split-bar");
+        if (!grp || !bar) return;
+        const selIds = [...grp.querySelectorAll(".member.split-sel[data-vid]")].map(m => parseInt(m.dataset.vid, 10)).filter(Number.isFinite);
+        if (!selIds.length) { alert("请先点击勾选要拆出的视频"); return; }
+        const separate = gsbAct.classList.contains("gsb-separate");
+        const nameInp = bar.querySelector(".gsb-input");
+        const customName = (!separate && nameInp) ? nameInp.value.trim() : "";
+        const desc = separate
+          ? `确定将已选的 ${selIds.length} 个视频各自拆分为独立的新分组吗？`
+          : `确定将已选的 ${selIds.length} 个视频拆出合并为 1 个新分组${customName ? `「${customName}」` : ""}吗？`;
+        if (!confirm(desc)) return;
+        bar.querySelectorAll("button").forEach(b => { b.disabled = true; });
+        try {
+          const r = await post("/api/groups/split", {
+            type,
+            video_ids: selIds,
+            name: customName || undefined,
+            separate,
+          });
+          if (!r || !r.ok) {
+            alert((r && r.error) || "拆分失败");
+            _updateGroupSplitBar(grp);
+            const cBtn = bar.querySelector(".gsb-cancel");
+            const aBtn = bar.querySelector(".gsb-all");
+            if (cBtn) cBtn.disabled = false;
+            if (aBtn) aBtn.disabled = false;
+            return;
+          }
+          markDataDirty("library", type);
+          await loadGroups(type);
+        } catch (err) {
+          alert("拆分异常：" + err);
+          _exitGroupSplitMode(grp);
+        }
+        return;
+      }
       const gicCancel = e.target.closest(".gic-cancel");
       if (gicCancel && type === "music") {
         const bar = gicCancel.closest(".group-id-confirm");
@@ -7305,6 +7642,52 @@ const _groupSearchTimer = { music: null, dance: null };
         }
         return;
       }
+      const mergePrevBtn = e.target.closest(".group-merge-prev-btn");
+      if (mergePrevBtn && type === "music") {
+        if (mergePrevBtn.disabled) return;
+        const srcKey = parseInt(mergePrevBtn.dataset.src, 10);
+        const dstKey = parseInt(mergePrevBtn.dataset.dst, 10);
+        const srcName = mergePrevBtn.dataset.srcname || ("#" + srcKey);
+        const dstName = mergePrevBtn.dataset.dstname || ("#" + dstKey);
+        const srcCnt = mergePrevBtn.dataset.srccnt || "";
+        if (!confirm(`确定将当前分组「#${srcKey} ${srcName}」（${srcCnt} 个视频）合并到上一组「#${dstKey} ${dstName}」吗？`)) {
+          return;
+        }
+        mergePrevBtn.disabled = true;
+        try {
+          const r = await post("/api/groups/merge", { type: "music", src_key: srcKey, dst_key: dstKey });
+          if (!r.ok) { alert(r.error || "合并失败"); return; }
+          markDataDirty("library", "music");
+          await loadGroups("music");
+        } finally {
+          mergePrevBtn.disabled = false;
+        }
+        return;
+      }
+      const mergeDupBtn = e.target.closest(".group-merge-dup-btn");
+      if (mergeDupBtn) {
+        if (mergeDupBtn.disabled) return;
+        const dupName = (mergeDupBtn.dataset.dupname || "").trim();
+        if (!dupName) return;
+        const storeData = _groupStore[type];
+        const sameList = ((storeData && storeData.groups) || []).filter(x => (x.name || "").trim() === dupName);
+        if (sameList.length < 2) return;
+        const detail = sameList.map(x => `  · #${x.key}（${x.members.length} 个视频）`).join("\n");
+        const totalCnt = sameList.reduce((s, x) => s + x.members.length, 0);
+        if (!confirm(`确定将全部 ${sameList.length} 个同名分组「${dupName}」合并为 1 组（共 ${totalCnt} 个视频）吗？\n\n${detail}`)) {
+          return;
+        }
+        mergeDupBtn.disabled = true;
+        try {
+          const r = await post("/api/groups/merge_same_name", { type, name: dupName });
+          if (!r || !r.ok) { alert((r && r.error) || "合并失败"); return; }
+          markDataDirty("library", type);
+          await loadGroups(type);
+        } finally {
+          mergeDupBtn.disabled = false;
+        }
+        return;
+      }
       const idBtn = e.target.closest(".group-id-btn");
       if (idBtn && type === "music") {
         if (idBtn.disabled) return;
@@ -7338,6 +7721,12 @@ const _groupSearchTimer = { music: null, dance: null };
       }
       const item = e.target.closest(".group-preview[data-vid], .member[data-vid]");
       if (item && !e.target.closest("button")) {
+        const grp = item.closest(".group");
+        if (grp && grp.classList.contains("split-mode") && item.classList.contains("member")) {
+          item.classList.toggle("split-sel");
+          _updateGroupSplitBar(grp);
+          return;
+        }
         showDetail(parseInt(item.dataset.vid, 10));
       }
     });
@@ -7737,6 +8126,85 @@ async function loadMusicIdCandidates(autoOpenIfNew = false) {
   }
 })();
 
+const _musicSimOrder = { order: null, rankMap: new Map(), simPrev: {}, loading: false };
+async function _ensureMusicSimOrder(force = false) {
+  if (_musicSimOrder.loading) return;
+  if (!force && _musicSimOrder.order) return;
+  _musicSimOrder.loading = true;
+  const statEl = document.getElementById("music-search-stat");
+  if (statEl) statEl.textContent = "正在计算音乐相似度排序…";
+  try {
+    const r = await api("/api/groups/music_similar_order");
+    if (r && r.ok && Array.isArray(r.order)) {
+      _musicSimOrder.order = r.order;
+      _musicSimOrder.rankMap = new Map(r.order.map((k, idx) => [Number(k), idx]));
+      _musicSimOrder.simPrev = r.sim_prev || {};
+    }
+  } finally {
+    _musicSimOrder.loading = false;
+  }
+}
+
+(function initMusicSortControl() {
+  const sel = document.getElementById("music-sort");
+  if (!sel) return;
+  try {
+    const saved = localStorage.getItem("dc_music_sort");
+    if (saved && [...sel.options].some(o => o.value === saved)) sel.value = saved;
+  } catch (_) {}
+  sel.addEventListener("change", async () => {
+    try { localStorage.setItem("dc_music_sort", sel.value); } catch (_) {}
+    if (sel.value === "similar") await _ensureMusicSimOrder(false);
+    renderGroups("music", false);
+  });
+  const reBtn = document.getElementById("btn-music-recluster");
+  if (reBtn) {
+    reBtn.addEventListener("click", async () => {
+      if (!confirm("将按新版音频评分算法（±15秒双向偏移 + 指纹/和声双验证）重新聚类音频分组。\n\n· 复用现有音频特征，不重抽音频\n· 自动迁移并完整保留你所有已识别/已修改的歌名\n\n确认开始吗？")) {
+        return;
+      }
+      reBtn.disabled = true;
+      try {
+        const r = await post("/api/music/recluster", {});
+        if (!r.ok) { alert(r.error || "提交重算任务失败"); return; }
+        const hint = document.getElementById("music-id-hint");
+        if (hint) hint.textContent = `已提交后台任务 #${r.task_id}（按新版算法重算音频分组），完成后自动刷新…`;
+        poll();
+      } finally {
+        reBtn.disabled = false;
+      }
+    });
+  }
+  const mdBtn = document.getElementById("btn-music-merge-dups");
+  if (mdBtn) {
+    mdBtn.addEventListener("click", async () => {
+      const storeData = _groupStore.music;
+      const allG = (storeData && storeData.groups) || [];
+      const byNm = new Map();
+      allG.forEach(g => {
+        if (!g.renamed) return;
+        const nm = (g.name || "").trim();
+        if (!nm) return;
+        if (!byNm.has(nm)) byNm.set(nm, []);
+        byNm.get(nm).push(g);
+      });
+      const dups = [...byNm.entries()].filter(([, arr]) => arr.length >= 2);
+      if (!dups.length) { alert("当前没有已命名的同名音频分组"); return; }
+      const preview = dups.map(([nm, arr]) => `  · ${nm}：${arr.map(x => `#${x.key}(${x.members.length}个)`).join(" + ")}`).join("\n");
+      if (!confirm(`确定将以下 ${dups.length} 组已命名的同名音频分组分别合并吗？\n\n${preview}`)) return;
+      mdBtn.disabled = true;
+      try {
+        const r = await post("/api/groups/merge_same_name", { type: "music" });
+        if (!r || !r.ok) { alert((r && r.error) || "合并同名组失败"); return; }
+        markDataDirty("library", "music");
+        await loadGroups("music");
+      } finally {
+        mdBtn.disabled = false;
+      }
+    });
+  }
+})();
+
 function renderGroups(type, restoreScroll) {
   const d = _groupStore[type];
   const el = document.getElementById(type + "-groups");
@@ -7765,6 +8233,22 @@ function renderGroups(type, restoreScroll) {
     const res = _matchGroupQuery(g, terms);
     if (res.matched) matchedList.push({ g, ...res });
   }
+  const sortMode = type === "music" ? (document.getElementById("music-sort")?.value || "id") : "id";
+  if (type === "music") {
+    if (sortMode === "similar" && _musicSimOrder.order) {
+      matchedList.sort((a, b) => {
+        const ra = _musicSimOrder.rankMap.has(a.g.key) ? _musicSimOrder.rankMap.get(a.g.key) : 1e9;
+        const rb = _musicSimOrder.rankMap.has(b.g.key) ? _musicSimOrder.rankMap.get(b.g.key) : 1e9;
+        return ra - rb;
+      });
+    } else if (sortMode === "count") {
+      matchedList.sort((a, b) => (b.g.members.length - a.g.members.length) || (a.g.key - b.g.key));
+    } else if (sortMode === "name") {
+      matchedList.sort((a, b) => (a.g.name || "").localeCompare(b.g.name || "", "zh-CN") || (a.g.key - b.g.key));
+    } else if (sortMode === "unrenamed") {
+      matchedList.sort((a, b) => (Number(!!a.g.renamed) - Number(!!b.g.renamed)) || (a.g.key - b.g.key));
+    }
+  }
   if (statEl) {
     statEl.textContent = terms.length
       ? `匹配 ${matchedList.length} / ${allGroups.length} 组`
@@ -7776,7 +8260,32 @@ function renderGroups(type, restoreScroll) {
     return;
   }
   const frag = document.createDocumentFragment();
-  matchedList.forEach(({ g, nameHit, hitIds }) => {
+  const nameFreq = new Map();
+  const renamedDupSet = new Set();
+  const renamedFreq = new Map();
+  allGroups.forEach(g => {
+    const nm = (g.name || "").trim();
+    if (!nm) return;
+    nameFreq.set(nm, (nameFreq.get(nm) || 0) + 1);
+    if (g.renamed) {
+      const c = (renamedFreq.get(nm) || 0) + 1;
+      renamedFreq.set(nm, c);
+      if (c >= 2) renamedDupSet.add(nm);
+    }
+  });
+  if (type === "music") {
+    const mdBtn = document.getElementById("btn-music-merge-dups");
+    if (mdBtn) {
+      if (renamedDupSet.size > 0) {
+        mdBtn.classList.remove("hidden");
+        mdBtn.textContent = `🔗 合并同名组 (${renamedDupSet.size})`;
+      } else {
+        mdBtn.classList.add("hidden");
+      }
+    }
+  }
+  matchedList.forEach(({ g, nameHit, hitIds }, listIdx) => {
+    const prevG = listIdx > 0 ? matchedList[listIdx - 1].g : null;
     const div = document.createElement("div"); div.className = "group";
     const head = document.createElement("div"); head.className = "group-head";
     if (type === "music" && g.renamed) {
@@ -7787,7 +8296,27 @@ function renderGroups(type, restoreScroll) {
     }
     const inp = document.createElement("input"); inp.type = "text"; inp.value = g.name; inp.dataset.gkey = String(g.key);
     head.appendChild(inp);
-    const cnt = document.createElement("span"); cnt.className = "muted"; cnt.textContent = g.members.length + " 个"; head.appendChild(cnt);
+    const cnt = document.createElement("span"); cnt.className = "muted"; cnt.textContent = `#${g.key} · ${g.members.length} 个`; head.appendChild(cnt);
+    const dupFreq = nameFreq.get((g.name || "").trim()) || 0;
+    if (dupFreq > 1) {
+      const dup = document.createElement("button");
+      dup.type = "button";
+      dup.className = "group-dup-badge group-merge-dup-btn";
+      dup.dataset.dupname = (g.name || "").trim();
+      dup.textContent = `🔗 同名(${dupFreq}) · 合并`;
+      dup.title = `存在 ${dupFreq} 个同名分组，点击可一键合并为同一组`;
+      head.appendChild(dup);
+    }
+    if (type === "music" && sortMode === "similar" && !terms.length) {
+      const sp = Number(_musicSimOrder.simPrev[String(g.key)] || 0);
+      if (sp >= 0.85) {
+        const simTag = document.createElement("span");
+        simTag.className = "group-sim-badge";
+        simTag.textContent = `≈ 与上组相似 ${Math.round(sp * 100)}%`;
+        simTag.title = "基于音频和声特征、BPM 与声学指纹综合计算的相邻组相似度";
+        head.appendChild(simTag);
+      }
+    }
     if (terms.length) {
       const tag = document.createElement("span");
       tag.className = "group-hit-badge";
@@ -7804,12 +8333,32 @@ function renderGroups(type, restoreScroll) {
       const stSpan = document.createElement("span");
       stSpan.className = "group-id-status";
       actions.appendChild(stSpan);
+      if (prevG) {
+        const mgBtn = document.createElement("button");
+        mgBtn.className = "ghost small group-merge-prev-btn";
+        mgBtn.dataset.src = String(g.key);
+        mgBtn.dataset.dst = String(prevG.key);
+        mgBtn.dataset.srcname = g.name || "";
+        mgBtn.dataset.dstname = prevG.name || "";
+        mgBtn.dataset.srccnt = String(g.members.length);
+        mgBtn.textContent = "⬆ 合并到上组";
+        mgBtn.title = `将本组（${g.members.length} 个视频）合并到上一组 #${prevG.key}（${prevG.name}）`;
+        actions.appendChild(mgBtn);
+      }
       const idBtn = document.createElement("button");
       idBtn.className = "ghost small group-id-btn";
       idBtn.dataset.gkey = String(g.key);
       idBtn.textContent = "🎵 识别歌名";
       idBtn.title = "仅抽本组 1 个代表视频的 12 秒音频联网识别歌名，识别后可编辑并确认写回";
       actions.appendChild(idBtn);
+    }
+    if (g.members.length >= 2) {
+      const spBtn = document.createElement("button");
+      spBtn.className = "ghost small group-split-btn";
+      spBtn.dataset.gkey = String(g.key);
+      spBtn.textContent = "✂ 拆分";
+      spBtn.title = "勾选本组内的 1 个或多个视频拆分为新分组";
+      actions.appendChild(spBtn);
     }
     const playBtn = document.createElement("button");
     playBtn.className = "ghost small group-play-btn";
@@ -7858,6 +8407,11 @@ async function loadGroups(type) {
   if (keep) st._restoringScroll = true;
   _groupStore[type] = d;
   if (d.configured) { st.dirty[type] = false; st.loaded[type] = true; }
+  if (type === "music" && d.configured) {
+    _musicSimOrder.order = null;
+    const sortMode = document.getElementById("music-sort")?.value || "id";
+    if (sortMode === "similar") await _ensureMusicSimOrder(true);
+  }
   renderGroups(type, keep);
   if (type === "music" && d.configured) loadMusicIdCandidates(false);
 }
@@ -8694,11 +9248,17 @@ function _osrUpdateSafetyPill(cfg) {
   const modeTxt = (c.limit_mode || "map") === "clamp" ? "硬截断" : "区间映射";
   const l0 = (c.axes && c.axes.L0) || { min: 0, max: 100 };
   const rangeTxt = `L0:${Math.round(l0.min)}~${Math.round(l0.max)}`;
+  const wg = c.workspace_guard !== false;
+  const ramp = Number(c.soft_ramp_sec ?? 1.0);
+  const guardParts = [];
+  if (wg) guardParts.push("护栏");
+  if (ramp > 0.01) guardParts.push(`缓启${Number(ramp.toFixed(1))}s`);
+  const extraTxt = guardParts.length ? ` · ${guardParts.join("/")}` : "";
   if (rl) {
-    pill.textContent = `限速 ${sps.toFixed(1)}次/s · ${rangeTxt} · ${modeTxt}`;
+    pill.textContent = `限速 ${sps.toFixed(1)}次/s · ${rangeTxt} · ${modeTxt}${extraTxt}`;
     pill.classList.remove("warn");
   } else {
-    pill.textContent = `未限速 · ${rangeTxt} · ${modeTxt}`;
+    pill.textContent = `未限速 · ${rangeTxt} · ${modeTxt}${extraTxt}`;
     pill.classList.add("warn");
   }
 }
@@ -8763,6 +9323,8 @@ function _osrReadConfigForm() {
     limit_mode: ($("#osr-limit-mode") && $("#osr-limit-mode").value) || "map",
     rate_limit: !!$("#osr-ratelimit").checked,
     max_strokes_per_sec: Math.max(0.1, Math.min(10, parseFloat($("#osr-maxsps").value) || 4)),
+    workspace_guard: $("#osr-workspace-guard") ? !!$("#osr-workspace-guard").checked : true,
+    soft_ramp_sec: $("#osr-soft-ramp") ? Math.max(0, Math.min(3, parseFloat($("#osr-soft-ramp").value) || 0)) : 1.0,
     axes,
   };
 }
@@ -8796,6 +9358,7 @@ function _osrApplyPreset(name) {
   const presets = {
     gentle: {
       rate_limit: true, max_strokes_per_sec: 2.0, limit_mode: "map", global_scale: 85,
+      workspace_guard: true, soft_ramp_sec: 1.5,
       axes: {
         L0: { min: 20, max: 80, scale: 100, max_speed: 0 },
         L1: { min: 25, max: 75, scale: 100, max_speed: 0 },
@@ -8807,6 +9370,7 @@ function _osrApplyPreset(name) {
     },
     balanced: {
       rate_limit: true, max_strokes_per_sec: 4.0, limit_mode: "map", global_scale: 100,
+      workspace_guard: true, soft_ramp_sec: 1.0,
       axes: {
         L0: { min: 10, max: 90, scale: 100, max_speed: 0 },
         L1: { min: 15, max: 85, scale: 100, max_speed: 0 },
@@ -8818,10 +9382,12 @@ function _osrApplyPreset(name) {
     },
     full: {
       rate_limit: true, max_strokes_per_sec: 8.0, limit_mode: "map", global_scale: 100,
+      workspace_guard: true, soft_ramp_sec: 0.5,
       axes: Object.fromEntries(OSR_AXES.map(a => [a, { min: 0, max: 100, scale: 100, max_speed: 0 }]))
     },
     reset: {
       rate_limit: true, max_strokes_per_sec: 4.0, limit_mode: "map", global_scale: 100,
+      workspace_guard: true, soft_ramp_sec: 1.0,
       axes: Object.fromEntries(OSR_AXES.map(a => [a, { enabled: true, invert: false, min: 0, max: 100, scale: 100, max_speed: 0 }]))
     }
   };
@@ -8832,6 +9398,8 @@ function _osrApplyPreset(name) {
   $("#osr-limit-mode").value = p.limit_mode;
   $("#osr-gscale").value = String(p.global_scale);
   $("#osr-gscale-v").textContent = p.global_scale + "%";
+  if ($("#osr-workspace-guard")) $("#osr-workspace-guard").checked = p.workspace_guard !== false;
+  if ($("#osr-soft-ramp")) $("#osr-soft-ramp").value = String(p.soft_ramp_sec ?? 1);
   _osrSyncSpeedLabel();
   document.querySelectorAll("#osr-axis-cfg-body tr[data-ax]").forEach(tr => {
     const ax = tr.dataset.ax;
@@ -8902,6 +9470,13 @@ function osrRenderStatus(s, fillForm) {
     if ($("#osr-limit-mode")) $("#osr-limit-mode").value = c.limit_mode || "map";
     $("#osr-ratelimit").checked = c.rate_limit !== false;
     $("#osr-maxsps").value = String(c.max_strokes_per_sec ?? 4);
+    if ($("#osr-workspace-guard")) $("#osr-workspace-guard").checked = c.workspace_guard !== false;
+    if ($("#osr-soft-ramp")) {
+      const srVal = Number(c.soft_ramp_sec ?? 1.0);
+      const opts = [0, 0.5, 1, 1.5, 2];
+      const nearest = opts.reduce((a, b) => Math.abs(b - srVal) < Math.abs(a - srVal) ? b : a, 1);
+      $("#osr-soft-ramp").value = String(nearest);
+    }
     _osrSyncSpeedLabel();
     _osrBuildAxisCfgTable(c.axes);
     _osrUpdateSafetyPill(c);
@@ -8949,7 +9524,7 @@ $("#osr-maxsps").addEventListener("input", () => {
   _osrSyncSpeedLabel();
   _osrScheduleAutoSave();
 });
-["#osr-ratelimit", "#osr-limit-mode", "#osr-legacy", "#osr-interval"].forEach(sel => {
+["#osr-ratelimit", "#osr-limit-mode", "#osr-legacy", "#osr-interval", "#osr-workspace-guard", "#osr-soft-ramp"].forEach(sel => {
   const el = $(sel);
   if (el) el.addEventListener("change", _osrScheduleAutoSave);
 });

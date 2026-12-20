@@ -127,8 +127,8 @@ class AudioConfig:
     hop_length: int = 1024
     # 相似度计算时把 chroma 池化到的帧率（帧/秒），降低计算量
     match_fps: float = 5.0
-    # 时间对齐搜索窗口（秒）
-    max_lag_sec: float = 3.0
+    # 时间对齐搜索窗口（秒），±15s 覆盖片头淡入/剪辑起点差异
+    max_lag_sec: float = 15.0
 
 
 MODEL_FILES = {

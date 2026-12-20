@@ -95,6 +95,26 @@ def _rotmats_to_pelvis_euler(R: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.
     return yaw, roll, pitch
 
 
+def _body_pose_to_spine_twist(body_pose: np.ndarray) -> np.ndarray:
+    """从 SMPL-X body_pose (L, 63) 提取骨盆相对胸腔的纯扭转角 twist = atan2(Q02, Q22)（弧度）。
+
+    SMPL-X 脊柱运动链：pelvis → spine1 (idx 2, [6:9]) → spine2 (idx 5, [15:18]) → spine3/chest (idx 8, [24:27])。
+    R_chest = R_pelvis @ R_s1 @ R_s2 @ R_s3 ⇒ Q = R_chest^T @ R_pelvis = (R_s1 @ R_s2 @ R_s3)^T。
+    天然对人物整体转身、绕圈与镜头旋转完全不变，彻底杜绝转身串进 R0 扭转轴。
+    """
+    bp = np.asarray(body_pose, dtype=np.float32)
+    n = len(bp)
+    if bp.ndim != 2 or bp.shape[1] < 27 or n == 0:
+        return np.zeros(n, dtype=np.float32)
+    R_s1 = _rodrigues_batch(bp[:, 6:9])
+    R_s2 = _rodrigues_batch(bp[:, 15:18])
+    R_s3 = _rodrigues_batch(bp[:, 24:27])
+    R_chest_rel = R_s1 @ R_s2 @ R_s3          # (N, 3, 3)
+    Q = np.swapaxes(R_chest_rel, -1, -2)      # Q = R_chest^T @ R_pelvis
+    twist = np.arctan2(Q[:, 0, 2], Q[:, 2, 2]).astype(np.float32)
+    return twist
+
+
 def _fill_short_gaps(vals: np.ndarray, valid: np.ndarray, max_gap: int = 6) -> tuple[np.ndarray, np.ndarray]:
     """对缺失关键点仅在有效观测间补齐短缺口（<= max_gap 帧），长缺口保留无效标记，杜绝把 (0,0) 线性插值成半路尖刺。"""
     n = len(valid)
@@ -272,6 +292,7 @@ def run_gvhmr_on_video(
             g_transl = f["global_transl"].astype(np.float32)  # (L, 3)
             c_orient = f["incam_orient"].astype(np.float32)   # (L, 3)
             c_transl = f["incam_transl"].astype(np.float32)   # (L, 3)
+            body_pose = f["body_pose"].astype(np.float32) if "body_pose" in f else np.zeros((len(g_orient), 63), dtype=np.float32)
             kp2d = f["kp2d"].astype(np.float32)               # (L, 17, 3)
             bbx_xyxy = f["bbx_xyxy"].astype(np.float32)       # (L, 4)
             w_img = max(1, int(f["width"]))
@@ -282,6 +303,7 @@ def run_gvhmr_on_video(
     aspect_wh = float(w_img) / float(h_img)
     R_glob = _rodrigues_batch(g_orient)
     yaw_3d, roll_3d, pitch_3d = _rotmats_to_pelvis_euler(R_glob)
+    twist_spine_3d = _body_pose_to_spine_twist(body_pose)
 
     # 从相机系旋转 incam_orient 提取人物相对镜头的朝向余弦 facing_sign：
     # SMPL 相机系 (X右, Y下, Z入屏)：正对镜头时人物前向向量指向镜头 (-Z_cam) -> facing_sign ≈ -1；
@@ -392,6 +414,7 @@ def run_gvhmr_on_video(
         surge_3d = _resample_series(surge_3d, n, dst_n, cubic=True, **rs_kw)
         sway_3d = _resample_series(sway_3d, n, dst_n, cubic=True, **rs_kw)
         yaw_3d = _resample_series(yaw_3d, n, dst_n, cubic=True, **rs_kw)
+        twist_spine_3d = _resample_series(twist_spine_3d, n, dst_n, cubic=True, **rs_kw)
         roll_3d = _resample_series(roll_3d, n, dst_n, cubic=True, **rs_kw)
         pitch_3d = _resample_series(pitch_3d, n, dst_n, cubic=True, **rs_kw)
         facing_sign = np.clip(_resample_series(facing_sign, n, dst_n, cubic=False, **rs_kw), -1.0, 1.0)
@@ -427,6 +450,7 @@ def run_gvhmr_on_video(
         "surge_3d": surge_3d,
         "sway_3d": sway_3d,
         "yaw_3d": yaw_3d,
+        "twist_spine_3d": twist_spine_3d,
         "roll_3d": roll_3d,
         "pitch_3d": pitch_3d,
         "global_orient": g_orient,

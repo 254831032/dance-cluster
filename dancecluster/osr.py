@@ -991,6 +991,8 @@ def _default_osr_config() -> dict:
         "limit_mode": "map",         # map=按[下限,上限]等比映射保留波形层次 | clamp=硬截断
         "rate_limit": True,          # 机械纪元风格软件速率限幅（默认开启，防猛冲护舵机）
         "max_strokes_per_sec": 4.0,  # 限速开启时的最大往返速度（次/秒，1次往返≈200%行程）
+        "workspace_guard": True,     # 机械工作空间护栏（L0 极限端平滑收束 R1/R2 倾角，防舵机撞限位）
+        "soft_ramp_sec": 1.0,        # 起播/恢复/跳转时的安全缓启时长（秒，0=关闭，默认 1.0s）
         "axes": _default_axis_cfg(),
     }
 
@@ -1009,6 +1011,9 @@ class OsrManager:
         self._source: str = ""       # editor | player | detail | compare | test | manual | pattern
         self._last_target_at: float = 0.0
         self._last_full_at: float = 0.0
+        self._ramp_active: bool = False
+        self._ramp_start_at: float = 0.0
+        self._ramp_start_pos: dict[str, float] = {a: 50.0 for a in SR6_AXES}
         self._pattern: dict | None = None
         self._sent_frames: int = 0
         self._last_cmd: str = ""
@@ -1124,6 +1129,13 @@ class OsrManager:
                     self._cfg["max_strokes_per_sec"] = float(clamp(float(patch["max_strokes_per_sec"]), 0.1, 10.0))
                 except Exception:
                     pass
+            if "workspace_guard" in patch:
+                self._cfg["workspace_guard"] = bool(patch["workspace_guard"])
+            if "soft_ramp_sec" in patch:
+                try:
+                    self._cfg["soft_ramp_sec"] = float(clamp(float(patch["soft_ramp_sec"]), 0.0, 3.0))
+                except Exception:
+                    pass
             if isinstance(patch.get("axes"), dict):
                 for ax in SR6_AXES:
                     ac = patch["axes"].get(ax)
@@ -1222,6 +1234,7 @@ class OsrManager:
             self._mode = "idle"
             self._source = ""
             self._pattern = None
+            self._ramp_active = False
             for a in SR6_AXES:
                 self._target[a] = 50.0
                 self._current[a] = 50.0
@@ -1240,6 +1253,7 @@ class OsrManager:
             self._mode = "idle"
             self._source = ""
             self._pattern = None
+            self._ramp_active = False
         if link is not None:
             try:
                 cmd = build_frame(self._current, 60, SR6_AXES, bool(self._cfg.get("legacy")))
@@ -1293,6 +1307,41 @@ class OsrManager:
             return clamp(lo + (hi - lo) * (p / 100.0), lo, hi)
         return clamp(p, lo, hi)
 
+    def _apply_workspace_guard(self, vals: dict[str, float]) -> dict[str, float]:
+        """机械工作空间护栏（参考 deep-osr-v1 Section 7.8）：
+        L0 处于中间区间 [25, 75] 时 R1/R2 保留 100% 倾角；
+        当 L0 靠近顶/底极限（<25 或 >75）时，按平滑余弦包络同比收束 (R1, R2) 合成倾角半径（最低 45%），
+        防止大行程叠加极限俯仰/侧倾导致舵机连杆顶死或打齿。
+        """
+        if not bool(self._cfg.get("workspace_guard", True)):
+            return vals
+        l0 = float(vals.get("L0", 50.0))
+        l0_norm = abs(l0 - 50.0) / 50.0
+        if l0_norm <= 0.50:
+            return vals
+        u = min(1.0, (l0_norm - 0.50) / 0.50)
+        budget = 0.45 + 0.55 * 0.5 * (1.0 + math.cos(math.pi * u))
+        d_r1 = float(vals.get("R1", 50.0)) - 50.0
+        d_r2 = float(vals.get("R2", 50.0)) - 50.0
+        rad = math.hypot(d_r1, d_r2)
+        max_rad = 50.0 * budget
+        if rad > max_rad and rad > 1e-6:
+            k = max_rad / rad
+            out = dict(vals)
+            out["R1"] = clamp(50.0 + d_r1 * k, 0.0, 100.0)
+            out["R2"] = clamp(50.0 + d_r2 * k, 0.0, 100.0)
+            return out
+        return vals
+
+    def _arm_soft_ramp_locked(self, now: float) -> None:
+        ramp_sec = float(self._cfg.get("soft_ramp_sec", 1.0) or 0.0)
+        if ramp_sec > 0.01:
+            self._ramp_active = True
+            self._ramp_start_at = now
+            self._ramp_start_pos = dict(self._current)
+        else:
+            self._ramp_active = False
+
     def set_axes(
         self,
         values: dict[str, float],
@@ -1304,10 +1353,20 @@ class OsrManager:
         with self._lock:
             if not self._check_link_alive_locked():
                 return {"ok": False, "connected": False, "error": self._last_error or "设备未连接"}
+            now = time.monotonic()
+            prev_mode = self._mode
+            prev_source = self._source
+            prev_at = self._last_target_at
             self._pattern = None
             self._mode = "tracking"
             self._source = source
-            self._last_target_at = time.monotonic()
+            self._last_target_at = now
+            # 非手动拖动且从空闲/暂停/切源/超 350ms 停顿恢复时，自动触发安全缓启（防突然猛抽）
+            if not immediate and source != "manual":
+                if prev_mode != "tracking" or prev_source != source or (now - prev_at) > 0.35:
+                    self._arm_soft_ramp_locked(now)
+            else:
+                self._ramp_active = False
             for k, v in values.items():
                 ak = str(k).upper()
                 if ak in self._target:
@@ -1317,10 +1376,12 @@ class OsrManager:
                         pass
             if immediate:
                 base_ms = int(interval_ms if interval_ms is not None else max(35, int(self._cfg.get("interval_ms", 15)) + 5))
+                raw_out = {a: self._transform_axis(a, self._target[a]) for a in SR6_AXES}
+                guarded = self._apply_workspace_guard(raw_out)
                 out = {}
                 safe_ms = base_ms
                 for a in SR6_AXES:
-                    val = self._transform_axis(a, self._target[a])
+                    val = guarded[a]
                     cap = self._axis_max_pos_per_sec(a)
                     if cap < 1e8:
                         need_ms = int(math.ceil(abs(val - self._current[a]) / max(cap, 10.0) * 1000.0))
@@ -1329,7 +1390,7 @@ class OsrManager:
                     self._last_sent_vals[a] = val
                     out[a] = val
                 self._emit_locked(build_frame(out, safe_ms, SR6_AXES, bool(self._cfg.get("legacy"))))
-                self._last_full_at = time.monotonic()
+                self._last_full_at = now
             return {"ok": True, "connected": True}
 
     def send_raw(self, command: str) -> dict:
@@ -1361,6 +1422,7 @@ class OsrManager:
             self._pattern = None
             self._mode = "idle"
             self._source = ""
+            self._ramp_active = False
             if self._check_link_alive_locked():
                 cmd = build_frame(self._current, 35, SR6_AXES, bool(self._cfg.get("legacy")))
                 self._emit_locked(cmd)
@@ -1372,6 +1434,7 @@ class OsrManager:
             self._pattern = None
             self._mode = "idle"
             self._source = ""
+            self._ramp_active = False
             if self._check_link_alive_locked():
                 try:
                     assert self._link is not None
@@ -1389,6 +1452,7 @@ class OsrManager:
             self._pattern = None
             self._mode = "idle"
             self._source = "center"
+            self._ramp_active = False
             safe_ms = int(clamp(duration_ms, 100, 3000))
             for a in SR6_AXES:
                 self._target[a] = 50.0
@@ -1437,6 +1501,7 @@ class OsrManager:
             }
             self._mode = "pattern"
             self._source = f"pattern:{self._pattern['kind']}"
+            self._arm_soft_ramp_locked(now)
             self._log(f"启动测试动作：{self._pattern['kind']} ({ax} {lo:.0f}~{hi:.0f}% @ {self._pattern['hz']:.1f}Hz)")
             return self.status()
 
@@ -1460,6 +1525,7 @@ class OsrManager:
                 self._link = None
                 self._mode = "idle"
                 self._pattern = None
+                self._ramp_active = False
 
     def _loop(self) -> None:
         while not self._stop_worker.is_set():
@@ -1503,6 +1569,7 @@ class OsrManager:
                         if t0 - self._last_target_at > 0.6:
                             self._mode = "idle"
                             self._source = ""
+                            self._ramp_active = False
                             cmd = build_frame(self._current, 35, SR6_AXES, bool(self._cfg.get("legacy")))
                             self._emit_locked(cmd)
                         else:
@@ -1515,9 +1582,27 @@ class OsrManager:
         legacy = bool(self._cfg.get("legacy", False))
         full_refresh = (now - self._last_full_at) >= 0.25
 
+        # 1. 逐轴缩放与限位映射 + 机械工作空间护栏（防 L0 极限端叠加大幅 R1/R2 撞舵机限位）
+        desired_map = self._apply_workspace_guard(
+            {a: self._transform_axis(a, self._target[a]) for a in SR6_AXES}
+        )
+
+        # 2. 1 秒安全缓启（Smoothstep C1 平滑渐入，起播/恢复/切源时防猛抽）
+        if self._ramp_active:
+            ramp_sec = float(self._cfg.get("soft_ramp_sec", 1.0) or 0.0)
+            elapsed_ramp = now - self._ramp_start_at
+            if ramp_sec <= 0.01 or elapsed_ramp >= ramp_sec:
+                self._ramp_active = False
+            else:
+                u = clamp(elapsed_ramp / ramp_sec, 0.0, 1.0)
+                alpha = u * u * (3.0 - 2.0 * u)
+                for a in SR6_AXES:
+                    s0 = self._ramp_start_pos.get(a, 50.0)
+                    desired_map[a] = s0 + alpha * (desired_map[a] - s0)
+
         changed: dict[str, float] = {}
         for a in SR6_AXES:
-            desired = self._transform_axis(a, self._target[a])
+            desired = desired_map[a]
             cur = self._current[a]
             diff = desired - cur
             cap = self._axis_max_pos_per_sec(a)
