@@ -6,9 +6,10 @@
   <title>脚本编辑器</title>
   <style>
     :root {
-      --bg: #07080a;
-      --card: #101216;
-      --panel: #08090c;
+      color-scheme: dark;
+      --bg: #0b0e14;
+      --card: #121620;
+      --panel: #0d1017;
       --border: #20242c;
       --text: #f1f5f9;
       --muted: #8b94a3;
@@ -17,42 +18,93 @@
       --accent: #10b981;
       --warn: #f59e0b;
     }
-    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-    body {
-      margin: 0; padding: 12px 14px; background: var(--bg); color: var(--text);
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; scrollbar-width: auto; scrollbar-color: rgba(139,148,163,.36) transparent; }
+    *::-webkit-scrollbar { width: 13px; height: 13px; }
+    *::-webkit-scrollbar-track { background: transparent; }
+    *::-webkit-scrollbar-thumb { background: rgba(139,148,163,.32); border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
+    *::-webkit-scrollbar-thumb:hover { background: rgba(147,197,253,.58); border: 2px solid transparent; background-clip: padding-box; }
+    *::-webkit-scrollbar-thumb:active { background: rgba(59,130,246,.85); border: 2px solid transparent; background-clip: padding-box; }
+    *::-webkit-scrollbar-corner { background: transparent; }
+    html, body {
+      height: 100%; margin: 0; padding: 0; background: var(--bg); color: var(--text); overflow: hidden;
     }
-    .container { width: 100%; max-width: 1260px; margin: 0 auto; }
-    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; flex-wrap: wrap; gap: 10px; }
-    h1 { font-size: 1.32rem; margin: 0; }
+    .editor-shell {
+      display: flex; width: 100%; height: 100vh; overflow: hidden; background: var(--bg);
+    }
+    .editor-main {
+      flex: 1 1 auto; min-width: 0; height: 100%; overflow-y: auto;
+      padding: 10px 6px 12px 10px;
+    }
+    .container { width: 100%; max-width: none; margin: 0; }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; flex-wrap: wrap; gap: 8px; }
+    body.embedded header { display: none; }
+    .hdr-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; flex: 1 1 auto; }
+    h1 { font-size: 1.12rem; margin: 0; white-space: nowrap; }
     .badge { font-size: 0.78rem; padding: 4px 10px; border-radius: 999px; background: #14171d; color: var(--muted); border: 1px solid var(--border); }
-
-    .grid-2 { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 14px; margin-bottom: 14px; }
-    @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }
 
     .card {
       background: var(--card); border: 1px solid var(--border);
-      border-radius: 10px; padding: 14px 16px; margin-bottom: 14px;
+      border-radius: 10px; padding: 12px 14px; margin-bottom: 12px;
     }
     .dropzone {
-      border: 2px dashed var(--border); border-radius: 8px; padding: 14px;
-      text-align: center; cursor: pointer; transition: border-color .2s, background .2s;
-      background: #0a0b0e;
+      display: inline-flex; align-items: center; gap: 6px;
+      border: 1px dashed var(--border); border-radius: 7px; padding: 4px 10px;
+      cursor: pointer; transition: border-color .15s, background .15s;
+      background: #0d1017; max-width: 260px; min-width: 0;
     }
-    .dropzone:hover, .dropzone.dragover { border-color: var(--primary); background: rgba(59, 130, 246, 0.08); }
-    .dropzone .title { font-weight: 600; font-size: 0.94rem; }
-    .dropzone .sub { margin-top: 5px; font-size: 0.8rem; color: var(--muted); word-break: break-all; }
+    .dropzone:hover, .dropzone.dragover { border-color: var(--primary); background: rgba(59, 130, 246, 0.12); }
+    .dropzone .title { font-weight: 600; font-size: 0.76rem; color: var(--text); white-space: nowrap; flex-shrink: 0; }
+    .dropzone .sub {
+      font-size: 0.72rem; color: var(--muted);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 145px;
+    }
 
     /* 轨道列表 */
-    .axis-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .axis-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
     .axis-chip {
-      display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px;
+      display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px;
       border-radius: 7px; background: var(--panel); border: 1px solid var(--border);
-      font-size: 0.8rem; user-select: none; transition: border-color .15s, background .15s;
+      font-size: 0.79rem; user-select: none; transition: border-color .15s, background .15s;
     }
     .axis-chip.editing {
       border-color: #f59e0b;
       background: rgba(245, 158, 11, 0.14);
       box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.35);
+    }
+
+    /* 波形工具栏中间：纯 0-100 OSR 六轴实时进度条带 */
+    .wave-osr-bars {
+      flex: 1 1 340px; min-width: 220px; max-width: 680px;
+      display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 5px;
+      align-items: center; margin: 0 6px;
+    }
+    .wave-osr-cell {
+      background: #0d1017; border: 1px solid var(--border); border-radius: 5px;
+      padding: 2px 6px 4px; cursor: pointer; user-select: none;
+      transition: border-color .15s, opacity .15s, background .15s;
+    }
+    .wave-osr-cell:hover { border-color: #3b82f6; background: #141a26; }
+    .wave-osr-cell.active { border-color: #f59e0b; background: rgba(245, 158, 11, 0.12); }
+    .wave-osr-cell.unbound { opacity: 0.35; cursor: default; }
+    .wave-osr-top {
+      display: flex; justify-content: space-between; align-items: baseline; gap: 3px;
+      font-size: 0.67rem; line-height: 1.2; margin-bottom: 2px;
+      font-variant-numeric: tabular-nums;
+    }
+    .wave-osr-name { font-weight: 700; color: var(--muted); }
+    .wave-osr-val { font-family: ui-monospace, Consolas, monospace; font-weight: 700; color: #38bdf8; }
+    .wave-osr-track {
+      position: relative; height: 4px; border-radius: 999px;
+      background: rgba(148, 163, 184, 0.18); overflow: hidden;
+    }
+    .wave-osr-track::after {
+      content: ""; position: absolute; left: 50%; top: 0; bottom: 0; width: 1px;
+      background: rgba(255, 255, 255, 0.28); pointer-events: none;
+    }
+    .wave-osr-fill {
+      display: block; width: 100%; height: 100%; border-radius: 999px;
+      background: #38bdf8;
+      transform-origin: left center; transform: scaleX(0.5); will-change: transform;
     }
     .axis-toggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
     .axis-swatch { width: 10px; height: 10px; border-radius: 2px; }
@@ -68,18 +120,17 @@
       background: #f59e0b; color: #1c1917; border-color: #f59e0b; font-weight: 700;
     }
 
-    /* 媒体 + 3D 模拟器 */
+    /* 媒体播放器独占舞台（3D 模拟器已改为全局悬浮窗） */
     .stage-grid {
-      display: grid; grid-template-columns: 1fr 420px; gap: 14px; align-items: stretch;
+      display: block;
     }
-    @media (max-width: 960px) { .stage-grid { grid-template-columns: 1fr; } }
 
     .player-box {
       background: #000; border-radius: 8px; overflow: hidden; border: 1px solid var(--border);
-      display: flex; flex-direction: column; min-height: 340px;
+      display: flex; flex-direction: column; width: 100%;
     }
     .video-stage {
-      position: relative; flex: 1 1 auto; min-height: 300px; background: #000; overflow: hidden;
+      position: relative; flex: 1 1 auto; height: clamp(360px, 48vh, 580px); min-height: 320px; background: #000; overflow: hidden;
     }
     .video-stage video {
       position: absolute; inset: 0; width: 100%; height: 100%;
@@ -117,54 +168,60 @@
     .speed-btn:hover { color: var(--text); background: #20242c; }
     .speed-btn.active { background: var(--primary); border-color: var(--primary); color: #fff; }
 
-    .sim-box {
-      background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
-      padding: 10px; display: flex; flex-direction: column;
+    /* 视频状态栏中间的 3D 模拟器控制组 */
+    .sim-bar-controls {
+      display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;
+      margin-left: 8px; padding-left: 10px;
+      border-left: 1px solid var(--border);
     }
-    .sim-header {
-      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px;
-      font-size: 0.8rem; color: var(--muted); margin-bottom: 6px;
+    .sim-vis-btn {
+      padding: 2px 8px; font-size: 0.72rem; border-radius: 999px; font-weight: 600;
+      background: #14171d; border: 1px solid var(--border); color: var(--muted); cursor: pointer;
     }
-    .sim-controls-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .sim-vis-btn:hover { color: var(--text); border-color: #3b82f6; }
+    .sim-vis-btn.active { background: rgba(56, 189, 248, 0.18); border-color: #38bdf8; color: #7dd3fc; }
+    .sim-bar-chk {
+      display: inline-flex; align-items: center; gap: 3px; margin: 0;
+      cursor: pointer; color: #cbd5e1; font-size: 0.72rem; user-select: none;
+    }
+    .sim-bar-chk input { margin: 0; width: 12px; height: 12px; }
     .render-switch {
-      display: inline-flex; background: #14171d; border: 1px solid var(--border);
-      border-radius: 5px; padding: 2px; gap: 2px;
+      display: inline-flex; background: #0d1017; border: 1px solid var(--border);
+      border-radius: 999px; padding: 1px; gap: 1px;
     }
     .render-switch button {
-      padding: 2px 8px; font-size: 0.72rem; border-radius: 3px;
-      background: transparent; border: none; color: var(--muted); font-weight: 600;
+      padding: 2px 8px; font-size: 0.7rem; border-radius: 999px;
+      background: transparent; border: none; color: var(--muted); font-weight: 600; cursor: pointer;
     }
-    .render-switch button.active {
-      background: #10b981; color: #052e16;
-    }
-    .view-btns { display: flex; gap: 3px; }
+    .render-switch button.active { background: #10b981; color: #052e16; }
+    .view-btns { display: inline-flex; gap: 2px; }
     .view-btns button {
-      padding: 2px 6px; font-size: 0.71rem; border-radius: 4px;
-      background: #14171d; border: 1px solid var(--border); color: var(--text); font-weight: 500;
+      padding: 2px 6px; font-size: 0.7rem; border-radius: 4px;
+      background: #14171d; border: 1px solid var(--border); color: var(--text); font-weight: 500; cursor: pointer;
     }
     .view-btns button:hover { background: #222630; }
+
+    /* 3D 空间运动实时模拟：限定在视频窗口内的纯无背景抠像悬浮（直接拖拽移动，按住 Ctrl+拖拽旋转，滚轮缩放） */
+    .sim-box {
+      position: absolute; right: 16px; bottom: 12px; z-index: 8;
+      width: 260px; height: 240px;
+      background: transparent; border: none; padding: 0;
+      cursor: grab;
+    }
+    .sim-box.dragging { cursor: grabbing; user-select: none; }
+    .sim-box.hidden { display: none; }
+    .sim-box.ctrl-rotate,
+    .sim-box.ctrl-rotate #sim3dCanvas,
+    .sim-box.ctrl-rotate #simOsr6Wrap { cursor: crosshair !important; }
     .sim-canvas-wrap {
-      position: relative; width: 100%; height: 245px; border-radius: 6px;
-      background: radial-gradient(circle at 50% 45%, #12141a 0%, #050608 100%);
-      border: 1px solid #1d2028; overflow: hidden;
+      position: relative; width: 100%; height: 100%;
+      background: transparent; border: none; overflow: hidden;
     }
-    #sim3dCanvas { width: 100%; height: 100%; display: block; cursor: grab; }
-    #sim3dCanvas:active { cursor: grabbing; }
-    .sim-options {
-      display: flex; justify-content: space-between; align-items: center;
-      margin-top: 6px; font-size: 0.74rem; color: var(--muted);
+    #simOsr6Wrap, #sim3dCanvas {
+      width: 100%; height: 100%; display: block;
+      filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.58));
     }
-    .sim-options label { display: inline-flex; align-items: center; gap: 4px; margin: 0; cursor: pointer; color: var(--muted); }
-    .osr-readout {
-      display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
-      margin-top: 6px; font-size: 0.74rem; font-variant-numeric: tabular-nums;
-    }
-    .osr-cell {
-      background: #0d0f13; border: 1px solid #1d2028; border-radius: 4px;
-      padding: 3px 6px; display: flex; justify-content: space-between;
-    }
-    .osr-cell span:first-child { color: var(--muted); }
-    .osr-cell span:last-child { font-weight: 700; color: #38bdf8; }
+    #simOsr6Wrap canvas { display: block; background: transparent !important; }
 
     /* 波形与框选工具栏 */
     .canvas-header {
@@ -445,12 +502,107 @@
     }
     .doctor-preview-bar.show { display: flex; }
     .doctor-preview-text { color: #bae6fd; font-weight: 600; }
+
+    /* 右侧推开式抽屉（悬浮极简拉手，零宽度占用；展开时主页面向左收缩让出空间） */
+    .editor-drawer {
+      position: relative;
+      flex: 0 0 auto; height: 100%; display: flex; align-items: stretch;
+      background: transparent; z-index: 20;
+    }
+    .drawer-edge-toggle {
+      position: absolute; top: 50%; right: calc(100% + 14px);
+      transform: translateY(-50%); z-index: 30;
+      width: 22px; height: 52px; padding: 0;
+      display: flex; align-items: center; justify-content: center;
+      border-radius: 7px; border: 1px solid rgba(148, 163, 184, 0.24);
+      background: rgba(18, 22, 31, 0.74); backdrop-filter: blur(6px);
+      color: var(--muted); font-size: 11px; line-height: 1;
+      cursor: pointer; user-select: none;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
+      transition: background .15s, border-color .15s, color .15s, opacity .15s;
+    }
+    .drawer-edge-toggle:hover {
+      background: rgba(30, 38, 54, 0.96); color: #fff; border-color: #3b82f6;
+    }
+
+    .editor-side {
+      flex: 0 0 0px; width: 0; min-width: 0; height: 100%;
+      display: flex; flex-direction: column; overflow: hidden;
+      background: #0f1219;
+      border-left: 0 solid var(--border);
+      visibility: hidden;
+      transition: width .2s cubic-bezier(0.22, 1, 0.36, 1), flex-basis .2s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear .2s;
+    }
+    .editor-shell.drawer-open .editor-side {
+      flex: 0 0 clamp(370px, 34vw, 460px);
+      width: clamp(370px, 34vw, 460px);
+      border-left-width: 1px;
+      visibility: visible;
+      transition: width .2s cubic-bezier(0.22, 1, 0.36, 1), flex-basis .2s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
+    }
+    .editor-side-head {
+      flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 10px 12px; border-bottom: 1px solid var(--border); background: #121620;
+    }
+    .drawer-seg {
+      display: inline-flex; gap: 2px; background: #0a0c12; padding: 3px;
+      border-radius: 8px; border: 1px solid var(--border);
+    }
+    .drawer-seg button {
+      background: transparent; color: var(--muted); border: 0;
+      padding: 4px 10px; border-radius: 6px; font-size: 0.76rem; font-weight: 600;
+      cursor: pointer; white-space: nowrap;
+    }
+    .drawer-seg button:hover { color: #fff; background: #1c2230; }
+    .drawer-seg button.on { background: #2563eb; color: #fff; }
+    .editor-side-body {
+      flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px 12px 20px;
+    }
+    .drawer-pane { display: none; }
+    .drawer-pane.active { display: block; }
+
+    .editor-side .aigen-card,
+    .editor-side .doctor-card {
+      margin-bottom: 0; padding: 0; border: none; background: transparent; border-radius: 0;
+    }
+    .editor-side .aigen-head,
+    .editor-side .doctor-head {
+      padding-bottom: 10px; margin-bottom: 10px;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    }
+    .editor-side .aigen-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px 12px;
+    }
+    .editor-side .doctor-body {
+      grid-template-columns: 1fr;
+      gap: 12px;
+    }
+    .editor-side .doctor-thresh-grid {
+      grid-template-columns: repeat(2, 1fr);
+    }
+    .editor-side .aigen-actions { flex-wrap: wrap; }
+    .editor-side .aigen-actions button { flex: 1 1 auto; }
   </style>
 </head>
 <body>
+<div class="editor-shell" id="editorShell">
+<div class="editor-main" id="editorMain">
 <div class="container">
   <header>
-    <h1>脚本编辑器</h1>
+    <div class="hdr-left">
+      <h1>脚本编辑器</h1>
+      <div id="scriptDrop" class="dropzone" title="点击选择或拖拽 .funscript / .json（支持含 axes 多轴或多选）">
+        <span class="title">📄 脚本</span>
+        <span id="scriptInfo" class="sub">点击/拖拽 .funscript</span>
+        <input type="file" id="scriptInput" accept=".funscript,.json" multiple hidden />
+      </div>
+      <div id="mediaDrop" class="dropzone" title="点击选择或拖拽本地视频 / 音频（.mp4 / .mp3 / .wav / .m4a）">
+        <span class="title">🎬 媒体</span>
+        <span id="mediaInfo" class="sub">点击/拖拽音视频</span>
+        <input type="file" id="mediaInput" accept="audio/*,video/*" hidden />
+      </div>
+    </div>
     <div class="osr-hdr-bar">
       <label class="osr-sync-pill" id="osrSyncPill" title="开启后播放或拖动时间轴时实时驱动已连接的 OSR 真机">
         <span class="osr-dot"></span>
@@ -459,22 +611,8 @@
       </label>
       <button type="button" class="ghost" id="osrOpenPanelBtn" style="padding:4px 9px; font-size:0.76rem;">设备连接</button>
       <button type="button" class="danger" id="osrEstopBtn" style="display:none;">急停</button>
-      <span class="badge">实体/透视双渲染 · 分轨框选扩展 · 媒体编码与帧率监控</span>
     </div>
   </header>
-
-  <div class="grid-2">
-    <div id="scriptDrop" class="dropzone">
-      <div class="title">1. 加载 .funscript 文件（支持含 axes 多轴文件或多选文件）</div>
-      <div id="scriptInfo" class="sub">点击选择或拖拽 .funscript / .json 至此</div>
-      <input type="file" id="scriptInput" accept=".funscript,.json" multiple hidden />
-    </div>
-    <div id="mediaDrop" class="dropzone">
-      <div class="title">2. 加载本地音频 / 视频（同步播放检验）</div>
-      <div id="mediaInfo" class="sub">点击选择或拖拽 .mp4 / .mp3 / .wav / .m4a 至此</div>
-      <input type="file" id="mediaInput" accept="audio/*,video/*" hidden />
-    </div>
-  </div>
 
   <!-- 轨道管理与分轨选择 -->
   <div class="card" id="axesCard" style="display:none;">
@@ -497,6 +635,13 @@
         <div class="video-stage" id="mediaStage">
           <video id="mediaPlayer" playsinline></video>
           <div class="vid-time-pill" id="mediaTimePill"></div>
+          <!-- 3D 空间运动实时模拟（限定在视频窗口内的纯无背景抠像悬浮） -->
+          <div class="sim-box" id="simFloatWin">
+            <div class="sim-canvas-wrap">
+              <div id="simOsr6Wrap" style="width:100%;height:100%;"></div>
+              <canvas id="sim3dCanvas" style="display:none;"></canvas>
+            </div>
+          </div>
         </div>
         <div class="media-diag-bar" id="mediaDiagBar">
           <span class="diag-item">格式/编码：<strong id="diagCodec">-</strong></span>
@@ -504,19 +649,8 @@
           <span class="diag-item">播放帧率：<strong id="diagFps">0.0 FPS</strong></span>
           <span class="diag-item">硬解能力：<strong id="diagHw">-</strong></span>
           <span class="diag-item">丢帧：<strong id="diagDrop">0</strong></span>
-          <div class="speed-group" title="视频播放速度（0.25x ~ 1x）">
-            <span>倍速</span>
-            <button type="button" class="speed-btn" data-speed="0.25">0.25x</button>
-            <button type="button" class="speed-btn" data-speed="0.5">0.5x</button>
-            <button type="button" class="speed-btn" data-speed="0.75">0.75x</button>
-            <button type="button" class="speed-btn active" data-speed="1">1x</button>
-          </div>
-        </div>
-      </div>
-      <div class="sim-box">
-        <div class="sim-header">
-          <span style="font-weight:600; color:var(--text);">3D 空间运动实时模拟</span>
-          <div class="sim-controls-right">
+          <div class="sim-bar-controls" title="直接拖拽 3D 模型移位置 · Ctrl+拖拽旋转 · 滚轮缩放">
+            <button type="button" class="sim-vis-btn active" id="simVisBtn">3D 模拟</button>
             <div class="render-switch" title="切换 OSR6 实体模拟器与半透明透视渲染">
               <button type="button" id="renderSolidBtn" class="active">实体</button>
               <button type="button" id="renderXrayBtn">透视</button>
@@ -527,24 +661,16 @@
               <button type="button" data-cam="side">侧</button>
               <button type="button" data-cam="top">俯</button>
             </div>
+            <label class="sim-bar-chk" id="showTrailLabel" style="display:none;"><input type="checkbox" id="showTrail" checked /> 轨迹</label>
+            <label class="sim-bar-chk"><input type="checkbox" id="invertL0" /> 反转 L0</label>
           </div>
-        </div>
-        <div class="sim-canvas-wrap">
-          <div id="simOsr6Wrap" style="width:100%;height:100%;"></div>
-          <canvas id="sim3dCanvas" style="display:none;"></canvas>
-        </div>
-        <div class="sim-options">
-          <label id="showTrailLabel" style="display:none;"><input type="checkbox" id="showTrail" checked /> 运动轨迹尾迹</label>
-          <label><input type="checkbox" id="invertL0" /> 反转 L0 方向</label>
-          <span id="simModeHint">OSR6 实体模型 · 拖动旋转</span>
-        </div>
-        <div class="osr-readout">
-          <div class="osr-cell"><span>L0 上下</span><span id="val-L0">50</span></div>
-          <div class="osr-cell"><span>L1 前后</span><span id="val-L1">50</span></div>
-          <div class="osr-cell"><span>L2 左右</span><span id="val-L2">50</span></div>
-          <div class="osr-cell"><span>R0 旋转</span><span id="val-R0">50</span></div>
-          <div class="osr-cell"><span>R1 侧倾</span><span id="val-R1">50</span></div>
-          <div class="osr-cell"><span>R2 俯仰</span><span id="val-R2">50</span></div>
+          <div class="speed-group" title="视频播放速度（0.25x ~ 1x）">
+            <span>倍速</span>
+            <button type="button" class="speed-btn" data-speed="0.25">0.25x</button>
+            <button type="button" class="speed-btn" data-speed="0.5">0.5x</button>
+            <button type="button" class="speed-btn" data-speed="0.75">0.75x</button>
+            <button type="button" class="speed-btn active" data-speed="1">1x</button>
+          </div>
         </div>
       </div>
     </div>
@@ -565,6 +691,14 @@
         <label class="wave-toggle-lbl" title="按瞬时速度(0~400+ pos/s)为当前编辑轨道波形着色">
           <input type="checkbox" id="speedColorToggle" checked /> 速度着色
         </label>
+      </div>
+      <div class="wave-osr-bars" id="waveOsrBars" title="0-100 OSR 六轴实时位置进度条（点击可快速切换编辑对应轨道）">
+        <div class="wave-osr-cell unbound" data-wbar="L0"><div class="wave-osr-top"><span class="wave-osr-name">L0</span><span class="wave-osr-val" id="wval-L0">50</span></div><div class="wave-osr-track"><span class="wave-osr-fill" id="wfill-L0"></span></div></div>
+        <div class="wave-osr-cell unbound" data-wbar="L1"><div class="wave-osr-top"><span class="wave-osr-name">L1</span><span class="wave-osr-val" id="wval-L1">50</span></div><div class="wave-osr-track"><span class="wave-osr-fill" id="wfill-L1"></span></div></div>
+        <div class="wave-osr-cell unbound" data-wbar="L2"><div class="wave-osr-top"><span class="wave-osr-name">L2</span><span class="wave-osr-val" id="wval-L2">50</span></div><div class="wave-osr-track"><span class="wave-osr-fill" id="wfill-L2"></span></div></div>
+        <div class="wave-osr-cell unbound" data-wbar="R0"><div class="wave-osr-top"><span class="wave-osr-name">R0</span><span class="wave-osr-val" id="wval-R0">50</span></div><div class="wave-osr-track"><span class="wave-osr-fill" id="wfill-R0"></span></div></div>
+        <div class="wave-osr-cell unbound" data-wbar="R1"><div class="wave-osr-top"><span class="wave-osr-name">R1</span><span class="wave-osr-val" id="wval-R1">50</span></div><div class="wave-osr-track"><span class="wave-osr-fill" id="wfill-R1"></span></div></div>
+        <div class="wave-osr-cell unbound" data-wbar="R2"><div class="wave-osr-top"><span class="wave-osr-name">R2</span><span class="wave-osr-val" id="wval-R2">50</span></div><div class="wave-osr-track"><span class="wave-osr-fill" id="wfill-R2"></span></div></div>
       </div>
       <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
         <span class="speed-legend" title="波形及热力图速度着色标尺：蓝(慢)→绿(中)→黄→橙→红(快)">
@@ -589,172 +723,17 @@
         <span id="selectionInfoLabel" style="color:#fbbf24; font-weight:600;">当前选区：未框选（默认作用于整条轨道）</span>
       </span>
     </div>
-  </div>
-
-  <!-- AI 视频自动生成多轴脚本与毫秒级重烘焙 -->
-  <div class="aigen-card" id="aiGenCard">
-    <div class="aigen-head">
-      <div class="aigen-title-group">
-        <span class="aigen-title">✨ AI 视频自动生成多轴脚本（CUDA + 毫秒级重烘焙）</span>
-        <span id="aiGenHwPill" class="doctor-pill">检测 GPU 中…</span>
-        <span id="aiGenCachePill" class="doctor-pill">未关联视频</span>
-      </div>
-      <div style="display:flex; gap:6px; align-items:center;">
-        <button type="button" class="ghost" id="aiGenToggleBtn" style="padding:3px 9px; font-size:0.75rem;">收起面板</button>
-      </div>
-    </div>
-
-    <div id="aiGenCollapseBody">
-      <div class="aigen-grid">
-        <div class="aigen-field">
-          <label for="aiGenPreset">运动风格预设</label>
-          <select id="aiGenPreset" class="ctrl">
-            <option value="dance" selected>舞蹈节奏 (dance · 节拍吸附)</option>
-            <option value="ride">骑乘起伏 (ride · 强主行程)</option>
-            <option value="pov">第一人称 (pov · 贴合视角)</option>
-            <option value="gentle">柔和舒缓 (gentle · 低速平缓)</option>
-          </select>
-        </div>
-        <div class="aigen-field">
-          <label for="aiGenQuality">视觉提取精度</label>
-          <select id="aiGenQuality" class="ctrl">
-            <option value="fast" selected>极速流（CUDA 2D + 双向光流）</option>
-            <option value="accurate">3D 精修（含骨盆局部坐标系）</option>
-          </select>
-        </div>
-        <div class="aigen-field">
-          <label for="aiGenSens">主行程灵敏度：<b id="aiGenSensVal">1.00</b></label>
-          <input type="range" id="aiGenSens" min="0.4" max="1.8" step="0.05" value="1.0" />
-        </div>
-        <div class="aigen-field">
-          <label for="aiGenSecGain">副轴活跃度：<b id="aiGenSecGainVal">0.75</b></label>
-          <input type="range" id="aiGenSecGain" min="0.0" max="1.5" step="0.05" value="0.75" />
-        </div>
-        <div class="aigen-field">
-          <label for="aiGenBeatSnap">音频节拍吸附：<b id="aiGenBeatSnapVal">0.35</b></label>
-          <input type="range" id="aiGenBeatSnap" min="0.0" max="1.0" step="0.05" value="0.35" />
-        </div>
-        <div class="aigen-field">
-          <label for="aiGenMaxSpeed">机械限速上限：<b id="aiGenMaxSpeedVal">400</b> pos/s</label>
-          <input type="range" id="aiGenMaxSpeed" min="150" max="600" step="25" value="400" />
-        </div>
-        <div class="aigen-field">
-          <label for="aiGenLowHz">滤除慢速运镜：<b id="aiGenLowHzVal">0.32</b> Hz</label>
-          <input type="range" id="aiGenLowHz" min="0.1" max="0.8" step="0.02" value="0.32" />
-        </div>
-        <div class="aigen-field">
-          <label for="aiGenDpEps">曲线精简容差：<b id="aiGenDpEpsVal">2.2</b></label>
-          <input type="range" id="aiGenDpEps" min="0.8" max="6.0" step="0.2" value="2.2" />
-        </div>
-      </div>
-
-      <div class="aigen-axes-row">
-        <div class="aigen-axes-checks">
-          <span>生成轴：</span>
-          <label><input type="checkbox" class="aigen-ax" value="L0" checked /> L0 上下</label>
-          <label><input type="checkbox" class="aigen-ax" value="L1" checked /> L1 前后</label>
-          <label><input type="checkbox" class="aigen-ax" value="L2" checked /> L2 左右</label>
-          <label><input type="checkbox" class="aigen-ax" value="R0" checked /> R0 扭转</label>
-          <label><input type="checkbox" class="aigen-ax" value="R1" checked /> R1 侧倾</label>
-          <label><input type="checkbox" class="aigen-ax" value="R2" checked /> R2 俯仰</label>
-          <label style="margin-left:8px; color:#fbbf24;"><input type="checkbox" id="aiGenInvertL0" /> 反转 L0</label>
-          <label id="aiGenTcnWrap" style="margin-left:8px; color:#38bdf8; display:none;" title="启用本地基准集蒸馏的轻量 TCN 校准头修正相位与六轴手感">
-            <input type="checkbox" id="aiGenUseTcn" checked /> TCN 校准
-            <input type="range" id="aiGenTcnBlend" min="0" max="1" step="0.05" value="0.65" style="width:68px; vertical-align:middle;" />
-            <b id="aiGenTcnBlendVal">0.65</b>
-          </label>
-        </div>
-        <label style="display:inline-flex; align-items:center; gap:5px; margin:0; cursor:pointer;">
-          <input type="checkbox" id="aiGenLiveBake" checked /> 拖动参数毫秒级实时重烘焙
-        </label>
-      </div>
-
-      <div class="aigen-actions">
-        <button type="button" class="accent" id="aiGenRunBtn" disabled>✨ 分析视频并生成多轴脚本</button>
-        <button type="button" class="ghost" id="aiGenBakeBtn" disabled title="使用已有运动信号缓存，毫秒级重新烘焙全部六轴">⚡ 立即重烘焙</button>
-        <button type="button" class="ghost" id="aiGenForceBtn" disabled title="忽略缓存，重新解码与追踪视频">🔄 重新提取信号</button>
-        <span id="aiGenMsg" style="font-size:0.78rem; color:var(--muted);">从原文件/详情页打开视频后即可使用 AI 自动生成；生成后可先预览，满意再点下方「直接写回原视频目录」。</span>
-      </div>
-
-      <div class="aigen-progress" id="aiGenProgress">
-        <div class="aigen-bar"><div class="aigen-bar-fill" id="aiGenBarFill"></div></div>
-        <span id="aiGenProgText">准备中…</span>
-      </div>
-    </div>
-  </div>
-
-  <!-- 脚本诊断与清理（Funscript Doctor） -->
-  <div class="doctor-card" id="doctorCard">
-    <div class="doctor-head">
-      <div class="doctor-title-group">
-        <span class="doctor-title">🩺 脚本诊断与清理（Funscript Doctor）</span>
-        <span id="doctorStatusPill" class="doctor-pill">未加载脚本</span>
-        <span id="doctorTrackLabel" style="font-size:0.78rem; color:var(--muted);"></span>
-      </div>
-      <div style="display:flex; gap:6px; align-items:center;">
-        <button type="button" class="ghost" id="doctorToggleBtn" style="padding:3px 9px; font-size:0.75rem;">收起面板</button>
-      </div>
-    </div>
-
     <div id="doctorPreviewBar" class="doctor-preview-bar">
       <span id="doctorPreviewText" class="doctor-preview-text"></span>
-      <div style="display:flex; gap:6px;">
+      <div style="display:flex; gap:6px; align-items:center;">
+        <button type="button" class="ghost" id="doctorReopenBtn" style="padding:4px 10px; font-size:0.76rem;">🩺 诊断面板</button>
         <button type="button" class="accent" id="doctorApplyPreviewBtn" style="padding:4px 12px; font-size:0.78rem;">✓ 应用此修改</button>
         <button type="button" class="ghost" id="doctorCancelPreviewBtn" style="padding:4px 10px; font-size:0.78rem;">✕ 取消预览 (Esc)</button>
       </div>
     </div>
-
-    <div id="doctorCollapseBody">
-      <div id="doctorTracksBar" class="doctor-tracks-bar" style="display:none;"></div>
-      <div class="doctor-body">
-        <div id="doctorIssuesBox" class="doctor-issues">
-          <div style="color:var(--muted); font-size:0.8rem;">加载脚本后自动执行 10 项结构与运动质量体检（超速跳变、过密时间点、微小抖动、长静止段等）。</div>
-        </div>
-        <div class="doctor-controls">
-          <div class="doctor-thresh-grid">
-            <div class="doctor-thresh-item">
-              <label for="doctorSpeedLimit">速度上限 (pos/s)</label>
-              <input type="number" id="doctorSpeedLimit" value="500" min="50" max="5000" step="25" />
-            </div>
-            <div class="doctor-thresh-item">
-              <label for="doctorMinGapMs">最小间隔 (ms)</label>
-              <input type="number" id="doctorMinGapMs" value="30" min="5" max="200" step="5" />
-            </div>
-            <div class="doctor-thresh-item">
-              <label for="doctorTimingRun" title="连续至少多少段相邻间隔小于最小间隔才判定为连续过密（孤立单点不误报）">连续过密段数</label>
-              <input type="number" id="doctorTimingRun" value="3" min="1" max="20" step="1" />
-            </div>
-            <div class="doctor-thresh-item">
-              <label for="doctorGapSec">静止死区 (秒)</label>
-              <input type="number" id="doctorGapSec" value="5" min="1" max="60" step="1" />
-            </div>
-          </div>
-          <div class="doctor-opt-row" title="勾选「一键清理 / 批量清理」要执行的步骤；微小抖动默认不勾选以免误删震颤设计">
-            <label><input type="checkbox" id="docOptRepair" checked /> 结构修复</label>
-            <label><input type="checkbox" id="docOptLimit" checked /> 限速削峰</label>
-            <label><input type="checkbox" id="docOptTiming" checked /> 清理连续过密</label>
-            <label class="muted-opt" title="微小抖动可能是震颤/静止锚点设计，默认不处理；勾选后将按下方抽稀容限清理"><input type="checkbox" id="docOptJitter" /> 清理微小抖动(默认关)</label>
-          </div>
-          <div class="doctor-actions">
-            <button type="button" class="warn" id="doctorPreviewCleanBtn" disabled title="按上方勾选项预览清理效果（不破坏原数据，波形虚线对比）">🔍 预览一键清理</button>
-            <button type="button" class="ghost" id="doctorLimitOnlyBtn" disabled title="不删点，仅按速度上限压平超速跳变（防 OSR 舵机超速）">仅限速削峰</button>
-            <button type="button" class="ghost" id="doctorCleanAllBtn" disabled title="按上方勾选项批量清理全部已加载轨道（每轨支持 Ctrl+Z 撤回）">批量清理全部轨道</button>
-          </div>
-          <div class="doctor-subtools">
-            <span>进阶清理（支持选区或整轨，均先预览）：</span>
-            <label style="display:inline-flex;align-items:center;gap:4px;margin:0;">
-              抽稀容限 <input type="number" id="doctorSimplifyTol" value="2" min="0.5" max="15" step="0.5" />
-            </label>
-            <button type="button" class="ghost" id="doctorSimplifyBtn" disabled style="padding:3px 8px;font-size:0.75rem;" title="Douglas-Peucker 抽稀：去除冗余共线点与微小抖动">预览抽稀</button>
-            <label style="display:inline-flex;align-items:center;gap:4px;margin:0;">
-              平滑半径 <input type="number" id="doctorSmoothRad" value="2" min="1" max="8" step="1" />
-            </label>
-            <button type="button" class="ghost" id="doctorSmoothBtn" disabled style="padding:3px 8px;font-size:0.75rem;" title="邻域滑动平均平滑曲线，保留首尾点">预览平滑</button>
-          </div>
-        </div>
-      </div>
-    </div>
   </div>
+
+  <!-- 左侧滑出抽屉已统一移至右侧推开式抽屉 -->
 
   <!-- 分轨运动范围扩展控制面板 -->
   <div class="range-panel" id="rangePanel">
@@ -887,6 +866,182 @@
       <div style="color:var(--muted); font-size:0.8rem;">加载中…</div>
     </div>
   </div>
+</div>
+</div>
+
+<!-- 右侧推开式工具抽屉（按钮叠浮在页面之上，零宽度占用；展开时主页面向左收缩） -->
+<div class="editor-drawer" id="editorDrawer">
+  <button type="button" class="drawer-edge-toggle" id="drawerToggleEdgeBtn" title="展开右侧面板">◀</button>
+
+  <aside class="editor-side" id="editorSide" aria-label="右侧工具抽屉">
+    <div class="editor-side-head">
+      <div class="drawer-seg" id="editorDrawerSeg">
+        <button type="button" id="segAiGenBtn" data-panel="aiGenModal" class="on">✨ AI 多轴生成</button>
+        <button type="button" id="segDoctorBtn" data-panel="doctorModal">🩺 脚本诊断</button>
+      </div>
+      <button type="button" class="ghost" id="drawerCloseHeadBtn" style="padding:3px 9px; font-size:0.75rem;">收起 ▶</button>
+    </div>
+
+    <div class="editor-side-body">
+      <!-- AI 视频自动生成多轴脚本与毫秒级重烘焙 -->
+      <div class="drawer-pane active" id="aiGenModal" role="region" aria-label="AI 视频自动生成多轴脚本">
+        <div class="aigen-card" id="aiGenCard">
+          <div class="aigen-head">
+            <div class="aigen-title-group">
+              <span class="aigen-title">✨ AI 多轴生成（CUDA + 重烘焙）</span>
+              <span id="aiGenHwPill" class="doctor-pill">检测 GPU 中…</span>
+              <span id="aiGenCachePill" class="doctor-pill">未关联视频</span>
+            </div>
+            <button type="button" class="ghost" id="aiGenToggleBtn" style="display:none;">收起</button>
+          </div>
+
+          <div id="aiGenCollapseBody">
+            <div class="aigen-grid">
+              <div class="aigen-field">
+                <label for="aiGenPreset">运动风格预设</label>
+                <select id="aiGenPreset" class="ctrl">
+                  <option value="dance" selected>舞蹈节奏 (dance · 节拍吸附)</option>
+                  <option value="ride">骑乘起伏 (ride · 强主行程)</option>
+                  <option value="pov">第一人称 (pov · 贴合视角)</option>
+                  <option value="gentle">柔和舒缓 (gentle · 低速平缓)</option>
+                </select>
+              </div>
+              <div class="aigen-field">
+                <label for="aiGenQuality">视觉提取精度</label>
+                <select id="aiGenQuality" class="ctrl">
+                  <option value="fast" selected>极速流（CUDA 2D + 双向光流）</option>
+                  <option value="accurate">3D 精修（含骨盆局部坐标系）</option>
+                </select>
+              </div>
+              <div class="aigen-field">
+                <label for="aiGenSens">主行程灵敏度：<b id="aiGenSensVal">1.00</b></label>
+                <input type="range" id="aiGenSens" min="0.4" max="1.8" step="0.05" value="1.0" />
+              </div>
+              <div class="aigen-field">
+                <label for="aiGenSecGain">副轴活跃度：<b id="aiGenSecGainVal">0.75</b></label>
+                <input type="range" id="aiGenSecGain" min="0.0" max="1.5" step="0.05" value="0.75" />
+              </div>
+              <div class="aigen-field">
+                <label for="aiGenBeatSnap">音频节拍吸附：<b id="aiGenBeatSnapVal">0.35</b></label>
+                <input type="range" id="aiGenBeatSnap" min="0.0" max="1.0" step="0.05" value="0.35" />
+              </div>
+              <div class="aigen-field">
+                <label for="aiGenMaxSpeed">机械限速上限：<b id="aiGenMaxSpeedVal">400</b> pos/s</label>
+                <input type="range" id="aiGenMaxSpeed" min="150" max="600" step="25" value="400" />
+              </div>
+              <div class="aigen-field">
+                <label for="aiGenLowHz">滤除慢速运镜：<b id="aiGenLowHzVal">0.32</b> Hz</label>
+                <input type="range" id="aiGenLowHz" min="0.1" max="0.8" step="0.02" value="0.32" />
+              </div>
+              <div class="aigen-field">
+                <label for="aiGenDpEps">曲线精简容差：<b id="aiGenDpEpsVal">2.2</b></label>
+                <input type="range" id="aiGenDpEps" min="0.8" max="6.0" step="0.2" value="2.2" />
+              </div>
+            </div>
+
+            <div class="aigen-axes-row">
+              <div class="aigen-axes-checks">
+                <span>生成轴：</span>
+                <label><input type="checkbox" class="aigen-ax" value="L0" checked /> L0 上下</label>
+                <label><input type="checkbox" class="aigen-ax" value="L1" checked /> L1 前后</label>
+                <label><input type="checkbox" class="aigen-ax" value="L2" checked /> L2 左右</label>
+                <label><input type="checkbox" class="aigen-ax" value="R0" checked /> R0 扭转</label>
+                <label><input type="checkbox" class="aigen-ax" value="R1" checked /> R1 侧倾</label>
+                <label><input type="checkbox" class="aigen-ax" value="R2" checked /> R2 俯仰</label>
+                <label style="margin-left:4px; color:#fbbf24;"><input type="checkbox" id="aiGenInvertL0" /> 反转 L0</label>
+                <label id="aiGenTcnWrap" style="margin-left:4px; color:#38bdf8; display:none;" title="启用本地基准集蒸馏的轻量 TCN 校准头修正相位与六轴手感">
+                  <input type="checkbox" id="aiGenUseTcn" checked /> TCN 校准
+                  <input type="range" id="aiGenTcnBlend" min="0" max="1" step="0.05" value="0.65" style="width:68px; vertical-align:middle;" />
+                  <b id="aiGenTcnBlendVal">0.65</b>
+                </label>
+              </div>
+              <label style="display:inline-flex; align-items:center; gap:5px; margin:0; cursor:pointer;">
+                <input type="checkbox" id="aiGenLiveBake" checked /> 拖动参数毫秒级实时重烘焙
+              </label>
+            </div>
+
+            <div class="aigen-actions">
+              <button type="button" class="accent" id="aiGenRunBtn" disabled>✨ 分析视频并生成多轴脚本</button>
+              <button type="button" class="ghost" id="aiGenBakeBtn" disabled title="使用已有运动信号缓存，毫秒级重新烘焙全部六轴">⚡ 立即重烘焙</button>
+              <button type="button" class="ghost" id="aiGenForceBtn" disabled title="忽略缓存，重新解码与追踪视频">🔄 重新提取信号</button>
+              <span id="aiGenMsg" style="font-size:0.78rem; color:var(--muted);">从原文件/详情页打开视频后即可使用 AI 自动生成；生成后可先预览，满意再点下方「直接写回原视频目录」。</span>
+            </div>
+
+            <div class="aigen-progress" id="aiGenProgress">
+              <div class="aigen-bar"><div class="aigen-bar-fill" id="aiGenBarFill"></div></div>
+              <span id="aiGenProgText">准备中…</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 脚本诊断与清理（Funscript Doctor） -->
+      <div class="drawer-pane" id="doctorModal" role="region" aria-label="脚本诊断与清理">
+        <div class="doctor-card" id="doctorCard">
+          <div class="doctor-head">
+            <div class="doctor-title-group">
+              <span class="doctor-title">🩺 脚本诊断与清理（Doctor）</span>
+              <span id="doctorStatusPill" class="doctor-pill">未加载脚本</span>
+              <span id="doctorTrackLabel" style="font-size:0.78rem; color:var(--muted);"></span>
+            </div>
+            <button type="button" class="ghost" id="doctorToggleBtn" style="display:none;">收起</button>
+          </div>
+
+          <div id="doctorCollapseBody">
+            <div id="doctorTracksBar" class="doctor-tracks-bar" style="display:none;"></div>
+            <div class="doctor-body">
+              <div id="doctorIssuesBox" class="doctor-issues">
+                <div style="color:var(--muted); font-size:0.8rem;">加载脚本后自动执行 10 项结构与运动质量体检（超速跳变、过密时间点、微小抖动、长静止段等）。</div>
+              </div>
+              <div class="doctor-controls">
+                <div class="doctor-thresh-grid">
+                  <div class="doctor-thresh-item">
+                    <label for="doctorSpeedLimit">速度上限 (pos/s)</label>
+                    <input type="number" id="doctorSpeedLimit" value="500" min="50" max="5000" step="25" />
+                  </div>
+                  <div class="doctor-thresh-item">
+                    <label for="doctorMinGapMs">最小间隔 (ms)</label>
+                    <input type="number" id="doctorMinGapMs" value="30" min="5" max="200" step="5" />
+                  </div>
+                  <div class="doctor-thresh-item">
+                    <label for="doctorTimingRun" title="连续至少多少段相邻间隔小于最小间隔才判定为连续过密（孤立单点不误报）">连续过密段数</label>
+                    <input type="number" id="doctorTimingRun" value="3" min="1" max="20" step="1" />
+                  </div>
+                  <div class="doctor-thresh-item">
+                    <label for="doctorGapSec">静止死区 (秒)</label>
+                    <input type="number" id="doctorGapSec" value="5" min="1" max="60" step="1" />
+                  </div>
+                </div>
+                <div class="doctor-opt-row" title="勾选「一键清理 / 批量清理」要执行的步骤；微小抖动默认不勾选以免误删震颤设计">
+                  <label><input type="checkbox" id="docOptRepair" checked /> 结构修复</label>
+                  <label><input type="checkbox" id="docOptLimit" checked /> 限速削峰</label>
+                  <label><input type="checkbox" id="docOptTiming" checked /> 清理连续过密</label>
+                  <label class="muted-opt" title="微小抖动可能是震颤/静止锚点设计，默认不处理；勾选后将按下方抽稀容限清理"><input type="checkbox" id="docOptJitter" /> 清理微小抖动(默认关)</label>
+                </div>
+                <div class="doctor-actions">
+                  <button type="button" class="warn" id="doctorPreviewCleanBtn" disabled title="按上方勾选项预览清理效果（不破坏原数据，波形虚线对比）">🔍 预览一键清理</button>
+                  <button type="button" class="ghost" id="doctorLimitOnlyBtn" disabled title="不删点，仅按速度上限压平超速跳变（防 OSR 舵机超速）">仅限速削峰</button>
+                  <button type="button" class="ghost" id="doctorCleanAllBtn" disabled title="按上方勾选项批量清理全部已加载轨道（每轨支持 Ctrl+Z 撤回）">批量清理全部轨道</button>
+                </div>
+                <div class="doctor-subtools">
+                  <span>进阶清理（支持选区或整轨，均先预览）：</span>
+                  <label style="display:inline-flex;align-items:center;gap:4px;margin:0;">
+                    抽稀容限 <input type="number" id="doctorSimplifyTol" value="2" min="0.5" max="15" step="0.5" />
+                  </label>
+                  <button type="button" class="ghost" id="doctorSimplifyBtn" disabled style="padding:3px 8px;font-size:0.75rem;" title="Douglas-Peucker 抽稀：去除冗余共线点与微小抖动">预览抽稀</button>
+                  <label style="display:inline-flex;align-items:center;gap:4px;margin:0;">
+                    平滑半径 <input type="number" id="doctorSmoothRad" value="2" min="1" max="8" step="1" />
+                  </label>
+                  <button type="button" class="ghost" id="doctorSmoothBtn" disabled style="padding:3px 8px;font-size:0.75rem;" title="邻域滑动平均平滑曲线，保留首尾点">预览平滑</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+</div>
 </div>
 
 <script>
@@ -1229,8 +1384,14 @@
     if (simOsrEmuPromise) return simOsrEmuPromise;
     simOsrEmuPromise = (async () => {
       try {
-        const mod = await import("/vendor/osr-emu/osr-emu.dist.module.min.js");
-        simOsrEmu = new mod.OSREmulator(simOsr6Wrap, { model: "SR6", scale: { L0: 2 } });
+        const mod = await import("/vendor/osr-emu/osr-emu.dist.module.min.js?v=alpha1");
+        simOsrEmu = new mod.OSREmulator(simOsr6Wrap, { model: "SR6", scale: { L0: 2 }, alpha: true });
+        if (simOsrEmu && simOsrEmu.controls) {
+          // OrbitControls: MOUSE.PAN=2 时按住 Ctrl+左键拖拽即执行 3D 旋转；禁用平移避免误偏
+          simOsrEmu.controls.mouseButtons.LEFT = 2;
+          simOsrEmu.controls.enablePan = false;
+          simOsrEmu.controls.enableRotate = true;
+        }
         lastOsrCmd = "";
         requestRender();
         setTimeout(() => { try { window.dispatchEvent(new Event("resize")); } catch {} }, 80);
@@ -1287,6 +1448,157 @@
     applySimRenderUI();
   });
   applySimRenderUI();
+
+  // ===== 视频窗口内纯无背景 3D 悬浮模型：直接拖拽移动（限视频区内）+ Ctrl+拖拽旋转 + 显示开关记忆 =====
+  (function initSimFloatWindow() {
+    const win = document.getElementById("simFloatWin");
+    const stage = document.getElementById("mediaStage");
+    const visBtn = document.getElementById("simVisBtn");
+    if (!win || !stage) return;
+
+    const LS_KEY = "dc_sim_stage_v4";
+
+    function _saveState() {
+      try {
+        const isHidden = win.classList.contains("hidden");
+        const prev = JSON.parse(localStorage.getItem(LS_KEY) || "{}");
+        const sw = stage.clientWidth || 1, sh = stage.clientHeight || 1;
+        const left = parseFloat(win.style.left);
+        const top = parseFloat(win.style.top);
+        localStorage.setItem(LS_KEY, JSON.stringify({
+          left: !isHidden && Number.isFinite(left) ? Math.round(left) : prev.left,
+          top: !isHidden && Number.isFinite(top) ? Math.round(top) : prev.top,
+          rx: !isHidden && Number.isFinite(left) ? +(left / sw).toFixed(4) : prev.rx,
+          ry: !isHidden && Number.isFinite(top) ? +(top / sh).toFixed(4) : prev.ry,
+          hidden: isHidden,
+        }));
+      } catch {}
+    }
+
+    function _clampToStage(saveAfter) {
+      if (win.classList.contains("hidden")) return;
+      const sw = stage.clientWidth, sh = stage.clientHeight;
+      if (!sw || !sh) return;
+      const w = win.offsetWidth || 260, h = win.offsetHeight || 240;
+      const maxL = Math.max(0, sw - w);
+      const maxT = Math.max(0, sh - h);
+      let curL = parseFloat(win.style.left);
+      let curT = parseFloat(win.style.top);
+      if (!Number.isFinite(curL)) curL = win.offsetLeft;
+      if (!Number.isFinite(curT)) curT = win.offsetTop;
+      const left = Math.max(0, Math.min(maxL, curL));
+      const top = Math.max(0, Math.min(maxT, curT));
+      win.style.left = left + "px";
+      win.style.top = top + "px";
+      win.style.right = "auto";
+      win.style.bottom = "auto";
+      if (saveAfter) _saveState();
+    }
+
+    function _syncVisBtn() {
+      const shown = !win.classList.contains("hidden");
+      if (visBtn) {
+        visBtn.classList.toggle("active", shown);
+        visBtn.textContent = shown ? "3D 模拟" : "3D 已隐藏";
+      }
+    }
+
+    function _refreshSimCanvas() {
+      requestAnimationFrame(() => {
+        if (win.classList.contains("hidden")) return;
+        try { syncSimCanvasSize(); } catch {}
+        try { requestRender(); } catch {}
+        try { window.dispatchEvent(new Event("resize")); } catch {}
+      });
+    }
+
+    try {
+      const raw = localStorage.getItem(LS_KEY);
+      if (raw) {
+        const s = JSON.parse(raw);
+        if (Number.isFinite(s.left) && Number.isFinite(s.top)) {
+          win.style.left = s.left + "px";
+          win.style.top = s.top + "px";
+          win.style.right = "auto";
+          win.style.bottom = "auto";
+        }
+        if (s.hidden) win.classList.add("hidden");
+      }
+    } catch {}
+    _syncVisBtn();
+    requestAnimationFrame(() => {
+      _clampToStage(false);
+      _refreshSimCanvas();
+    });
+
+    visBtn?.addEventListener("click", () => {
+      win.classList.toggle("hidden");
+      _syncVisBtn();
+      _saveState();
+      if (!win.classList.contains("hidden")) {
+        requestAnimationFrame(() => {
+          _clampToStage(false);
+          _refreshSimCanvas();
+        });
+      }
+    });
+
+    const syncCtrlCursor = on => win.classList.toggle("ctrl-rotate", !!on);
+    window.addEventListener("keydown", e => { if (e.key === "Control") syncCtrlCursor(true); });
+    window.addEventListener("keyup", e => { if (e.key === "Control") syncCtrlCursor(false); });
+    window.addEventListener("blur", () => syncCtrlCursor(false));
+
+    // 直接拖拽移动位置（严格限定在视频窗口 #mediaStage 内）；按住 Ctrl + 拖拽透传给 3D 旋转
+    let dragState = null;
+    win.addEventListener("click", e => { e.stopPropagation(); });
+    win.addEventListener("mousedown", e => {
+      if (e.button !== 0 || e.ctrlKey) return;
+      e.stopImmediatePropagation();
+      e.stopPropagation();
+      e.preventDefault();
+    }, true);
+    win.addEventListener("pointerdown", e => {
+      if (e.button !== 0 || e.ctrlKey) return;
+      e.stopImmediatePropagation();
+      e.stopPropagation();
+      e.preventDefault();
+      const origL = win.offsetLeft;
+      const origT = win.offsetTop;
+      win.style.left = origL + "px";
+      win.style.top = origT + "px";
+      win.style.right = "auto";
+      win.style.bottom = "auto";
+      dragState = {
+        pid: e.pointerId, startX: e.clientX, startY: e.clientY,
+        origL, origT, w: win.offsetWidth, h: win.offsetHeight
+      };
+      win.classList.add("dragging");
+      try { win.setPointerCapture(e.pointerId); } catch {}
+    }, true);
+    win.addEventListener("pointermove", e => {
+      if (!dragState || e.pointerId !== dragState.pid) return;
+      const maxL = Math.max(0, stage.clientWidth - dragState.w);
+      const maxT = Math.max(0, stage.clientHeight - dragState.h);
+      const nl = Math.max(0, Math.min(maxL, dragState.origL + (e.clientX - dragState.startX)));
+      const nt = Math.max(0, Math.min(maxT, dragState.origT + (e.clientY - dragState.startY)));
+      win.style.left = nl + "px";
+      win.style.top = nt + "px";
+    });
+    const endDrag = e => {
+      if (!dragState || e.pointerId !== dragState.pid) return;
+      dragState = null;
+      win.classList.remove("dragging");
+      try { win.releasePointerCapture(e.pointerId); } catch {}
+      _saveState();
+    };
+    win.addEventListener("pointerup", endDrag);
+    win.addEventListener("pointercancel", endDrag);
+
+    // 视频容器尺寸变化（含右侧抽屉展开/收起、窗口缩放）时自动约束回视频窗口内
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(() => _clampToStage(false)).observe(stage);
+    }
+  })();
 
   function getActiveTrack() {
     return tracks.find(t => t.key === activeTrackKey) || tracks[0] || null;
@@ -1688,6 +2000,34 @@
     }
   });
 
+  const _waveBarEls = {};
+  DOF_KEYS.forEach(k => {
+    _waveBarEls[k] = {
+      cell: document.querySelector(`.wave-osr-cell[data-wbar="${k}"]`),
+      val: document.getElementById(`wval-${k}`),
+      fill: document.getElementById(`wfill-${k}`),
+    };
+  });
+  document.getElementById("waveOsrBars")?.addEventListener("click", e => {
+    const cell = e.target.closest(".wave-osr-cell[data-wbar]");
+    if (!cell || cell.classList.contains("unbound")) return;
+    const dof = cell.getAttribute("data-wbar");
+    const tr = tracks.find(t => t.dof === dof);
+    if (!tr || tr.key === activeTrackKey) return;
+    activeTrackKey = tr.key;
+    tr.visible = true;
+    if (doctorPreview && doctorPreview.trackKey !== activeTrackKey) clearDoctorPreview(false);
+    doctorLocateCursor = {};
+    hoveredBaseIdx = -1;
+    heatmapDirty = true;
+    syncRangeControlsFromActiveTrack();
+    renderTrackUI();
+    updateSelectionInfo();
+    updatePointActionButtons();
+    refreshDoctorPanel();
+    requestRender();
+  });
+
   function renderTrackUI() {
     const baseTrack = tracks.find(t => t.key === baseTrackKey) || tracks[0];
     baseAxisLabel.textContent = baseTrack
@@ -1710,6 +2050,18 @@
         </div>
       `;
     }).join("");
+
+    // 同步波形工具栏 6 轴进度条的颜色、绑定与编辑高亮
+    DOF_KEYS.forEach(k => {
+      const b = _waveBarEls[k];
+      if (!b || !b.cell) return;
+      const tr = tracks.find(t => t.dof === k);
+      b.cell.classList.toggle("unbound", !tr);
+      b.cell.classList.toggle("active", !!(tr && tr.key === activeTrackKey));
+      const col = tr ? tr.color : "#38bdf8";
+      if (b.fill) b.fill.style.background = col;
+      if (b.val) b.val.style.color = col;
+    });
 
     axisChips.querySelectorAll("[data-toggle]").forEach(el => {
       el.addEventListener("click", () => {
@@ -3152,10 +3504,30 @@
       try { if (window.parent && window.parent !== window) window.parent.postMessage({ type: "osr-estop" }, "*"); } catch {}
     }
   };
+  const _isEmbeddedInApp = !!(window.parent && window.parent !== window);
+  if (_isEmbeddedInApp) document.body.classList.add("embedded");
+
+  function _pushHeaderSync() {
+    if (!_isEmbeddedInApp) return;
+    try {
+      window.parent.postMessage({
+        type: "editor-header-sync",
+        scriptText: scriptInfo ? scriptInfo.textContent : "",
+        mediaText: mediaInfo ? mediaInfo.textContent : "",
+        hasScript: tracks.length > 0,
+        hasMedia: !!(mediaPlayer && (mediaPlayer.currentSrc || mediaPlayer.getAttribute("src"))),
+        osrConnected: !!EDITOR_OSR.connected,
+        osrChecked: !!(osrSyncToggle && osrSyncToggle.checked),
+        osrLabel: osrSyncText ? osrSyncText.textContent : "OSR 未连接",
+      }, "*");
+    } catch {}
+  }
+
   if (osrSyncToggle) {
     osrSyncToggle.addEventListener("change", () => {
       EDITOR_OSR.updateUI(EDITOR_OSR.connected, EDITOR_OSR.label);
       if (!osrSyncToggle.checked) EDITOR_OSR.hold();
+      _pushHeaderSync();
     });
   }
   if (osrEstopBtn) osrEstopBtn.addEventListener("click", () => EDITOR_OSR.estop());
@@ -3166,6 +3538,15 @@
   }
   EDITOR_OSR.refresh();
   try { if (window.parent && window.parent !== window) window.parent.postMessage({ type: "osr-status-req" }, "*"); } catch {}
+
+  // 自动监听脚本/媒体/OSR 文本变化并同步到外层合并顶栏
+  if (_isEmbeddedInApp && typeof MutationObserver !== "undefined") {
+    const _hdrObs = new MutationObserver(() => _pushHeaderSync());
+    [scriptInfo, mediaInfo, osrSyncText].forEach(el => {
+      if (el) _hdrObs.observe(el, { childList: true, characterData: true, subtree: true });
+    });
+    setTimeout(_pushHeaderSync, 60);
+  }
 
   window.addEventListener("message", e => {
     const msg = e.data;
@@ -3180,18 +3561,39 @@
         EDITOR_OSR.refresh();
         syncWaveCanvasSize();
         requestRender();
+        _pushHeaderSync();
         if (simRenderStyle === "solid" && !simOsrEmuFailed) {
           setTimeout(() => { try { window.dispatchEvent(new Event("resize")); } catch {} }, 60);
         }
       }
     } else if (msg.type === "osr-status") {
       EDITOR_OSR.updateUI(msg.connected, msg.label);
+      _pushHeaderSync();
     } else if (msg.type === "editor-toggle-play") {
       toggleMediaPlay();
     } else if (msg.type === "editor-scrub-start") {
       startKeyScrub(msg.dir, !!msg.shift, !!msg.alt);
     } else if (msg.type === "editor-scrub-stop") {
       stopKeyScrub(msg.dir);
+    } else if (msg.type === "editor-pick-script") {
+      scriptInput.click();
+    } else if (msg.type === "editor-pick-media") {
+      mediaInput.click();
+    } else if (msg.type === "editor-drop-script" && Array.isArray(msg.files) && msg.files.length) {
+      const dt = new DataTransfer();
+      msg.files.forEach(f => dt.items.add(f));
+      scriptInput.files = dt.files;
+      scriptInput.dispatchEvent(new Event("change"));
+    } else if (msg.type === "editor-drop-media" && Array.isArray(msg.files) && msg.files.length) {
+      const dt = new DataTransfer();
+      dt.items.add(msg.files[0]);
+      mediaInput.files = dt.files;
+      mediaInput.dispatchEvent(new Event("change"));
+    } else if (msg.type === "editor-osr-sync-set" && osrSyncToggle) {
+      osrSyncToggle.checked = !!msg.checked;
+      osrSyncToggle.dispatchEvent(new Event("change"));
+    } else if (msg.type === "editor-osr-estop") {
+      EDITOR_OSR.estop();
     }
   });
   document.addEventListener("visibilitychange", () => {
@@ -3230,14 +3632,18 @@
     const dofValues = { L0: 50, L1: 50, L2: 50, R0: 50, R1: 50, R2: 50 };
     for (const tr of tracks) {
       if (tr.dof && tr.dof !== "NONE") {
-        dofValues[tr.dof] = getInterpolatedPos(tr.processedActions, playheadMs);
+        dofValues[tr.dof] = Math.max(0, Math.min(100, getInterpolatedPos(tr.processedActions, playheadMs)));
       }
     }
     for (const k of DOF_KEYS) {
-      const txt = String(Math.round(dofValues[k]));
+      const v = Math.max(0, Math.min(100, dofValues[k]));
+      const txt = String(Math.round(v));
+      const wb = _waveBarEls[k];
+      if (wb && wb.fill) wb.fill.style.transform = `scaleX(${(v / 100).toFixed(4)})`;
       if (txt !== lastDofText[k]) {
         lastDofText[k] = txt;
         if (DOF_VAL_ELS[k]) DOF_VAL_ELS[k].textContent = txt;
+        if (wb && wb.val) wb.val.textContent = txt;
       }
     }
     if (simRenderStyle === "solid" && !simOsrEmuFailed) {
@@ -3844,6 +4250,10 @@
       return;
     }
     if (e.key === "Escape") {
+      if (closeAllToolModals()) {
+        e.preventDefault();
+        return;
+      }
       if (doctorPreview) {
         clearDoctorPreview(true);
         return;
@@ -4570,6 +4980,7 @@
 
     const btn = doctorIssuesBox?.querySelector(`button[data-locate="${issueKey}"]`);
     if (btn) btn.textContent = `🎯 定位 ${cur + 1}/${locs.length}`;
+    if (window.innerWidth < 1050) closeToolModal("doctorModal");
   }
 
   function _getTrackDoctorDiag(tr, cfg) {
@@ -4579,6 +4990,18 @@
     tr._docCacheKey = key;
     tr._docCacheDiag = d;
     return d;
+  }
+
+  const _doctorBtnBadge = document.getElementById("doctorBtnBadge");
+  const _doctorEdgeDot = document.getElementById("doctorEdgeDot");
+  function _syncDoctorBtnBadge(text, cls) {
+    if (_doctorBtnBadge) {
+      _doctorBtnBadge.textContent = text;
+      _doctorBtnBadge.className = "hdr-mini-pill" + (cls ? " " + cls : "");
+    }
+    if (_doctorEdgeDot) {
+      _doctorEdgeDot.className = "edge-dot" + (cls ? " " + cls : "");
+    }
   }
 
   function refreshDoctorPanel() {
@@ -4594,6 +5017,7 @@
       doctorLastDiag = null;
       doctorStatusPill.textContent = "未加载脚本";
       doctorStatusPill.className = "doctor-pill";
+      _syncDoctorBtnBadge("未加载", "");
       if (doctorTrackLabel) doctorTrackLabel.textContent = "";
       if (doctorTracksBar) doctorTracksBar.style.display = "none";
       doctorIssuesBox.innerHTML = '<div style="color:var(--muted); font-size:0.8rem;">加载脚本后自动执行 10 项结构与运动质量体检（超速跳变、过密时间点、微小抖动、长静止段等）。</div>';
@@ -4625,15 +5049,19 @@
     if (diag.hardErrors > 0) {
       doctorStatusPill.textContent = `${diag.warnKinds} 项待修复（含结构错误）`;
       doctorStatusPill.className = "doctor-pill err";
+      _syncDoctorBtnBadge(`${diag.warnKinds} 项错误`, "err");
     } else if (diag.warnKinds > 0) {
       doctorStatusPill.textContent = `${diag.warnKinds} 项运动告警`;
       doctorStatusPill.className = "doctor-pill warn";
+      _syncDoctorBtnBadge(`${diag.warnKinds} 项告警`, "warn");
     } else if (diag.infoKinds > 0) {
       doctorStatusPill.textContent = `✓ 检测通过（${diag.infoKinds} 项设计参考，默认不处理）`;
       doctorStatusPill.className = "doctor-pill ok";
+      _syncDoctorBtnBadge("✓ 通过", "ok");
     } else {
       doctorStatusPill.textContent = "✓ 检测全部通过";
       doctorStatusPill.className = "doctor-pill ok";
+      _syncDoctorBtnBadge("✓ 通过", "ok");
     }
 
     const activeRows = DOCTOR_META.filter(m => diag.issues[m.key] > 0);
@@ -4657,12 +5085,75 @@
     }).join("");
   }
 
-  document.getElementById("doctorToggleBtn")?.addEventListener("click", e => {
-    const body = document.getElementById("doctorCollapseBody");
-    if (!body) return;
-    const hide = body.style.display !== "none";
-    body.style.display = hide ? "none" : "";
-    e.target.textContent = hide ? "展开面板" : "收起面板";
+  let _activeDrawerPanel = "aiGenModal";
+  const _editorShell = document.getElementById("editorShell");
+  const _editorMain = document.getElementById("editorMain");
+  const _editorSide = document.getElementById("editorSide");
+  let _drawerResizeRaf = 0;
+
+  function _notifyMainLayoutResized() {
+    if (_drawerResizeRaf) return;
+    _drawerResizeRaf = requestAnimationFrame(() => {
+      _drawerResizeRaf = 0;
+      try { syncWaveCanvasSize(); } catch {}
+      try { requestRender(); } catch {}
+      try { window.dispatchEvent(new Event("resize")); } catch {}
+    });
+  }
+  if (_editorMain && typeof ResizeObserver !== "undefined") {
+    const _mainRo = new ResizeObserver(() => _notifyMainLayoutResized());
+    _mainRo.observe(_editorMain);
+  }
+  _editorSide?.addEventListener("transitionend", e => {
+    if (e.propertyName === "width") _notifyMainLayoutResized();
+  });
+
+  function _syncDrawerBtns() {
+    const isOpen = !!_editorShell?.classList.contains("drawer-open");
+    document.getElementById("segAiGenBtn")?.classList.toggle("on", _activeDrawerPanel === "aiGenModal");
+    document.getElementById("segDoctorBtn")?.classList.toggle("on", _activeDrawerPanel === "doctorModal");
+    document.getElementById("aiGenModal")?.classList.toggle("active", _activeDrawerPanel === "aiGenModal");
+    document.getElementById("doctorModal")?.classList.toggle("active", _activeDrawerPanel === "doctorModal");
+    const edgeBtn = document.getElementById("drawerToggleEdgeBtn");
+    if (edgeBtn) {
+      edgeBtn.textContent = isOpen ? "▶" : "◀";
+      edgeBtn.title = isOpen ? "收起右侧面板" : "展开右侧面板";
+    }
+  }
+  function openToolModal(modalId) {
+    if (!_editorShell) return;
+    if (modalId === "doctorModal" || modalId === "aiGenModal") _activeDrawerPanel = modalId;
+    _editorShell.classList.add("drawer-open");
+    _syncDrawerBtns();
+    if (_activeDrawerPanel === "doctorModal") refreshDoctorPanel();
+    if (_activeDrawerPanel === "aiGenModal") _aiGenRefreshStatus();
+    _notifyMainLayoutResized();
+  }
+  function toggleToolModal(modalId) {
+    if (!_editorShell) return;
+    const isOpen = _editorShell.classList.contains("drawer-open");
+    if (isOpen && (!modalId || _activeDrawerPanel === modalId)) closeAllToolModals();
+    else openToolModal(modalId || _activeDrawerPanel);
+  }
+  function closeToolModal() {
+    closeAllToolModals();
+  }
+  function closeAllToolModals() {
+    if (!_editorShell || !_editorShell.classList.contains("drawer-open")) return false;
+    _editorShell.classList.remove("drawer-open");
+    _syncDrawerBtns();
+    _notifyMainLayoutResized();
+    return true;
+  }
+  document.getElementById("drawerToggleEdgeBtn")?.addEventListener("click", () => toggleToolModal());
+  document.getElementById("segAiGenBtn")?.addEventListener("click", () => openToolModal("aiGenModal"));
+  document.getElementById("segDoctorBtn")?.addEventListener("click", () => openToolModal("doctorModal"));
+  document.getElementById("drawerCloseHeadBtn")?.addEventListener("click", () => closeAllToolModals());
+  document.getElementById("doctorReopenBtn")?.addEventListener("click", () => openToolModal("doctorModal"));
+  _syncDrawerBtns();
+
+  document.getElementById("doctorToggleBtn")?.addEventListener("click", () => {
+    closeAllToolModals();
   });
   doctorTracksBar?.addEventListener("click", e => {
     const btn = e.target.closest("button[data-doc-track]");
@@ -4698,18 +5189,22 @@
   doctorPreviewCleanBtn?.addEventListener("click", () => {
     const cfg = _getDoctorConfig();
     startDoctorPreview("一键清理", acts => runDoctor3StepCleanup(acts, cfg), true);
+    if (window.innerWidth < 1050) closeToolModal("doctorModal");
   });
   doctorLimitOnlyBtn?.addEventListener("click", () => {
     const cfg = _getDoctorConfig();
     startDoctorPreview(`限速 ${cfg.speedLimit} pos/s`, acts => limitSpeedActions(acts, cfg.speedLimit), false);
+    if (window.innerWidth < 1050) closeToolModal("doctorModal");
   });
   doctorSimplifyBtn?.addEventListener("click", () => {
     const tol = Math.max(0.1, Math.min(20, Number(doctorSimplifyTolInput?.value) || 2));
     startDoctorPreview(`抽稀 容限${tol}`, acts => simplifyActions(acts, tol), false);
+    if (window.innerWidth < 1050) closeToolModal("doctorModal");
   });
   doctorSmoothBtn?.addEventListener("click", () => {
     const rad = Math.max(1, Math.min(10, Number(doctorSmoothRadInput?.value) || 2));
     startDoctorPreview(`平滑 半径${rad}`, acts => smoothActions(acts, rad), false);
+    if (window.innerWidth < 1050) closeToolModal("doctorModal");
   });
   document.getElementById("doctorApplyPreviewBtn")?.addEventListener("click", applyDoctorPreview);
   document.getElementById("doctorCancelPreviewBtn")?.addEventListener("click", () => clearDoctorPreview(true));
@@ -4740,6 +5235,7 @@
       doctorPreviewBar.classList.add("show");
       setTimeout(() => { if (!doctorPreview) doctorPreviewBar.classList.remove("show"); }, 3500);
     }
+    if (window.innerWidth < 1050) closeToolModal("doctorModal");
   });
 
   const mediaStage = document.getElementById("mediaStage");
@@ -4778,7 +5274,33 @@
     mediaStage.addEventListener("mouseenter", () => { mediaHovered = true; updateMediaHud(); });
     mediaStage.addEventListener("mouseleave", () => { mediaHovered = false; updateMediaHud(); });
   }
-  document.addEventListener("fullscreenchange", updateMediaHud);
+  document.addEventListener("fullscreenchange", () => {
+    updateMediaHud();
+    const isFs = !!document.fullscreenElement;
+    if (window.parent && window.parent !== window) {
+      try { window.parent.postMessage({ type: "dc-fullscreen", action: isFs ? "enter" : "exit" }, "*"); } catch {}
+    } else {
+      fetch("/api/window/fullscreen", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fullscreen: isFs }),
+      }).catch(() => {});
+    }
+  });
+  window.addEventListener("keydown", e => {
+    if (e.key === "F11") {
+      e.preventDefault();
+      if (window.parent && window.parent !== window) {
+        try { window.parent.postMessage({ type: "dc-fullscreen", action: "toggle" }, "*"); } catch {}
+      } else {
+        fetch("/api/window/fullscreen", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ fullscreen: "toggle" }),
+        }).catch(() => {});
+      }
+    }
+  });
 
   mediaPlayer.addEventListener("loadedmetadata", () => {
     try { mediaPlayer.playbackRate = currentPlaybackRate; } catch {}
@@ -5163,10 +5685,41 @@
   const aiGenState = {
     hasCache: false,
     has3d: false,
+    cudaReady: false,
     running: false,
+    progressPct: 0,
     bakeTimer: null,
     pollTimer: null,
   };
+
+  function _syncAiGenBtnBadge() {
+    const b = document.getElementById("aiGenBtnBadge");
+    const d = document.getElementById("aiGenEdgeDot");
+    let text = "检测中", cls = "";
+    if (aiGenState.running) {
+      text = `生成中 ${aiGenState.progressPct}%`;
+      cls = "run";
+    } else if (linkedVideoId == null) {
+      text = aiGenState.cudaReady ? "CUDA" : "未关联";
+      cls = aiGenState.cudaReady ? "ok" : "";
+    } else if (aiGenState.hasCache) {
+      text = aiGenState.has3d ? "已缓存·3D" : "已缓存";
+      cls = "ok";
+    } else if (aiGenState.cudaReady) {
+      text = "CUDA 就绪";
+      cls = "ok";
+    } else {
+      text = "CPU";
+      cls = "warn";
+    }
+    if (b) {
+      b.textContent = text;
+      b.className = "hdr-mini-pill" + (cls ? " " + cls : "");
+    }
+    if (d) {
+      d.className = "edge-dot" + (cls ? " " + cls : "");
+    }
+  }
 
   function _aiGenReadParams() {
     const axes = [...document.querySelectorAll(".aigen-ax:checked")].map(el => el.value);
@@ -5205,6 +5758,7 @@
     if (runBtn) runBtn.disabled = !hasVid || aiGenState.running;
     if (bakeBtn) bakeBtn.disabled = !hasVid || !aiGenState.hasCache || aiGenState.running;
     if (forceBtn) forceBtn.disabled = !hasVid || aiGenState.running;
+    _syncAiGenBtnBadge();
   }
 
   async function _aiGenRefreshStatus() {
@@ -5218,6 +5772,7 @@
         const hw = d.hardware || {};
         const tcnWrap = document.getElementById("aiGenTcnWrap");
         if (tcnWrap) tcnWrap.style.display = (hw.models && hw.models["tcn_calibrator.onnx"]) ? "inline-flex" : "none";
+        aiGenState.cudaReady = !!hw.cuda_ready;
         if (hwPill) {
           if (hw.cuda_ready) {
             const tcnTag = (hw.models && hw.models["tcn_calibrator.onnx"]) ? " · TCN校准" : "";
@@ -5301,6 +5856,8 @@
         return;
       }
       const pct = Math.max(0, Math.min(100, Math.round(t.percent || 0)));
+      aiGenState.progressPct = pct;
+      _syncAiGenBtnBadge();
       if (barFill) barFill.style.width = pct + "%";
       if (progText) progText.textContent = `${t.stage || t.state} (${pct}%)`;
 
@@ -5331,6 +5888,7 @@
     const barFill = document.getElementById("aiGenBarFill");
     const progText = document.getElementById("aiGenProgText");
     aiGenState.running = true;
+    aiGenState.progressPct = 0;
     _aiGenUpdateButtons();
     if (msg) msg.textContent = forceRecompute ? "正在重新提取视频视觉与光流信号…" : "正在分析视频并生成多轴脚本…";
     try {
@@ -5371,12 +5929,9 @@
 
   (function initAiGenBindings() {
     const toggleBtn = document.getElementById("aiGenToggleBtn");
-    const body = document.getElementById("aiGenCollapseBody");
-    if (toggleBtn && body) {
+    if (toggleBtn) {
       toggleBtn.addEventListener("click", () => {
-        const hidden = body.style.display === "none";
-        body.style.display = hidden ? "" : "none";
-        toggleBtn.textContent = hidden ? "收起面板" : "展开面板";
+        closeToolModal("aiGenModal");
       });
     }
     const presetDefaults = {

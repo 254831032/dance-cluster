@@ -234,11 +234,13 @@ def index_video(
     return rec
 
 
-def ensure_video_cache(row: dict, cfg: AppConfig, with_pose: bool = True) -> Path:
+def ensure_video_cache(
+    row: dict, cfg: AppConfig, with_pose: bool = True, with_clip: bool = True
+) -> Path:
     """按需补建某个视频的中间文件（clip / pose / audio），供预览与骨架渲染用。
 
     不写数据库特征、不改变分组结果，只补磁盘文件；缺失才重建，存在则跳过。
-    with_pose=False 时跳过骨架提取（仅预览 clip/audio 用，避免误触发 MediaPipe 慢提取）。
+    with_pose=False 时跳过骨架提取；with_clip=False 时跳过 20s 片段裁剪（仅补音频用）。
     源视频不存在时抛 FileNotFoundError。
     """
     src = Path(row["path"])
@@ -248,7 +250,7 @@ def ensure_video_cache(row: dict, cfg: AppConfig, with_pose: bool = True) -> Pat
     cdir.mkdir(parents=True, exist_ok=True)
 
     clip = cdir / "clip.mp4"
-    if not clip.exists():
+    if (with_clip or with_pose) and not clip.exists():
         ffmpeg.cut_clip(
             src, clip, cfg.clip.start, cfg.clip.duration,
             cfg.clip.reencode, max_height=cfg.clip.max_height,
@@ -259,9 +261,11 @@ def ensure_video_cache(row: dict, cfg: AppConfig, with_pose: bool = True) -> Pat
     if row.get("has_audio") and not m4a.exists() and not wav.exists():
         adur = cfg.clip.audio_duration if cfg.clip.audio_duration > 0 else None
         ffmpeg.extract_audio(src, wav, start=0.0, duration=adur, sample_rate=cfg.audio.sample_rate)
-    if not m4a.exists() and wav.exists():
+    if (not m4a.exists() or m4a.stat().st_size == 0) and wav.exists():
         try:
             ffmpeg.to_aac(wav, m4a, bitrate="96k")
+            if m4a.exists() and m4a.stat().st_size > 0:
+                wav.unlink(missing_ok=True)
         except Exception:
             pass
 

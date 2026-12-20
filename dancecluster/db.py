@@ -134,6 +134,23 @@ CREATE TABLE IF NOT EXISTS tasks (
     finished_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state);
+
+-- 虚拟目录树（支持多级嵌套；同一视频可归入多个虚拟目录，不影响真实磁盘路径）
+CREATE TABLE IF NOT EXISTS virtual_folders (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT    NOT NULL,
+    parent_id  INTEGER DEFAULT NULL,
+    sort_order INTEGER DEFAULT 0,
+    created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS virtual_folder_videos (
+    folder_id INTEGER NOT NULL,
+    video_id  INTEGER NOT NULL,
+    added_at  TEXT,
+    PRIMARY KEY (folder_id, video_id)
+);
+CREATE INDEX IF NOT EXISTS idx_vf_parent ON virtual_folders(parent_id);
+CREATE INDEX IF NOT EXISTS idx_vfv_video ON virtual_folder_videos(video_id);
 """
 
 
@@ -892,11 +909,29 @@ class Store:
             return
         marks = ",".join("?" for _ in ids)
         self.conn.execute(f"DELETE FROM video_categories WHERE video_id IN ({marks})", ids)
+        self.conn.execute(f"DELETE FROM virtual_folder_videos WHERE video_id IN ({marks})", ids)
+        self.conn.execute(f"DELETE FROM video_scripts WHERE video_id IN ({marks}) OR source_video_id IN ({marks})", ids + ids)
         self.conn.execute(f"DELETE FROM video_features WHERE video_id IN ({marks})", ids)
         self.conn.execute(f"DELETE FROM videos WHERE id IN ({marks})", ids)
         for vid in ids:
             self.conn.execute("DELETE FROM pair_cache WHERE a_id=? OR b_id=?", (vid, vid))
         self.conn.commit()
+
+    def update_video_path(self, video_id: int, new_path: str) -> dict:
+        """真实文件重命名或移动后同步更新数据库中的 path 与 name。"""
+        p = Path(new_path)
+        norm = str(p)
+        exists = self.conn.execute(
+            "SELECT id FROM videos WHERE path = ? AND id != ?", (norm, int(video_id))
+        ).fetchone()
+        if exists:
+            raise ValueError(f"目标路径已在库中存在（视频 #{exists['id']}）：{norm}")
+        self.conn.execute(
+            "UPDATE videos SET path = ?, name = ?, updated_at = ? WHERE id = ?",
+            (norm, p.name, _now(), int(video_id)),
+        )
+        self.conn.commit()
+        return {"id": int(video_id), "path": norm, "name": p.name}
 
     def video_categories(self) -> dict[int, list[int]]:
         rows = self.conn.execute("SELECT video_id, category_id FROM video_categories").fetchall()
@@ -949,3 +984,172 @@ class Store:
         self.conn.execute("DELETE FROM video_categories WHERE category_id = ?", (cat_id,))
         self.conn.execute("DELETE FROM categories WHERE id = ?", (cat_id,))
         self.conn.commit()
+
+    # ---------- 虚拟目录树（文件系统管理） ----------
+    def list_virtual_folders(self) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT f.id, f.name, f.parent_id, f.sort_order, f.created_at, "
+            "COUNT(v.video_id) AS direct_count "
+            "FROM virtual_folders f "
+            "LEFT JOIN virtual_folder_videos v ON v.folder_id = f.id "
+            "GROUP BY f.id ORDER BY f.sort_order, f.name"
+        ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "name": r["name"],
+                "parent_id": int(r["parent_id"]) if r["parent_id"] is not None else None,
+                "sort_order": int(r["sort_order"] or 0),
+                "direct_count": int(r["direct_count"] or 0),
+                "created_at": r["created_at"] or "",
+            }
+            for r in rows
+        ]
+
+    def _vfolder_sibling_exists(self, parent_id: int | None, name: str, exclude_id: int | None = None) -> bool:
+        if parent_id is None:
+            sql = "SELECT id FROM virtual_folders WHERE parent_id IS NULL AND LOWER(name) = LOWER(?)"
+            args: list = [name]
+        else:
+            sql = "SELECT id FROM virtual_folders WHERE parent_id = ? AND LOWER(name) = LOWER(?)"
+            args = [int(parent_id), name]
+        if exclude_id is not None:
+            sql += " AND id != ?"
+            args.append(int(exclude_id))
+        return self.conn.execute(sql, args).fetchone() is not None
+
+    def create_virtual_folder(self, name: str, parent_id: int | None = None) -> dict:
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("文件夹名称不能为空")
+        if any(c in name for c in r'\/:*?"<>|'):
+            raise ValueError("文件夹名称不能包含非法字符 \\ / : * ? \" < > |")
+        if parent_id is not None:
+            parent_id = int(parent_id)
+            if not self.conn.execute("SELECT id FROM virtual_folders WHERE id = ?", (parent_id,)).fetchone():
+                raise ValueError("上级虚拟目录不存在")
+        if self._vfolder_sibling_exists(parent_id, name):
+            raise ValueError(f"同级已存在名为「{name}」的虚拟目录")
+        cur = self.conn.execute(
+            "INSERT INTO virtual_folders (name, parent_id, created_at) VALUES (?, ?, ?)",
+            (name, parent_id, _now()),
+        )
+        self.conn.commit()
+        return {"id": int(cur.lastrowid), "name": name, "parent_id": parent_id, "direct_count": 0}
+
+    def rename_virtual_folder(self, folder_id: int, name: str) -> None:
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("文件夹名称不能为空")
+        if any(c in name for c in r'\/:*?"<>|'):
+            raise ValueError("文件夹名称不能包含非法字符")
+        row = self.conn.execute("SELECT parent_id FROM virtual_folders WHERE id = ?", (int(folder_id),)).fetchone()
+        if not row:
+            raise ValueError("虚拟目录不存在")
+        pid = int(row["parent_id"]) if row["parent_id"] is not None else None
+        if self._vfolder_sibling_exists(pid, name, exclude_id=int(folder_id)):
+            raise ValueError(f"同级已存在名为「{name}」的虚拟目录")
+        self.conn.execute("UPDATE virtual_folders SET name = ? WHERE id = ?", (name, int(folder_id)))
+        self.conn.commit()
+
+    def move_virtual_folder(self, folder_id: int, new_parent_id: int | None) -> None:
+        fid = int(folder_id)
+        npid = int(new_parent_id) if new_parent_id is not None else None
+        if fid == npid:
+            raise ValueError("不能将目录移动到自身下")
+        row = self.conn.execute("SELECT name FROM virtual_folders WHERE id = ?", (fid,)).fetchone()
+        if not row:
+            raise ValueError("虚拟目录不存在")
+        # 防止循环嵌套
+        cur_p = npid
+        while cur_p is not None:
+            if cur_p == fid:
+                raise ValueError("不能将目录移动到自己的子目录中")
+            pr = self.conn.execute("SELECT parent_id FROM virtual_folders WHERE id = ?", (cur_p,)).fetchone()
+            if not pr:
+                raise ValueError("目标上级目录不存在")
+            cur_p = int(pr["parent_id"]) if pr["parent_id"] is not None else None
+        if self._vfolder_sibling_exists(npid, row["name"], exclude_id=fid):
+            raise ValueError(f"目标目录下已存在同名虚拟目录「{row['name']}」")
+        self.conn.execute("UPDATE virtual_folders SET parent_id = ? WHERE id = ?", (npid, fid))
+        self.conn.commit()
+
+    def delete_virtual_folder(self, folder_id: int) -> list[int]:
+        """级联删除虚拟目录及其所有子目录（仅移除归类关系，绝不删视频文件）。"""
+        fid = int(folder_id)
+        all_rows = self.conn.execute("SELECT id, parent_id FROM virtual_folders").fetchall()
+        children: dict[int | None, list[int]] = {}
+        for r in all_rows:
+            p = int(r["parent_id"]) if r["parent_id"] is not None else None
+            children.setdefault(p, []).append(int(r["id"]))
+        to_del: list[int] = []
+        stack = [fid]
+        seen: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            to_del.append(cur)
+            stack.extend(children.get(cur, []))
+        marks = ",".join("?" for _ in to_del)
+        self.conn.execute(f"DELETE FROM virtual_folder_videos WHERE folder_id IN ({marks})", to_del)
+        self.conn.execute(f"DELETE FROM virtual_folders WHERE id IN ({marks})", to_del)
+        self.conn.commit()
+        return to_del
+
+    def video_virtual_folders(self) -> dict[int, list[int]]:
+        rows = self.conn.execute("SELECT folder_id, video_id FROM virtual_folder_videos").fetchall()
+        out: dict[int, list[int]] = {}
+        for r in rows:
+            out.setdefault(int(r["video_id"]), []).append(int(r["folder_id"]))
+        return out
+
+    def video_virtual_folders_for(self, video_id: int) -> list[int]:
+        rows = self.conn.execute(
+            "SELECT folder_id FROM virtual_folder_videos WHERE video_id = ?", (int(video_id),)
+        ).fetchall()
+        return [int(r["folder_id"]) for r in rows]
+
+    def set_video_virtual_folders(self, video_id: int, folder_ids: list[int]) -> None:
+        vid = int(video_id)
+        self.conn.execute("DELETE FROM virtual_folder_videos WHERE video_id = ?", (vid,))
+        now = _now()
+        self.conn.executemany(
+            "INSERT OR IGNORE INTO virtual_folder_videos (folder_id, video_id, added_at) VALUES (?, ?, ?)",
+            [(int(fid), vid, now) for fid in folder_ids],
+        )
+        self.conn.commit()
+
+    def assign_videos_to_vfolder(self, video_ids: list[int], folder_id: int, replace: bool = False) -> int:
+        fid = int(folder_id)
+        if not self.conn.execute("SELECT id FROM virtual_folders WHERE id = ?", (fid,)).fetchone():
+            raise ValueError("目标虚拟目录不存在")
+        vids = [int(x) for x in video_ids]
+        if not vids:
+            return 0
+        if replace:
+            marks = ",".join("?" for _ in vids)
+            self.conn.execute(f"DELETE FROM virtual_folder_videos WHERE video_id IN ({marks})", vids)
+        now = _now()
+        self.conn.executemany(
+            "INSERT OR IGNORE INTO virtual_folder_videos (folder_id, video_id, added_at) VALUES (?, ?, ?)",
+            [(fid, vid, now) for vid in vids],
+        )
+        self.conn.commit()
+        return len(vids)
+
+    def remove_videos_from_vfolder(self, video_ids: list[int], folder_id: int | None = None) -> int:
+        vids = [int(x) for x in video_ids]
+        if not vids:
+            return 0
+        marks = ",".join("?" for _ in vids)
+        if folder_id is None:
+            self.conn.execute(f"DELETE FROM virtual_folder_videos WHERE video_id IN ({marks})", vids)
+        else:
+            self.conn.execute(
+                f"DELETE FROM virtual_folder_videos WHERE folder_id = ? AND video_id IN ({marks})",
+                [int(folder_id)] + vids,
+            )
+        self.conn.commit()
+        return len(vids)

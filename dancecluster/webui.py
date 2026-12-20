@@ -27,7 +27,7 @@ from pathlib import Path
 
 from flask import Flask, Response, jsonify, request, send_file
 
-from . import config, db, ffmpeg, flow, funscript, osr, pipeline, pose, scriptgen, scripts, task_manager
+from . import config, db, ffmpeg, flow, fs_manager, funscript, osr, pipeline, pose, scriptgen, scripts, task_manager
 from .config import AppConfig
 from .db import Store, _now
 
@@ -211,23 +211,27 @@ _ensure_locks: dict = {}
 _ensure_locks_guard = threading.Lock()
 
 
-def _ensure_cache(row, need_pose: bool = True) -> bool:
+def _ensure_cache(row, need_pose: bool = True, need_clip: bool = True) -> bool:
     """预览前确保该视频的中间文件存在；缺失则从源视频按需重建。
 
     带 per-video 锁，避免并发预览触发重复提取。源视频缺失时返回 False。
-    need_pose=False 时只保证 clip.mp4 + audio，不要求 pose.npz，也不触发骨架提取
-    （用于只加载 clip/audio 的预览，避免误跑 MediaPipe 慢提取）。
+    need_pose=False, need_clip=False 时只保证音频文件，绝不顺带裁剪 clip.mp4。
     """
     vid = int(row["id"])
     with _ensure_locks_guard:
         lock = _ensure_locks.setdefault(vid, threading.Lock())
     with lock:
         cdir = Path(row["cache_dir"])
-        needed = (cdir / "clip.mp4", cdir / "pose.npz", cdir / "audio.m4a") if need_pose else (cdir / "clip.mp4", cdir / "audio.m4a")
+        if need_pose:
+            needed = (cdir / "clip.mp4", cdir / "pose.npz", cdir / "audio.m4a")
+        elif need_clip:
+            needed = (cdir / "clip.mp4", cdir / "audio.m4a")
+        else:
+            needed = (cdir / "audio.m4a",)
         if all(p.exists() for p in needed):
             return True
         try:
-            pipeline.ensure_video_cache(row, _cfg(), with_pose=need_pose)
+            pipeline.ensure_video_cache(row, _cfg(), with_pose=need_pose, with_clip=need_clip)
         except Exception:
             return False
     return True
@@ -1528,7 +1532,7 @@ def clip_stream(video_id):
     if clip_p and clip_p.exists():
         return _stream(clip_p, max_age=3600)
     row = _get_row(video_id)
-    if not row or not _ensure_cache(row, need_pose=False):
+    if not row or not _ensure_cache(row, need_pose=False, need_clip=True):
         return ("", 404)
     return _stream(Path(row["cache_dir"]) / "clip.mp4", max_age=3600)
 
@@ -1572,7 +1576,7 @@ def audio_stream(video_id):
         if wav.exists():
             return _stream(wav, max_age=3600)
     row = _get_row(video_id)
-    if not row or not _ensure_cache(row, need_pose=False):
+    if not row or not _ensure_cache(row, need_pose=False, need_clip=False):
         return ("", 404)
     cdir = Path(row["cache_dir"])
     m4a = cdir / "audio.m4a"
@@ -2318,6 +2322,82 @@ def pelvis_solve(video_id):
         return jsonify({"ok": False, "error": f"骨盆解算失败：{exc}"}), 500
 
 
+@app.get("/api/window/state")
+def api_window_state():
+    """查询桌面无边框窗口状态（desktop/frameless/maximized/fullscreen）。"""
+    fn = _ui.get("window_state")
+    if callable(fn):
+        try:
+            return jsonify({"ok": True, **fn()})
+        except Exception:
+            pass
+    return jsonify({"ok": True, "desktop": bool(_ui.get("desktop")), "frameless": bool(_ui.get("frameless")), "maximized": False, "fullscreen": False})
+
+
+@app.post("/api/window/control")
+def api_window_control():
+    """桌面无边框窗口统一控制接口（minimize/maximize/fullscreen/close）。"""
+    if not _ui.get("desktop"):
+        return jsonify({"ok": True, "desktop": False})
+    body = request.get_json(force=True, silent=True) or {}
+    act = str(body.get("action") or "").lower()
+    val = body.get("value")
+    try:
+        if act == "minimize":
+            fn = _ui.get("minimize")
+            if callable(fn):
+                fn()
+        elif act == "maximize":
+            fn = _ui.get("set_maximized")
+            if callable(fn):
+                target = None if (val is None or val == "toggle") else bool(val)
+                fn(target)
+        elif act == "fullscreen":
+            fn = _ui.get("set_fullscreen")
+            if callable(fn):
+                target = None if (val is None or val == "toggle") else bool(val)
+                fn(target)
+        elif act == "close":
+            fn = _ui.get("close_window")
+            if callable(fn):
+                fn()
+        elif act == "drag":
+            fn = _ui.get("start_drag")
+            if callable(fn):
+                fn()
+        elif act == "resize":
+            fn = _ui.get("start_resize")
+            if callable(fn):
+                fn(str(val or ""))
+        st_fn = _ui.get("window_state")
+        st_d = st_fn() if callable(st_fn) else {"desktop": True}
+        return jsonify({"ok": True, **st_d})
+    except Exception as exc:
+        return jsonify({"ok": False, "desktop": True, "error": str(exc)}), 500
+
+
+@app.route("/api/window/fullscreen", methods=["GET", "POST"])
+def api_window_fullscreen():
+    """桌面原生窗口真全屏查询与切换（支持 F11 与 HTML5 视频全屏同步）。"""
+    desktop = bool(_ui.get("desktop"))
+    if request.method == "GET":
+        fn_is = _ui.get("is_fullscreen")
+        return jsonify({"ok": True, "desktop": desktop, "fullscreen": bool(fn_is()) if callable(fn_is) else False})
+    fn_set = _ui.get("set_fullscreen")
+    if not callable(fn_set):
+        return jsonify({"ok": True, "desktop": False, "fullscreen": False})
+    body = request.get_json(force=True, silent=True) or {}
+    val = body.get("fullscreen", "toggle")
+    target = None if (val == "toggle" or val is None) else bool(val)
+    try:
+        fs = bool(fn_set(target))
+        st_fn = _ui.get("window_state")
+        st_d = st_fn() if callable(st_fn) else {}
+        return jsonify({"ok": True, "desktop": True, "fullscreen": fs, "maximized": bool(st_d.get("maximized", False))})
+    except Exception as exc:
+        return jsonify({"ok": False, "desktop": True, "error": str(exc)}), 500
+
+
 @app.post("/api/pelvis/writeback/<int:video_id>")
 def pelvis_writeback(video_id):
     """将骨盆随动解算生成的 6 轴 Funscript 安全写回原视频目录（自动备份旧脚本）。"""
@@ -2378,6 +2458,312 @@ def funscript_rollback(video_id):
         "funscript_count": info["count"],
         "funscript_axes": info["axes"],
     })
+
+
+# ---------- 文件系统管理（虚拟目录树 + 直连真实文件与伴生资产操作） ----------
+@app.get("/api/fs/overview")
+def fs_overview():
+    cd = _current_cache_dir()
+    if not cd:
+        return jsonify({"ok": False, "error": "尚未设置缓存目录"}), 400
+    store = _store()
+    try:
+        data = fs_manager.build_overview(store, Path(cd))
+    finally:
+        store.close()
+    return jsonify(data)
+
+
+@app.get("/api/fs/item/<int:video_id>")
+def fs_item_detail(video_id):
+    cd = _current_cache_dir()
+    if not cd:
+        return jsonify({"ok": False, "error": "尚未设置缓存目录"}), 400
+    store = _store()
+    try:
+        data = fs_manager.inspect_video_assets(store, Path(cd), video_id)
+    finally:
+        store.close()
+    if data is None:
+        return jsonify({"ok": False, "error": "视频不存在"}), 404
+    return jsonify(data)
+
+
+@app.post("/api/fs/vfolder/create")
+def fs_vfolder_create():
+    body = request.get_json(force=True, silent=True) or {}
+    name = str(body.get("name") or "")
+    parent_id = body.get("parent_id")
+    if parent_id in ("", None):
+        parent_id = None
+    store = _store()
+    try:
+        folder = store.create_virtual_folder(name, parent_id=parent_id)
+        return jsonify({"ok": True, "folder": folder})
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    finally:
+        store.close()
+
+
+@app.post("/api/fs/vfolder/rename")
+def fs_vfolder_rename():
+    body = request.get_json(force=True, silent=True) or {}
+    fid = body.get("id")
+    name = str(body.get("name") or "")
+    if fid is None:
+        return jsonify({"ok": False, "error": "缺少目录 ID"}), 400
+    store = _store()
+    try:
+        store.rename_virtual_folder(int(fid), name)
+        return jsonify({"ok": True})
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    finally:
+        store.close()
+
+
+@app.post("/api/fs/vfolder/move")
+def fs_vfolder_move():
+    body = request.get_json(force=True, silent=True) or {}
+    fid = body.get("id")
+    new_parent = body.get("parent_id")
+    if new_parent in ("", None):
+        new_parent = None
+    if fid is None:
+        return jsonify({"ok": False, "error": "缺少目录 ID"}), 400
+    store = _store()
+    try:
+        store.move_virtual_folder(int(fid), new_parent)
+        return jsonify({"ok": True})
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    finally:
+        store.close()
+
+
+@app.post("/api/fs/vfolder/delete")
+def fs_vfolder_delete():
+    body = request.get_json(force=True, silent=True) or {}
+    fid = body.get("id")
+    if fid is None:
+        return jsonify({"ok": False, "error": "缺少目录 ID"}), 400
+    store = _store()
+    try:
+        deleted = store.delete_virtual_folder(int(fid))
+        return jsonify({"ok": True, "deleted": deleted})
+    finally:
+        store.close()
+
+
+@app.post("/api/fs/vfolder/assign")
+def fs_vfolder_assign():
+    body = request.get_json(force=True, silent=True) or {}
+    store = _store()
+    try:
+        if "video_id" in body and "folder_ids" in body:
+            vid = int(body["video_id"])
+            fids = [int(x) for x in (body.get("folder_ids") or [])]
+            store.set_video_virtual_folders(vid, fids)
+            return jsonify({"ok": True, "video_id": vid, "folder_ids": fids})
+        ids = [int(x) for x in (body.get("video_ids") or [])]
+        fid = body.get("folder_id")
+        replace = bool(body.get("replace", False))
+        if not ids or fid is None:
+            return jsonify({"ok": False, "error": "缺少视频或目标虚拟目录"}), 400
+        n = store.assign_videos_to_vfolder(ids, int(fid), replace=replace)
+        return jsonify({"ok": True, "count": n})
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    finally:
+        store.close()
+
+
+@app.post("/api/fs/vfolder/unassign")
+def fs_vfolder_unassign():
+    body = request.get_json(force=True, silent=True) or {}
+    ids = [int(x) for x in (body.get("video_ids") or [])]
+    fid = body.get("folder_id")
+    if fid in ("", None):
+        fid = None
+    if not ids:
+        return jsonify({"ok": False, "error": "未选择视频"}), 400
+    store = _store()
+    try:
+        n = store.remove_videos_from_vfolder(ids, int(fid) if fid is not None else None)
+        return jsonify({"ok": True, "count": n})
+    finally:
+        store.close()
+
+
+@app.post("/api/fs/disk/mkdir")
+def fs_disk_mkdir():
+    body = request.get_json(force=True, silent=True) or {}
+    parent = str(body.get("parent_dir") or "").strip()
+    name = str(body.get("name") or "").strip()
+    if not parent or not name:
+        return jsonify({"ok": False, "error": "缺少父目录或新文件夹名"}), 400
+    try:
+        created = fs_manager.create_real_subfolder(parent, name)
+        return jsonify({"ok": True, "path": created})
+    except (ValueError, FileNotFoundError, FileExistsError) as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except OSError as exc:
+        return jsonify({"ok": False, "error": f"创建目录失败：{exc}"}), 500
+
+
+@app.post("/api/fs/disk/reveal")
+def fs_disk_reveal():
+    body = request.get_json(force=True, silent=True) or {}
+    target = str(body.get("path") or "").strip()
+    if not target:
+        return jsonify({"ok": False, "error": "缺少目标路径"}), 400
+    try:
+        ok = fs_manager.reveal_in_explorer(target)
+        if not ok:
+            return jsonify({"ok": False, "error": f"路径不存在：{target}"}), 404
+        return jsonify({"ok": True})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"打开资源管理器失败：{exc}"}), 500
+
+
+@app.post("/api/fs/disk/rename")
+def fs_disk_rename():
+    body = request.get_json(force=True, silent=True) or {}
+    vid = body.get("video_id")
+    new_stem = str(body.get("new_stem") or "")
+    if vid is None:
+        return jsonify({"ok": False, "error": "缺少视频 ID"}), 400
+    store = _store()
+    try:
+        res = fs_manager.rename_video_and_companions(store, int(vid), new_stem)
+        _invalidate_video_cache([int(vid)])
+        return jsonify({"ok": True, **res})
+    except (ValueError, FileNotFoundError, FileExistsError) as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except OSError as exc:
+        return jsonify({"ok": False, "error": f"重命名失败（请确认视频未被占用）：{exc}"}), 500
+    finally:
+        store.close()
+
+
+@app.post("/api/fs/disk/move")
+def fs_disk_move():
+    body = request.get_json(force=True, silent=True) or {}
+    ids = [int(x) for x in (body.get("video_ids") or [])]
+    dest_dir = str(body.get("dest_dir") or "").strip()
+    if not ids or not dest_dir:
+        return jsonify({"ok": False, "error": "缺少视频或目标目录"}), 400
+    store = _store()
+    try:
+        res = fs_manager.move_videos_and_companions(store, ids, dest_dir)
+        _invalidate_video_cache(ids)
+        return jsonify({"ok": True, **res})
+    except (ValueError, FileNotFoundError) as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except OSError as exc:
+        return jsonify({"ok": False, "error": f"移动失败：{exc}"}), 500
+    finally:
+        store.close()
+
+
+@app.post("/api/fs/disk/delete")
+def fs_disk_delete():
+    cd = _current_cache_dir()
+    if not cd:
+        return jsonify({"ok": False, "error": "尚未设置缓存目录"}), 400
+    body = request.get_json(force=True, silent=True) or {}
+    ids = [int(x) for x in (body.get("video_ids") or [])]
+    mode = str(body.get("mode") or "library_only")
+    if mode not in {"library_only", "recycle"}:
+        return jsonify({"ok": False, "error": "无效的删除模式"}), 400
+    if not ids:
+        return jsonify({"ok": False, "error": "未选择视频"}), 400
+    store = _store()
+    try:
+        res = fs_manager.delete_videos_with_mode(store, Path(cd), ids, mode=mode)
+        _invalidate_video_cache(ids)
+        return jsonify({"ok": True, **res})
+    except OSError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+    finally:
+        store.close()
+
+
+@app.post("/api/fs/disk/relink")
+def fs_disk_relink():
+    body = request.get_json(force=True, silent=True) or {}
+    vid = body.get("video_id")
+    new_path = str(body.get("new_path") or "").strip()
+    if vid is None or not new_path:
+        return jsonify({"ok": False, "error": "缺少视频 ID 或新文件路径"}), 400
+    store = _store()
+    try:
+        res = fs_manager.relink_missing_video(store, int(vid), new_path)
+        _invalidate_video_cache([int(vid)])
+        return jsonify({"ok": True, **res})
+    except (ValueError, FileNotFoundError) as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    finally:
+        store.close()
+
+
+@app.post("/api/fs/script/delete")
+def fs_script_delete():
+    body = request.get_json(force=True, silent=True) or {}
+    vid = body.get("video_id")
+    sp = str(body.get("script_path") or "").strip()
+    if vid is None or not sp:
+        return jsonify({"ok": False, "error": "缺少视频 ID 或脚本路径"}), 400
+    store = _store()
+    try:
+        res = fs_manager.delete_companion_script(store, int(vid), sp)
+        return jsonify({"ok": True, **res})
+    except (ValueError, FileNotFoundError) as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except OSError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+    finally:
+        store.close()
+
+
+@app.post("/api/fs/script/import")
+def fs_script_import():
+    body = request.get_json(force=True, silent=True) or {}
+    vid = body.get("video_id")
+    paths = [str(x) for x in (body.get("paths") or []) if str(x).strip()]
+    if vid is None or not paths:
+        return jsonify({"ok": False, "error": "缺少视频 ID 或脚本路径"}), 400
+    store = _store()
+    try:
+        res = fs_manager.import_companion_scripts(store, int(vid), paths)
+        return jsonify({"ok": True, **res})
+    except (ValueError, FileNotFoundError) as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except OSError as exc:
+        return jsonify({"ok": False, "error": f"导入脚本失败：{exc}"}), 500
+    finally:
+        store.close()
+
+
+@app.post("/api/fs/cache/clean")
+def fs_cache_clean():
+    cd = _current_cache_dir()
+    if not cd:
+        return jsonify({"ok": False, "error": "尚未设置缓存目录"}), 400
+    body = request.get_json(force=True, silent=True) or {}
+    ids = [int(x) for x in (body.get("video_ids") or [])]
+    scopes = [str(x) for x in (body.get("scopes") or [])]
+    if not ids or not scopes:
+        return jsonify({"ok": False, "error": "请选择要清理的视频与缓存类型"}), 400
+    store = _store()
+    try:
+        meta_map = store.get_meta_by_ids(ids)
+        rows = [meta_map[i] for i in ids if i in meta_map]
+    finally:
+        store.close()
+    res = fs_manager.clean_video_caches(Path(cd), rows, scopes)
+    return jsonify({"ok": True, **res})
 
 
 @app.get("/api/mode")
@@ -2689,12 +3075,56 @@ INDEX_HTML = r"""<!doctype html>
 <meta charset="utf-8">
 <title>DanceCluster · 舞蹈视频自动分组</title>
 <style>
-  :root { --bg:#0e1116; --panel:#161a22; --line:#262c38; --text:#e8ebf1; --dim:#8a93a6;
-          --accent:#5b8cff; --warn:#ffb454; --bad:#ff6b6b; --ok:#4bd08a; }
-  * { box-sizing: border-box; }
-  html,body { margin:0; height:100%; }
+  :root { color-scheme: dark; --bg:#0e1116; --panel:#161a22; --line:#262c38; --text:#e8ebf1; --dim:#8a93a6;
+          --accent:#5b8cff; --warn:#ffb454; --bad:#ff6b6b; --ok:#4bd08a; --tb-h:0px; }
+  body.is-frameless:not(.win-fullscreen) { --tb-h:34px; }
+  * { box-sizing: border-box; scrollbar-width: auto; scrollbar-color: rgba(138,147,166,.36) transparent; }
+  *::-webkit-scrollbar { width: 13px; height: 13px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb { background: rgba(138,147,166,.32); border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
+  *::-webkit-scrollbar-thumb:hover { background: rgba(156,184,255,.58); border: 2px solid transparent; background-clip: padding-box; }
+  *::-webkit-scrollbar-thumb:active { background: rgba(91,140,255,.85); border: 2px solid transparent; background-clip: padding-box; }
+  *::-webkit-scrollbar-corner { background: transparent; }
+  html,body { margin:0; height:100%; overflow:hidden; }
   body { background:var(--bg); color:var(--text); font:14px/1.55 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
-  .app { display:flex; height:100vh; }
+  .app { display:flex; height:calc(100vh - var(--tb-h)); margin-top:var(--tb-h); }
+
+  /* 自定义暗黑无边框标题栏（仅桌面无边框模式显示，真全屏自动隐藏） */
+  #win-titlebar { position:fixed; top:0; left:0; right:0; height:34px; z-index:9500; display:none; align-items:center;
+                  background:#0b0e14; border-bottom:1px solid var(--line); user-select:none; -webkit-user-select:none; }
+  body.is-frameless:not(.win-fullscreen) #win-titlebar { display:flex; }
+  .wtb-drag { flex:1; height:100%; display:flex; align-items:center; gap:8px; padding-left:12px; min-width:0; cursor:default; }
+  .wtb-dot { width:9px; height:9px; border-radius:50%; background:radial-gradient(circle at 35% 35%, #9cb8ff, #5b8cff); box-shadow:0 0 8px rgba(91,140,255,.55); flex-shrink:0; }
+  .wtb-title { font-size:12px; font-weight:600; color:#dce3f0; letter-spacing:.02em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .wtb-sub { font-size:11px; color:var(--dim); white-space:nowrap; }
+  .wtb-controls { display:flex; align-items:stretch; height:100%; flex-shrink:0; }
+  .wtb-btn { width:44px; height:34px; border:0; background:transparent; color:#9aa5ba; display:flex; align-items:center; justify-content:center; cursor:pointer; padding:0; border-radius:0; transition:background .12s, color .12s; }
+  .wtb-btn:hover { background:rgba(255,255,255,.08); color:#fff; }
+  .wtb-btn.fs:hover { background:rgba(91,140,255,.22); color:#b8d0ff; }
+  .wtb-btn.close:hover { background:#e81123; color:#fff; }
+  .wtb-btn svg { width:13px; height:13px; stroke:currentColor; fill:none; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; pointer-events:none; }
+
+  /* 真全屏顶部悬停退出浮条（纯鼠标也能一键退出真全屏） */
+  #win-fs-hover { position:fixed; top:0; left:0; right:0; height:8px; z-index:9800; display:none; justify-content:center; pointer-events:auto; }
+  body.win-fullscreen #win-fs-hover { display:flex; }
+  #win-fs-hover:hover { height:46px; }
+  .win-fs-pill { margin-top:-42px; height:32px; padding:0 14px; border-radius:0 0 10px 10px; background:rgba(11,14,20,.92); border:1px solid rgba(91,140,255,.45); border-top:0; color:#dce6ff; font-size:12px; display:flex; align-items:center; gap:10px; box-shadow:0 8px 24px rgba(0,0,0,.6); transition:margin-top .16s ease; }
+  #win-fs-hover:hover .win-fs-pill { margin-top:0; }
+  .win-fs-pill button { padding:3px 10px; font-size:12px; border-radius:6px; background:#232c3d; color:#fff; border:1px solid #394660; cursor:pointer; }
+  .win-fs-pill button:hover { background:var(--accent); border-color:var(--accent); }
+
+  /* 无边框四边/四角拖拽缩放热区（最大化与真全屏时自动隐藏） */
+  #win-resize-handles { display:none; }
+  body.is-frameless:not(.win-fullscreen):not(.win-maximized) #win-resize-handles { display:block; }
+  .w-rsz { position:fixed; z-index:9600; background:transparent; }
+  .w-rsz-t { top:0; left:10px; right:10px; height:4px; cursor:ns-resize; }
+  .w-rsz-b { bottom:0; left:10px; right:10px; height:5px; cursor:ns-resize; }
+  .w-rsz-l { left:0; top:10px; bottom:10px; width:5px; cursor:ew-resize; }
+  .w-rsz-r { right:0; top:10px; bottom:10px; width:5px; cursor:ew-resize; }
+  .w-rsz-tl { top:0; left:0; width:10px; height:10px; cursor:nwse-resize; }
+  .w-rsz-tr { top:0; right:0; width:10px; height:10px; cursor:nesw-resize; }
+  .w-rsz-bl { bottom:0; left:0; width:10px; height:10px; cursor:nesw-resize; }
+  .w-rsz-br { bottom:0; right:0; width:12px; height:12px; cursor:nwse-resize; }
   aside { width:220px; background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; flex-shrink:0; }
   .brand { padding:20px 18px 14px; font-size:16px; font-weight:600; }
   .brand small { display:block; color:var(--dim); font-weight:400; font-size:12px; margin-top:3px; }
@@ -2710,10 +3140,20 @@ INDEX_HTML = r"""<!doctype html>
   main { flex:1; overflow:auto; padding:24px 26px; }
   .view { display:none; }
   .view.active { display:block; }
-  /* 脚本编辑器：固定覆盖层铺满（避开 main 高度/滚动带来的错位） */
-  #view-funscript.active { display:flex; flex-direction:column; position:fixed; top:0; left:220px; right:0; bottom:0; z-index:40; padding:12px 16px; background:var(--bg); }
-  #view-funscript .fs-bar { display:flex; align-items:center; gap:10px; margin-bottom:8px; flex-wrap:wrap; flex:0 0 auto; }
-  #view-funscript .fs-frame { flex:1 1 auto; min-height:0; width:100%; border:0; border-radius:8px; background:#07080a; display:block; }
+  /* 脚本编辑器：固定覆盖层铺满（单行合并顶栏 + iframe 贴齐右侧/底部边缘无黑边） */
+  #view-funscript.active { display:flex; flex-direction:column; position:fixed; top:var(--tb-h); left:220px; right:0; bottom:0; z-index:40; padding:0; background:var(--bg); }
+  #view-funscript .fs-bar { display:flex; align-items:center; gap:8px; padding:8px 14px; margin-bottom:0; border-bottom:1px solid var(--line); flex-wrap:wrap; flex:0 0 auto; background:var(--bg); }
+  #view-funscript .fs-drop { display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border:1px dashed var(--line); border-radius:7px; background:#0c0f15; cursor:pointer; font-size:12px; max-width:250px; min-width:0; transition:border-color .15s, background .15s; user-select:none; }
+  #view-funscript .fs-drop:hover, #view-funscript .fs-drop.dragover { border-color:var(--accent); background:rgba(91,140,255,.12); }
+  #view-funscript .fs-drop-t { font-weight:600; color:var(--text); white-space:nowrap; flex-shrink:0; }
+  #view-funscript .fs-drop-sub { color:var(--dim); font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:150px; }
+  #view-funscript .fs-osr-pill { display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:999px; border:1px solid var(--line); background:#141821; font-size:12px; color:var(--dim); cursor:pointer; user-select:none; }
+  #view-funscript .fs-osr-pill.connected { border-color:rgba(16,185,129,.55); color:#6ee7b7; background:rgba(16,185,129,.1); }
+  #view-funscript .fs-osr-pill.active { border-color:#10b981; background:rgba(16,185,129,.22); color:#a7f3d0; }
+  #view-funscript .fs-osr-dot { width:7px; height:7px; border-radius:50%; background:#64748b; }
+  #view-funscript .fs-osr-pill.connected .fs-osr-dot { background:#10b981; box-shadow:0 0 6px #10b981; }
+  #view-funscript .fs-osr-pill input { margin:0; width:13px; height:13px; accent-color:#10b981; cursor:pointer; }
+  #view-funscript .fs-frame { flex:1 1 auto; min-height:0; width:100%; border:0; border-radius:0; background:var(--bg); display:block; }
   h2 { font-size:18px; margin:0 0 4px; }
   .sub { color:var(--dim); margin:0 0 18px; font-size:13px; }
   .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px 18px; margin-bottom:16px; }
@@ -2784,7 +3224,7 @@ INDEX_HTML = r"""<!doctype html>
   .settings-box { max-width:560px; margin:30px auto 0; }
   .path-box { flex:1; background:#0c0f15; border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:13px; color:var(--dim); word-break:break-all; min-height:38px; }
   .path-box.set { color:var(--text); border-color:#33405a; }
-  .modal { position:fixed; inset:0; background:rgba(0,0,0,.62); display:flex; align-items:center; justify-content:center; z-index:100; }
+  .modal { position:fixed; top:var(--tb-h); left:0; right:0; bottom:0; background:rgba(0,0,0,.62); display:flex; align-items:center; justify-content:center; z-index:100; }
   .modal-box { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:18px; width:min(760px, 94vw); max-height:90vh; overflow:auto; }
   .modal-head { display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px; }
   .modal-head-right { display:flex; align-items:center; gap:8px; flex-shrink:0; }
@@ -2856,16 +3296,8 @@ INDEX_HTML = r"""<!doctype html>
   #play-modal { z-index: 130; }
   .thumb-wrap { position:relative; }
   .thumb-wrap .thumb-media { width:100%; aspect-ratio:16/9; object-fit:cover; display:block; background:#0a0d12; border-radius:6px; }
-  .hover-btns { position:absolute; left:0; right:0; bottom:0; display:flex; gap:4px; padding:6px; background:linear-gradient(transparent, rgba(0,0,0,.75)); opacity:0; transition:opacity .15s; }
-  .thumb-wrap:hover .hover-btns, .group-preview:hover .hover-btns { opacity:1; }
-  .hover-btns button { padding:3px 9px; font-size:11px; border-radius:6px; background:rgba(30,36,48,.92); color:#fff; border:1px solid rgba(255,255,255,.16); cursor:pointer; line-height:1.4; }
-  .hover-btns button:hover { background:var(--accent); border-color:var(--accent); }
   .skel-stage { position:relative; background:#000; border-radius:8px; overflow:hidden; margin:0 auto; }
-  .test-grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
-  @media (max-width:900px) { .test-grid { grid-template-columns:1fr; } }
-  .skel3d-stage { position:relative; height:420px; background:#0a0d12; border-radius:8px; overflow:hidden; cursor:grab; }
-  .skel3d-stage:active { cursor:grabbing; }
-  .skel3d-stage canvas { width:100%; height:100%; display:block; }
+  /* 测试页已移除 */
   .skel-ctrl { display:flex; align-items:center; gap:8px; padding:6px 2px; }
   .skel-stage video { width:100%; height:100%; object-fit:contain; display:block; max-height:none; }
   .skel-stage canvas { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:1; }
@@ -2964,7 +3396,7 @@ INDEX_HTML = r"""<!doctype html>
   .osr-sync-lbl.on { color:var(--ok); border-color:rgba(75,208,138,.45); }
 
   /* 独立播放页 */
-  #view-player.active { display:flex; flex-direction:column; position:fixed; top:0; left:220px; right:0; bottom:0; z-index:35; padding:12px 16px; background:var(--bg); gap:10px; }
+  #view-player.active { display:flex; flex-direction:column; position:fixed; top:var(--tb-h); left:220px; right:0; bottom:0; z-index:35; padding:12px 16px; background:var(--bg); gap:10px; }
   .player-layout { flex:1 1 auto; min-height:0; position:relative; overflow:hidden; }
   .player-main { height:100%; margin-right:364px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:8px; }
   .player-layout.drawer-collapsed .player-main { margin-right:28px; }
@@ -3031,19 +3463,144 @@ INDEX_HTML = r"""<!doctype html>
   .pelvis-prog.on { display:flex; }
   .pelvis-prog-bar { flex:1; height:6px; border-radius:999px; background:#1c2536; overflow:hidden; }
   .pelvis-prog-fill { height:100%; width:0%; background:linear-gradient(90deg, #38bdf8, #4bd08a); transition:width .2s; }
+
+  /* 独立菜单：文件管理系统（三栏：虚拟/真实目录树 + 文件工作区 + 资产检查器） */
+  #view-files.active { display:flex; flex-direction:column; position:fixed; top:var(--tb-h); left:220px; right:0; bottom:0; z-index:36; background:var(--bg); overflow:hidden; }
+  .fm-topbar { flex:0 0 auto; display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 14px; border-bottom:1px solid var(--line); background:var(--panel); }
+  .fm-crumb { font-weight:700; font-size:13px; color:#f1f5f9; white-space:nowrap; max-width:340px; overflow:hidden; text-overflow:ellipsis; }
+  .fm-stats { display:inline-flex; gap:6px; align-items:center; flex-wrap:wrap; }
+  .fm-stat-pill { font-size:11px; padding:2px 8px; border-radius:999px; background:#0c0f15; border:1px solid var(--line); color:var(--dim); font-variant-numeric:tabular-nums; }
+  .fm-stat-pill.warn { color:#fbbf24; border-color:rgba(245,158,11,.45); background:rgba(245,158,11,.10); }
+  .fm-stat-pill.bad { color:#f87171; border-color:rgba(239,68,68,.45); background:rgba(239,68,68,.12); }
+  .fm-topbar input[type=text], .fm-topbar select { background:#0c0f15; color:var(--text); border:1px solid var(--line); border-radius:7px; padding:5px 9px; font-size:12px; }
+  .fm-body { flex:1 1 auto; min-height:0; display:flex; overflow:hidden; }
+
+  /* 左栏：目录树 */
+  .fm-tree { width:256px; flex:0 0 256px; border-right:1px solid var(--line); background:#0d1018; overflow-y:auto; padding:10px 8px 18px; display:flex; flex-direction:column; gap:12px; }
+  .fm-sec-head { display:flex; align-items:center; justify-content:space-between; padding:0 6px 4px; font-size:11px; font-weight:700; color:var(--dim); letter-spacing:.04em; text-transform:uppercase; }
+  .fm-sec-head button { padding:2px 6px; font-size:11px; border-radius:5px; }
+  .fm-tree-list { display:flex; flex-direction:column; gap:2px; }
+  .fm-node { display:flex; align-items:center; gap:6px; padding:6px 8px; border-radius:7px; cursor:pointer; font-size:12px; color:#cbd5e1; border:1px solid transparent; user-select:none; position:relative; }
+  .fm-node:hover { background:#151b28; color:#fff; }
+  .fm-node.active { background:rgba(91,140,255,.18); border-color:rgba(91,140,255,.5); color:#fff; font-weight:600; }
+  .fm-node.drag-over { background:rgba(75,208,138,.22); border-color:#4bd08a; color:#fff; }
+  .fm-node-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .fm-node-cnt { font-size:11px; color:var(--dim); font-variant-numeric:tabular-nums; flex-shrink:0; }
+  .fm-node-acts { display:none; gap:2px; flex-shrink:0; }
+  .fm-node:hover .fm-node-acts { display:inline-flex; }
+  .fm-node:hover .fm-node-cnt { display:none; }
+  .fm-ico-btn { background:#1b2232; border:1px solid var(--line); color:#cbd5e1; padding:1px 5px; border-radius:4px; font-size:11px; line-height:1.3; cursor:pointer; }
+  .fm-ico-btn:hover { background:var(--accent); color:#fff; border-color:var(--accent); }
+  .fm-ico-btn.bad:hover { background:#e55353; border-color:#e55353; }
+
+  /* 中栏：文件工作区 */
+  .fm-center { flex:1 1 auto; min-width:0; display:flex; flex-direction:column; overflow:hidden; background:var(--bg); }
+  .fm-batch { display:none; align-items:center; gap:7px; flex-wrap:wrap; padding:7px 14px; background:rgba(91,140,255,.12); border-bottom:1px solid rgba(91,140,255,.35); font-size:12px; flex:0 0 auto; }
+  .fm-batch.show { display:flex; }
+  .fm-list-wrap { flex:1 1 auto; min-height:0; overflow-y:auto; padding:10px 12px 24px; }
+  .fm-table { width:100%; border-collapse:separate; border-spacing:0 4px; }
+  .fm-table th { text-align:left; font-size:11px; font-weight:600; color:var(--dim); padding:4px 8px; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); z-index:2; }
+  .fm-row { background:var(--panel); cursor:pointer; transition:background .12s; }
+  .fm-row td { padding:6px 8px; font-size:12px; vertical-align:middle; border-top:1px solid transparent; border-bottom:1px solid transparent; }
+  .fm-row td:first-child { border-left:1px solid transparent; border-radius:7px 0 0 7px; }
+  .fm-row td:last-child { border-right:1px solid transparent; border-radius:0 7px 7px 0; }
+  .fm-row:hover { background:#171d2a; }
+  .fm-row.selected td { background:rgba(91,140,255,.14); border-top-color:rgba(91,140,255,.45); border-bottom-color:rgba(91,140,255,.45); }
+  .fm-row.selected td:first-child { border-left-color:rgba(91,140,255,.45); }
+  .fm-row.selected td:last-child { border-right-color:rgba(91,140,255,.45); }
+  .fm-row.missing td { opacity:.78; }
+  .fm-thumb { width:56px; height:32px; border-radius:5px; object-fit:cover; background:#090c11; display:block; }
+  .fm-fname { font-weight:600; color:#f1f5f9; max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .fm-fdir { font-size:11px; color:var(--dim); max-width:280px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:2px; }
+  .fm-tags { display:inline-flex; gap:4px; flex-wrap:wrap; margin-top:3px; }
+  .fm-tag { font-size:10px; padding:1px 5px; border-radius:4px; background:#1c2434; color:#93c5fd; border:1px solid rgba(91,140,255,.32); }
+  .fm-tag.ax { background:rgba(75,208,138,.12); color:#6ee7b7; border-color:rgba(75,208,138,.35); font-family:ui-monospace,Consolas,monospace; }
+  .fm-tag.miss { background:rgba(239,68,68,.18); color:#fca5a5; border-color:rgba(239,68,68,.45); }
+  .fm-tag.cache { background:rgba(245,158,11,.12); color:#fcd34d; border-color:rgba(245,158,11,.35); }
+  .fm-quick { display:inline-flex; gap:4px; white-space:nowrap; }
+  .fm-quick button { padding:3px 6px; font-size:11px; border-radius:5px; }
+
+  .fm-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(210px, 1fr)); gap:10px; }
+  .fm-card { background:var(--panel); border:1px solid var(--line); border-radius:9px; overflow:hidden; cursor:pointer; display:flex; flex-direction:column; transition:border-color .15s, background .15s; }
+  .fm-card:hover { border-color:#3a4660; background:#171d2a; }
+  .fm-card.selected { border-color:var(--accent); box-shadow:0 0 0 1px rgba(91,140,255,.4); }
+  .fm-card-img { position:relative; aspect-ratio:16/9; background:#090c11; overflow:hidden; }
+  .fm-card-img img { width:100%; height:100%; object-fit:cover; display:block; }
+  .fm-card-chk { position:absolute; top:6px; left:6px; z-index:2; width:15px; height:15px; }
+  .fm-card-body { padding:8px 9px; display:flex; flex-direction:column; gap:5px; }
+
+  /* 右栏：单文件资产检查器 */
+  .fm-inspector { width:344px; flex:0 0 344px; border-left:1px solid var(--line); background:#0f131c; overflow-y:auto; padding:12px 13px 22px; display:flex; flex-direction:column; gap:12px; }
+  .fm-inspector.collapsed { display:none; }
+  @media (max-width: 1220px) {
+    .fm-tree { width:215px; flex:0 0 215px; }
+    .fm-inspector { width:290px; flex:0 0 290px; }
+  }
+  .fm-prompt-box { width:min(440px, 92vw); background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px 18px; display:flex; flex-direction:column; gap:10px; box-shadow:0 20px 52px rgba(0,0,0,.65); }
+  .fm-prompt-box input[type=text] { width:100%; background:#0c0f15; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:13px; }
+  .fm-prompt-box input[type=text]:focus { outline:1px solid var(--accent); border-color:var(--accent); }
+  .fm-insp-empty { color:var(--dim); font-size:12px; text-align:center; padding:48px 16px; line-height:1.7; }
+  .fm-insp-sec { background:#131824; border:1px solid var(--line); border-radius:9px; padding:10px 11px; display:flex; flex-direction:column; gap:8px; }
+  .fm-insp-title { display:flex; align-items:center; justify-content:space-between; font-size:12px; font-weight:700; color:#e2e8f0; }
+  .fm-insp-kv { display:grid; grid-template-columns:68px 1fr; gap:4px 8px; font-size:11px; color:var(--dim); }
+  .fm-insp-kv b { color:var(--text); font-weight:500; word-break:break-all; }
+  .fm-insp-list { display:flex; flex-direction:column; gap:5px; }
+  .fm-asset-row { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:5px 7px; border-radius:6px; background:#0c0f15; border:1px solid #1c2230; font-size:11px; }
+  .fm-asset-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#e2e8f0; }
+  .fm-asset-sz { color:var(--dim); font-variant-numeric:tabular-nums; flex-shrink:0; }
+  .fm-vf-checks { display:flex; flex-wrap:wrap; gap:6px; }
+  .fm-vf-chip { display:inline-flex; align-items:center; gap:4px; padding:3px 8px; border-radius:999px; font-size:11px; background:#0c0f15; border:1px solid var(--line); color:var(--dim); cursor:pointer; user-select:none; }
+  .fm-vf-chip.on { background:rgba(91,140,255,.2); border-color:var(--accent); color:#dbeafe; }
 </style>
 </head>
 <body>
+<div id="win-titlebar">
+  <div class="wtb-drag" id="wtb-drag">
+    <span class="wtb-dot"></span>
+    <span class="wtb-title">DanceCluster</span>
+    <span class="wtb-sub">· 舞蹈视频自动分组 &amp; 6轴骨盆随动</span>
+  </div>
+  <div class="wtb-controls">
+    <button type="button" class="wtb-btn fs" id="wtb-fs" title="真全屏 (F11)">
+      <svg viewBox="0 0 16 16"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg>
+    </button>
+    <button type="button" class="wtb-btn" id="wtb-min" title="最小化">
+      <svg viewBox="0 0 16 16"><path d="M3 8.5h10"/></svg>
+    </button>
+    <button type="button" class="wtb-btn" id="wtb-max" title="最大化 / 还原">
+      <svg id="wtb-max-ico" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="1"/></svg>
+    </button>
+    <button type="button" class="wtb-btn close" id="wtb-close" title="最小化到托盘 / 关闭">
+      <svg viewBox="0 0 16 16"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg>
+    </button>
+  </div>
+</div>
+<div id="win-fs-hover">
+  <div class="win-fs-pill">
+    <span>真全屏模式（按 F11 或 Esc 退出）</span>
+    <button type="button" id="wtb-exit-fs">✕ 退出全屏</button>
+  </div>
+</div>
+<div id="win-resize-handles">
+  <div class="w-rsz w-rsz-t" data-edge="t"></div>
+  <div class="w-rsz w-rsz-b" data-edge="b"></div>
+  <div class="w-rsz w-rsz-l" data-edge="l"></div>
+  <div class="w-rsz w-rsz-r" data-edge="r"></div>
+  <div class="w-rsz w-rsz-tl" data-edge="tl"></div>
+  <div class="w-rsz w-rsz-tr" data-edge="tr"></div>
+  <div class="w-rsz w-rsz-bl" data-edge="bl"></div>
+  <div class="w-rsz w-rsz-br" data-edge="br"></div>
+</div>
 <div class="app">
   <aside>
     <div class="brand">DanceCluster<small>舞蹈视频自动分组</small></div>
     <nav>
       <button class="nav active" data-view="library"><span class="n">▤</span>原文件</button>
+      <button class="nav" data-view="files"><span class="n">📁</span>文件管理</button>
       <button class="nav" data-view="player"><span class="n">▶</span>播放</button>
       <button class="nav" data-view="music"><span class="n">♪</span>音频分组</button>
-      <button class="nav" data-view="dance"><span class="n">✣</span>动作分组</button>
+      <button class="nav" data-view="dance" id="nav-dance" style="display:none"><span class="n">✣</span>动作分组</button>
       <button class="nav" data-view="tasks"><span class="n">📋</span>任务<span class="nav-badge hidden" id="tasks-nav-badge"></span></button>
-      <button class="nav" data-view="test"><span class="n">🧪</span>测试</button>
       <button class="nav" data-view="funscript"><span class="n">✎</span>脚本编辑器</button>
       <button class="nav" data-view="pelvis"><span class="n">🦴</span>骨盆随动</button>
       <button class="nav" data-view="osr"><span class="n">🔌</span>OSR 设备<span class="osr-dot" id="osr-nav-dot"></span></button>
@@ -3053,7 +3610,10 @@ INDEX_HTML = r"""<!doctype html>
         <span class="osr-mini-txt" id="osr-mini-txt" title="点击进入 OSR 设备控制">OSR：未连接</span>
         <button id="osr-mini-estop" class="btn-danger small" style="display:none;padding:2px 7px;font-size:11px">急停</button>
       </div>
-      <div style="padding:0 10px 8px"><button id="anim-btn" class="ghost small" style="width:100%">缩略图：动图</button></div>
+      <div style="padding:0 10px 8px;display:flex;gap:6px">
+        <button id="anim-btn" class="ghost small" style="flex:1">缩略图：动图</button>
+        <button id="btn-fullscreen" class="ghost small" title="切换窗口真全屏 (F11 / Esc退出)" style="white-space:nowrap">⛶ 全屏</button>
+      </div>
       <button id="btn-settings">⚙ 设置</button>
     </div>
   </aside>
@@ -3076,6 +3636,13 @@ INDEX_HTML = r"""<!doctype html>
           <select id="pose-model" style="flex:1"></select>
         </div>
         <p class="muted">模型决定骨架精度与速度：Heavy 最准但慢、Full 均衡、Lite 最快但精度低。切换只影响之后新提取的视频，已完成的不会重新提取。</p>
+        <div class="row" style="margin-top:16px; padding-top:14px; border-top:1px solid var(--line); justify-content:space-between; flex-wrap:wrap;">
+          <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer; font-size:13px; color:var(--text);">
+            <input type="checkbox" id="opt-show-dance-nav" />
+            <span>显示「动作分组」菜单</span>
+          </label>
+          <span class="muted" style="font-size:12px">默认隐藏；开启后左侧导航栏显示「动作分组」入口</span>
+        </div>
         <div class="row" style="margin-top:18px; padding-top:14px; border-top:1px solid var(--line)">
           <button id="btn-clear" class="ghost" style="color:var(--bad)">清除全部数据（重新开始）</button>
         </div>
@@ -3193,93 +3760,31 @@ INDEX_HTML = r"""<!doctype html>
       <div id="tasks-list"></div>
     </div>
 
-    <!-- 测试 -->
-        <div class="view" id="view-test">
-      <h2>测试</h2>
-      <p class="sub">视频骨架 + OSR6 运动同步对比，下方为脚本信号。</p>
-      <div class="panel">
-        <div class="row">
-          <select id="test-video" style="background:#1c222d;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 8px;max-width:320px"></select>
-          <button id="test-load" class="ghost small">加载</button>
-          <button id="test-play" class="ghost small">▶ 播放</button>
-          <input type="range" id="test-seek" min="0" max="100" value="0" style="flex:1;min-width:120px">
-          <span id="test-time" class="muted" style="width:48px">0.0s</span>
-          <label class="osr-sync-lbl" title="将测试页实时 6 轴信号同步输出到已连接的 OSR 真机"><input type="checkbox" id="test-osr-sync"> 输出到 OSR</label>
-          <label class="muted" style="white-space:nowrap"><input type="checkbox" id="test-3d-auto" checked> 3D自动旋转</label>
-        </div>
-      </div>
-      <div class="test-grid">
-        <div class="panel">
-          <b>视频骨架（2D 叠加）</b>
-          <div class="skel-stage" id="t2d-stage"><video id="t2d-video" playsinline preload="auto"></video><canvas id="t2d-canvas"></canvas></div>
-        </div>
-        <div class="panel">
-          <b>OSR6 运动（真实模型）</b>
-          <div id="osr6-emu" style="width:100%;height:340px;background:#0a0d12;border-radius:8px;overflow:hidden;margin-top:8px"></div>
-          <p class="muted" id="osr6-emu-hint" style="margin-top:6px">真实 3D 模型（MIT 许可 · ayvajs）· 拖动旋转</p>
-        </div>
-      </div>
-      <div class="panel">
-        <b>手动控制</b>
-        <label class="muted" style="display:inline-block;margin-bottom:6px"><input type="checkbox" id="manual-mode"> 手动模式（忽略信号，直接控制杯子）</label>
-        <div id="manual-sliders" style="display:none">
-          <div class="row" style="gap:8px;flex-wrap:wrap">
-            <label class="muted">L0 <input type="range" id="m-l0" min="0" max="100" value="50" style="width:110px;vertical-align:middle"> <span id="m-l0-v">50</span></label>
-            <label class="muted">L1 <input type="range" id="m-l1" min="0" max="100" value="50" style="width:110px;vertical-align:middle"> <span id="m-l1-v">50</span></label>
-            <label class="muted">L2 <input type="range" id="m-l2" min="0" max="100" value="50" style="width:110px;vertical-align:middle"> <span id="m-l2-v">50</span></label>
-            <label class="muted">R0 <input type="range" id="m-r0" min="0" max="100" value="50" style="width:110px;vertical-align:middle"> <span id="m-r0-v">50</span></label>
-            <label class="muted">R1 <input type="range" id="m-r1" min="0" max="100" value="50" style="width:110px;vertical-align:middle"> <span id="m-r1-v">50</span></label>
-            <label class="muted">R2 <input type="range" id="m-r2" min="0" max="100" value="50" style="width:110px;vertical-align:middle"> <span id="m-r2-v">50</span></label>
-          </div>
-        </div>
-      </div>
-      <div class="panel">
-        <b>脚本信息</b>
-        <p class="muted">六轴映射（以髋骨为准）：L0=上下 · L1=左右 · L2=前后 · R0=骨盆扭转 · R1=骨盆俯仰 · R2=骨盆侧倾（已做断点插值 + 平滑）</p>
-        <div class="row" style="margin:6px 0 10px">
-          <label class="muted">主行程幅度 <input type="range" id="sig-gain" min="30" max="200" value="100" style="width:110px;vertical-align:middle"></label>
-        </div>
-        <div class="row" style="margin:4px 0 8px;flex-wrap:wrap">
-          <span class="muted">平移信号源：</span>
-          <label class="muted"><input type="radio" name="src-mode" id="src-skel" checked> 骨架</label>
-          <label class="muted"><input type="radio" name="src-mode" id="src-flow"> 光流(AI分割+Farneback)</label>
-        </div>
-        <div class="row" style="margin:4px 0 8px;flex-wrap:wrap">
-          <span class="muted">启用：</span>
-          <label class="muted">L0<input type="checkbox" id="en-l0" checked></label>
-          <label class="muted">L1<input type="checkbox" id="en-l1" checked></label>
-          <label class="muted">L2<input type="checkbox" id="en-l2" checked></label>
-          <label class="muted">R0<input type="checkbox" id="en-r0" checked></label>
-          <label class="muted">R1<input type="checkbox" id="en-r1" checked></label>
-          <label class="muted">R2<input type="checkbox" id="en-r2" checked></label>
-        </div>
-        <div class="row" style="margin:4px 0 8px;flex-wrap:wrap">
-          <span class="muted">反向：</span>
-          <label class="muted">L0<input type="checkbox" id="inv-l0" checked></label>
-          <label class="muted">L1<input type="checkbox" id="inv-l1"></label>
-          <label class="muted">L2<input type="checkbox" id="inv-l2"></label>
-          <label class="muted">R0<input type="checkbox" id="inv-r0"></label>
-          <label class="muted">R1<input type="checkbox" id="inv-r1"></label>
-          <label class="muted">R2<input type="checkbox" id="inv-r2"></label>
-        </div>
-        <canvas id="test-curve" height="150" style="width:100%;background:#0a0d12;border-radius:8px;display:block"></canvas>
-      </div>
-      <div class="panel">
-        <b>3D 骨架（调试，可拖动旋转）</b>
-        <div class="skel3d-stage"><canvas id="t3d-canvas"></canvas></div>
-      </div>
-    </div>
-
     <div class="view fs-view" id="view-funscript">
       <div class="fs-bar">
         <button class="ghost small" id="funscript-tool-back" style="display:none">← 返回</button>
         <b>脚本编辑器</b>
-        <span class="muted" id="funscript-tool-hint">可手动加载脚本，或从视频详情页点「脚本编辑器」自动加载</span>
+        <div id="fs-bar-script-drop" class="fs-drop" title="点击选择或拖拽 .funscript / .json（支持含 axes 多轴或多选）">
+          <span class="fs-drop-t">📄 脚本</span>
+          <span id="fs-bar-script-info" class="fs-drop-sub">点击/拖拽 .funscript</span>
+        </div>
+        <div id="fs-bar-media-drop" class="fs-drop" title="点击选择或拖拽本地视频 / 音频（.mp4 / .mp3 / .wav / .m4a）">
+          <span class="fs-drop-t">🎬 媒体</span>
+          <span id="fs-bar-media-info" class="fs-drop-sub">点击/拖拽音视频</span>
+        </div>
+        <span class="muted" id="funscript-tool-hint" style="font-size:12px">未选中视频（可手动加载脚本，或从详情页点「脚本编辑器」自动加载）</span>
         <span style="flex:1"></span>
+        <label class="fs-osr-pill" id="fs-osr-pill" title="开启后播放或拖动时间轴时实时驱动已连接的 OSR 真机">
+          <span class="fs-osr-dot"></span>
+          <input type="checkbox" id="fs-osr-sync" />
+          <span id="fs-osr-text">OSR 未连接</span>
+        </label>
+        <button class="ghost small" id="fs-osr-panel-btn">设备连接</button>
+        <button class="danger small" id="fs-osr-estop-btn" style="display:none">急停</button>
         <button class="ghost small" id="funscript-tool-clear">新建空白</button>
         <button class="ghost small" id="funscript-tool-reload">重新加载</button>
       </div>
-      <iframe id="funscript-tool-frame" class="fs-frame" src="about:blank"></iframe>
+      <iframe id="funscript-tool-frame" class="fs-frame" src="about:blank" allowfullscreen allow="fullscreen"></iframe>
     </div>
 
     <!-- 独立播放页 -->
@@ -3373,7 +3878,7 @@ INDEX_HTML = r"""<!doctype html>
     <!-- OSR 设备连接与运动控制 -->
     <div class="view" id="view-osr">
       <h2>OSR / SR6 设备控制</h2>
-      <p class="sub">支持 Wi-Fi（UDP / WebSocket / TCP）、USB 串口与蓝牙 BLE 连接；连接后可在脚本编辑器、视频播放、对比与测试页实时联动真机运动。</p>
+      <p class="sub">支持 Wi-Fi（UDP / WebSocket / TCP）、USB 串口与蓝牙 BLE 连接；连接后可在脚本编辑器、视频播放与对比页实时联动真机运动。</p>
 
       <div class="panel">
         <div class="row" style="justify-content:space-between;margin-bottom:10px">
@@ -3668,6 +4173,85 @@ INDEX_HTML = r"""<!doctype html>
           </div>
           <div class="pelvis-field" style="display:flex;align-items:flex-end;gap:10px;padding-bottom:4px">
             <label style="margin:0;cursor:pointer;color:#fbbf24"><input type="checkbox" id="plv-inv-l0"> 反转 L0 上下方向</label>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 文件系统管理（虚拟目录树 + 直连真实文件与伴生资产操作） -->
+    <div class="view" id="view-files">
+      <div class="fm-topbar">
+        <span class="fm-crumb" id="fm-crumb">📁 全部文件</span>
+        <div class="fm-stats" id="fm-stats"></div>
+        <span style="flex:1"></span>
+        <input type="text" id="fm-search" placeholder="搜索文件名 / 路径 / 轴…" style="width:200px">
+        <select id="fm-sort" title="排序方式">
+          <option value="name_asc">名称 A-Z</option>
+          <option value="mtime_desc" selected>修改时间 倒序</option>
+          <option value="size_desc">视频体积 从大到小</option>
+          <option value="cache_desc">缓存占用 从大到小</option>
+          <option value="dur_desc">时长 从长到短</option>
+        </select>
+        <div class="drawer-seg" id="fm-view-seg" title="切换列表 / 网格视图">
+          <button type="button" data-fmode="list" class="on">☰ 列表</button>
+          <button type="button" data-fmode="grid">⊞ 网格</button>
+        </div>
+        <button type="button" class="ghost small" id="fm-toggle-insp" title="展开 / 收起右侧资产检查器">详情栏</button>
+        <button type="button" class="ghost small" id="fm-refresh-btn">🔄 刷新</button>
+      </div>
+
+      <div class="fm-body">
+        <!-- 左栏：快捷体检 + 虚拟目录树 + 已导入真实目录树 -->
+        <div class="fm-tree" id="fm-tree">
+          <div>
+            <div class="fm-sec-head"><span>快捷视图</span></div>
+            <div class="fm-tree-list" id="fm-smart-list"></div>
+          </div>
+          <div>
+            <div class="fm-sec-head">
+              <span>📂 虚拟目录</span>
+              <button type="button" class="ghost" id="fm-new-vfolder" title="新建根虚拟目录">＋ 新建</button>
+            </div>
+            <div class="fm-tree-list" id="fm-vfolder-tree"></div>
+          </div>
+          <div>
+            <div class="fm-sec-head">
+              <span>💾 已导入目录</span>
+              <button type="button" class="ghost" id="fm-add-root" title="添加新的硬盘导入根目录">＋ 添加</button>
+            </div>
+            <div class="fm-tree-list" id="fm-disk-tree"></div>
+          </div>
+        </div>
+
+        <!-- 中栏：批量条 + 文件列表/网格 -->
+        <div class="fm-center">
+          <div class="fm-batch" id="fm-batch">
+            <b id="fm-batch-cnt">已选 0 项</b>
+            <button type="button" class="ghost small" id="fm-batch-all">全选当前</button>
+            <button type="button" class="ghost small" id="fm-batch-vfolder">📂 归入虚拟目录</button>
+            <button type="button" class="ghost small" id="fm-batch-unvfolder" style="display:none">✂ 移出此虚拟目录</button>
+            <button type="button" class="ghost small" id="fm-batch-move">📦 移动到真实目录</button>
+            <button type="button" class="ghost small" id="fm-batch-clean">🧹 清理缓存</button>
+            <button type="button" class="ghost small" id="fm-batch-rmlib">🗑 移出库</button>
+            <button type="button" class="btn-danger small" id="fm-batch-recycle">♻ 删到回收站</button>
+            <button type="button" class="ghost small" id="fm-batch-clear" style="margin-left:auto">取消选择</button>
+          </div>
+          <div class="fm-list-wrap" id="fm-list-wrap"></div>
+        </div>
+
+        <!-- 右栏：单文件完整资产检查器 -->
+        <div class="fm-inspector" id="fm-inspector">
+          <div class="fm-insp-empty">点击任意视频查看完整关联资产<br><span style="opacity:.7">（支持联动重命名、真实移动、伴生脚本管理、历史备份与缓存精准清理；也可直接拖拽视频到左侧虚拟目录或真实目录）</span></div>
+        </div>
+      </div>
+      <div class="modal" id="fm-prompt-modal" style="display:none;z-index:260">
+        <div class="fm-prompt-box">
+          <div style="font-weight:700;font-size:14px" id="fm-prompt-title">输入名称</div>
+          <div class="muted" id="fm-prompt-desc" style="font-size:12px;white-space:pre-line;display:none"></div>
+          <input type="text" id="fm-prompt-input" autocomplete="off">
+          <div class="row" style="justify-content:flex-end;gap:8px;margin-top:4px">
+            <button type="button" class="ghost small" id="fm-prompt-cancel">取消</button>
+            <button type="button" class="small" id="fm-prompt-ok">确定</button>
           </div>
         </div>
       </div>
@@ -4073,7 +4657,24 @@ function funscriptBadge(v) {
 }
 
 // ---- 导航与页面滚动位置记忆 ----
-const _VIEW_LABELS = { library:"原文件", player:"播放", music:"音频分组", dance:"动作分组", tasks:"任务", test:"测试", pelvis:"骨盆随动", osr:"OSR 设备", settings:"设置" };
+const _VIEW_LABELS = { library:"原文件", files:"文件管理", player:"播放", music:"音频分组", dance:"动作分组", tasks:"任务", pelvis:"骨盆随动", osr:"OSR 设备", settings:"设置" };
+
+// 动作分组侧边栏菜单显隐（默认隐藏，在设置页手动开启）
+const _DANCE_NAV_KEY = "dc_show_dance_nav";
+function _applyDanceNavVisibility() {
+  let show = false;
+  try { show = localStorage.getItem(_DANCE_NAV_KEY) === "1"; } catch {}
+  const navBtn = document.getElementById("nav-dance");
+  const optCb = document.getElementById("opt-show-dance-nav");
+  if (navBtn) navBtn.style.display = show ? "" : "none";
+  if (optCb) optCb.checked = show;
+  if (!show && st.activeView === "dance") switchView("library");
+}
+document.getElementById("opt-show-dance-nav")?.addEventListener("change", e => {
+  try { localStorage.setItem(_DANCE_NAV_KEY, e.target.checked ? "1" : "0"); } catch {}
+  _applyDanceNavVisibility();
+});
+_applyDanceNavVisibility();
 const _mainEl = document.querySelector("main");
 if (_mainEl) {
   _mainEl.addEventListener("scroll", () => {
@@ -4155,15 +4756,15 @@ async function switchView(name, opts) {
   document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
   document.getElementById("view-"+name).classList.add("active");
   _updateFsBackBtn();
-  if (_mainEl && name !== "funscript" && name !== "player") {
+  if (_mainEl && name !== "funscript" && name !== "player" && name !== "files") {
     _mainEl.scrollTop = Number(st.scrollByView[name] || 0);
   }
-  syncTest3dTimer();
   try {
     const force = !!(opts && opts.force);
     if (name==="music" && (force || st.dirty.music || !st.loaded.music)) await loadGroups("music");
     if (name==="dance" && (force || st.dirty.dance || !st.loaded.dance)) await loadGroups("dance");
     if (name==="library" && (force || st.dirty.library || !st.loaded.library)) await refreshLibrary();
+    if (name==="files") await fmLoadOverview();
     if (name==="player") {
       if (!st.videos.length || st.dirty.library) await refreshLibrary();
       playerEnsureReady(opts || null, oldView === "funscript");
@@ -4175,12 +4776,6 @@ async function switchView(name, opts) {
       if (!st.videos.length || st.dirty.library) await refreshLibrary();
       await pelvisEnterView();
     }
-    if (name==="test") {
-      if (!st.videos.length || st.dirty.library) await refreshLibrary();
-      testPopulate();
-      if (!TEST.id && st.videos.length) testLoad();
-      initOsr6Emu();
-    }
     if (name==="funscript" && !(opts && opts.skipLoad)) {
       const f = document.getElementById("funscript-tool-frame");
       if (f && (!f.getAttribute("src") || f.getAttribute("src") === "about:blank")) {
@@ -4189,10 +4784,38 @@ async function switchView(name, opts) {
     }
   } finally {
     if (st.activeView === name) {
-      if (name !== "funscript" && name !== "player") _restoreViewScroll(name);
+      if (name !== "funscript" && name !== "player" && name !== "files") _restoreViewScroll(name);
       else st._restoringScroll = false;
     }
     syncMediaPlayback();
+  }
+}
+function _syncFunscriptBarState(info) {
+  const sInfo = document.getElementById("fs-bar-script-info");
+  const mInfo = document.getElementById("fs-bar-media-info");
+  const hint = document.getElementById("funscript-tool-hint");
+  if (info) {
+    if (sInfo && info.scriptText) { sInfo.textContent = info.scriptText; sInfo.title = info.scriptText; }
+    if (mInfo && info.mediaText) { mInfo.textContent = info.mediaText; mInfo.title = info.mediaText; }
+    const hasAny = !!(info.hasScript || info.hasMedia || st.funscriptVideoId != null);
+    if (hint) hint.style.display = hasAny ? "none" : "";
+    const pill = document.getElementById("fs-osr-pill");
+    const chk = document.getElementById("fs-osr-sync");
+    const txt = document.getElementById("fs-osr-text");
+    const estop = document.getElementById("fs-osr-estop-btn");
+    if (chk) chk.checked = !!info.osrChecked;
+    if (txt && info.osrLabel) txt.textContent = info.osrLabel;
+    if (pill) {
+      pill.classList.toggle("connected", !!info.osrConnected);
+      pill.classList.toggle("active", !!(info.osrConnected && info.osrChecked));
+    }
+    if (estop) estop.style.display = info.osrConnected ? "" : "none";
+  }
+}
+function _postToEditor(payload) {
+  const f = document.getElementById("funscript-tool-frame");
+  if (f && f.contentWindow) {
+    try { f.contentWindow.postMessage(payload, "*"); } catch (e) {}
   }
 }
 function loadFunscriptTool(videoId) {
@@ -4202,8 +4825,44 @@ function loadFunscriptTool(videoId) {
   st.funscriptVideoId = vid;
   f.src = "/tool/funscript" + (vid != null ? ("?video_id=" + vid + "&t=" + Date.now()) : "?t=" + Date.now());
   const hint = document.getElementById("funscript-tool-hint");
-  if (hint) hint.textContent = vid != null ? ("已加载视频 #" + vid + " 的脚本：" + ((st.videos.find(v=>v.id===vid)||{}).name || "")) : "未选中视频（可手动加载脚本，或从详情页点「脚本编辑器」自动加载）";
+  const sInfo = document.getElementById("fs-bar-script-info");
+  const mInfo = document.getElementById("fs-bar-media-info");
+  if (vid != null) {
+    const vname = ((st.videos.find(v=>v.id===vid)||{}).name || ("视频 #" + vid));
+    if (mInfo) { mInfo.textContent = vname; mInfo.title = vname; }
+    if (sInfo) sInfo.textContent = "加载中…";
+    if (hint) hint.style.display = "none";
+  } else {
+    if (sInfo) sInfo.textContent = "点击/拖拽 .funscript";
+    if (mInfo) mInfo.textContent = "点击/拖拽音视频";
+    if (hint) {
+      hint.textContent = "未选中视频（可手动加载脚本，或从详情页点「脚本编辑器」自动加载）";
+      hint.style.display = "";
+    }
+  }
 }
+(function initFunscriptBarBindings() {
+  const bindDrop = (elId, pickType, dropType) => {
+    const el = document.getElementById(elId);
+    if (!el) return;
+    el.addEventListener("click", () => _postToEditor({ type: pickType }));
+    el.addEventListener("dragover", e => { e.preventDefault(); el.classList.add("dragover"); });
+    el.addEventListener("dragleave", () => el.classList.remove("dragover"));
+    el.addEventListener("drop", e => {
+      e.preventDefault();
+      el.classList.remove("dragover");
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (files.length) _postToEditor({ type: dropType, files });
+    });
+  };
+  bindDrop("fs-bar-script-drop", "editor-pick-script", "editor-drop-script");
+  bindDrop("fs-bar-media-drop", "editor-pick-media", "editor-drop-media");
+  document.getElementById("fs-osr-sync")?.addEventListener("change", e => {
+    _postToEditor({ type: "editor-osr-sync-set", checked: !!e.target.checked });
+  });
+  document.getElementById("fs-osr-panel-btn")?.addEventListener("click", () => switchView("osr"));
+  document.getElementById("fs-osr-estop-btn")?.addEventListener("click", () => _postToEditor({ type: "editor-osr-estop" }));
+})();
 document.getElementById("funscript-tool-clear").addEventListener("click", () => loadFunscriptTool(null));
 document.getElementById("funscript-tool-reload").addEventListener("click", () => loadFunscriptTool(st.funscriptVideoId));
 
@@ -4861,534 +5520,6 @@ function stopSkel() {
 }
 
 
-// ================= 测试栏目 =================
-const TEST = { id:null, p2:null, p3:null, fps:15, frame:0, playing:false, t0:0, raf:null,
-  yaw:0.6, pitch:0.12, dragging:false, lx:0, ly:0, auto3d:true, signals:null };
-
-function testVal(arr, f) { return (arr && arr[f] != null) ? arr[f] : 50; }
-
-function testPopulate() {
-  const sel = document.getElementById("test-video");
-  if (!sel) return;
-  const cur = TEST.id;
-  sel.innerHTML = "";
-  st.videos.forEach(v => {
-    const o = document.createElement("option");
-    o.value = v.id; o.textContent = v.name;
-    if (v.id === cur) o.selected = true;
-    sel.appendChild(o);
-  });
-}
-
-async function testLoad(id) {
-  id = id || parseInt(document.getElementById("test-video").value);
-  if (!id) return;
-  TEST.id = id;
-  const [d2, d3] = await Promise.all([api("/api/pose/" + id), api("/api/pose3d/" + id)]);
-  TEST.p2 = d2.ok ? d2 : null;
-  TEST.p3 = d3.ok ? d3 : null;
-  TEST.flow = null;
-  if (signalSource() === "flow") {
-    const df = await api("/api/flow/" + id);
-    TEST.flow = df.ok ? df : null;
-  }
-  TEST.fps = (TEST.p2 && TEST.p2.fps) || (TEST.p3 && TEST.p3.fps) || 15;
-  TEST.frame = 0;
-  TEST.playing = false;
-  document.getElementById("test-play").textContent = "▶ 播放";
-  const v = document.getElementById("t2d-video");
-  if (v) { _releaseVid(v); v.src = "/api/clip/" + id; }
-  TEST.signals = testComputeSignals();
-  emuReset();
-  testDrawFrame(0);
-}
-
-function _slider(id, dflt) {
-  const el = document.getElementById(id);
-  return el ? parseFloat(el.value) : dflt;
-}
-
-function testComputeSignals() {
-  const p2 = TEST.p2 ? TEST.p2.landmarks : [];
-  const p3 = TEST.p3 ? TEST.p3.world : [];
-  const n = Math.max(p2.length, p3.length);
-
-  const fillNaNs = arr => {
-    const out = arr.slice();
-    let i = 0;
-    while (i < out.length) {
-      if (!isNaN(out[i])) { i++; continue; }
-      let j = i;
-      while (j < out.length && isNaN(out[j])) j++;
-      const prev = i > 0 ? out[i-1] : (j < out.length ? out[j] : 0);
-      const next = j < out.length ? out[j] : prev;
-      for (let k = i; k < j; k++) {
-        const t = (k - i + 1) / (j - i + 1);
-        out[k] = prev + (next - prev) * t;
-      }
-      i = j;
-    }
-    return out;
-  };
-  const smooth = (arr, k) => {
-    k = k || 3;
-    const out = arr.slice();
-    for (let i = 0; i < arr.length; i++) {
-      let sum = 0, c = 0;
-      for (let j = -k; j <= k; j++) { const t = i + j; if (t >= 0 && t < arr.length) { sum += arr[t]; c++; } }
-      out[i] = c ? sum / c : arr[i];
-    }
-    return out;
-  };
-  const norm01 = arr => {
-    const sorted = [...arr].sort((a, b) => a - b);
-    const lo = sorted[Math.floor(sorted.length * 0.02)];
-    const hi = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.98))];
-    const span = (hi - lo) || 1;
-    return arr.map(v => Math.min(1, Math.max(0, (v - lo) / span)));
-  };
-  const clampJumps01 = (arr, maxD) => {
-    const out = arr.slice();
-    for (let i = 1; i < out.length; i++) {
-      const d = out[i] - out[i-1];
-      if (Math.abs(d) > maxD) out[i] = out[i-1] + Math.sign(d) * maxD;
-    }
-    return out;
-  };
-
-  // 髋部 2D（x=左右, y=上下）+ 身体尺寸（前后）
-  const wx = [], wy = [], wz = [];
-  let sumBx = 0, sumBy = 0, cntB = 0;
-  for (let f = 0; f < n; f++) {
-    const fr = p2[f] || [];
-    const h23 = fr[23], h24 = fr[24];
-    if (h23 && h24) { wx.push((h23[0]+h24[0])/2); wy.push((h23[1]+h24[1])/2); }
-    else { wx.push(NaN); wy.push(NaN); }
-    const s11 = fr[11], s12 = fr[12];
-    wz.push((s11 && s12) ? Math.hypot(s12[0]-s11[0], s12[1]-s11[1]) : NaN);
-    // 身体轴（肩中心→髋中心，向上）：用于估计相机滚转
-    if (s11 && s12 && h23 && h24) {
-      const sx = (s11[0]+s12[0])/2, sy = (s11[1]+s12[1])/2;
-      const hx = (h23[0]+h24[0])/2, hy = (h23[1]+h24[1])/2;
-      sumBx += sx - hx; sumBy += sy - hy; cntB++;
-    }
-  }
-
-  // ===== 参考坐标系对齐（相机滚转补偿）=====
-  let rot = 0;
-  if (cntB > 0) {
-    const bx = sumBx / cntB, by = sumBy / cntB;
-    const len = Math.hypot(bx, by);
-    if (len > 1e-6) {
-      const dotUp = -by / len;                 // 身体轴与图像「上」的夹角余弦
-      if (dotUp > 0.7071) rot = Math.atan2(-bx, -by);   // 接近竖直才修正；坐/躺退回 0
-    }
-  }
-  const cosR = Math.cos(rot), sinR = Math.sin(rot);
-  const rot2 = (x, y) => [x * cosR - y * sinR, x * sinR + y * cosR];
-  const rot3 = v => { const a = rot2(v[0], v[1]); return [a[0], a[1], v[2]]; };
-  const rx = [], ry = [];
-  for (let f = 0; f < n; f++) {
-    const a = rot2(wx[f], wy[f]);
-    rx.push(a[0]); ry.push(a[1]);
-  }
-
-  // 3D 旋转：全部以髋（骨盆）为准，先做滚转对齐
-  const rawR0 = [], rawR1 = [], rawR2 = [];
-  for (let f = 0; f < n; f++) {
-    const fw = p3[f] || [];
-    let yaw = NaN, pitch = NaN, roll = NaN;
-    if (fw.length >= 33 && fw[23] && fw[24]) {
-      const h23 = rot3(fw[23]), h24 = rot3(fw[24]);
-      const hx = h24[0] - h23[0], hy = h24[1] - h23[1], hz = h24[2] - h23[2];
-      if (Math.hypot(hx, hy, hz) > 1e-4) {
-        yaw = Math.atan2(hz, hx);    // 骨盆扭转：左右髋前后错开
-        roll = Math.atan2(hy, hx);   // 骨盆侧倾：左右髋高低差
-        if (yaw > Math.PI/2) yaw -= Math.PI;
-        else if (yaw < -Math.PI/2) yaw += Math.PI;
-        if (roll > Math.PI/2) roll -= Math.PI;
-        else if (roll < -Math.PI/2) roll += Math.PI;
-      }
-      if (fw[11] && fw[12]) {
-        const s11 = rot3(fw[11]), s12 = rot3(fw[12]);
-        const sm = [(s11[0]+s12[0])/2, (s11[1]+s12[1])/2, (s11[2]+s12[2])/2];
-        const hm = [(h23[0]+h24[0])/2, (h23[1]+h24[1])/2, (h23[2]+h24[2])/2];
-        const ux = sm[0]-hm[0], uy = sm[1]-hm[1], uz = sm[2]-hm[2];
-        if (Math.hypot(ux, uy, uz) > 1e-4) pitch = Math.atan2(uz, -uy);
-      }
-    }
-    rawR0.push(yaw); rawR1.push(pitch); rawR2.push(roll);
-  }
-
-  const smooth01 = arr => {
-    let a = smooth(fillNaNs(arr), 4);
-    a = norm01(a);
-    a = clampJumps01(a, 0.05);
-    return smooth(a, 2);
-  };
-
-  const gain = _slider("sig-gain", 100) / 100;
-  const inv = id => {
-    const el = document.getElementById("inv-" + id);
-    return el && el.checked ? 1 : 0;
-  };
-  const flip = (arr, key) => inv(key) ? arr.map(v => 1 - v) : arr;
-  const enabled = id => {
-    const el = document.getElementById("en-" + id);
-    return !el || el.checked;
-  };
-  const hold = (arr, key) => enabled(key) ? arr : arr.map(() => 0.5);
-
-  let L0, L1;
-  if (signalSource() === "flow" && TEST.flow && TEST.flow.pos && TEST.flow.pos.length) {
-    const fx = TEST.flow.pos.map(q => q[0]);
-    const fy = TEST.flow.pos.map(q => q[1]);
-    L0 = hold(flip(smooth01(fy), "l0"), "l0");   // 上下（光流累积，向下为正）
-    L1 = hold(flip(smooth01(fx), "l1"), "l1");   // 左右
-  } else {
-    L0 = hold(flip(smooth01(ry), "l0"), "l0");   // 上下（骨架，向下为正）
-    L1 = hold(flip(smooth01(rx), "l1"), "l1");   // 左右
-  }
-  const L2 = hold(flip(smooth01(wz), "l2"), "l2");   // 前后
-  const R0 = hold(flip(smooth01(rawR0), "r0"), "r0");
-  const R1 = hold(flip(smooth01(rawR1), "r1"), "r1");
-  const R2 = hold(flip(smooth01(rawR2), "r2"), "r2");
-
-  return {
-    L0: L0.map(v => 0.5 + (v - 0.5) * gain),
-    L1, L2, R0, R1, R2,
-  };
-}
-
-function testFrameCount() { return Math.max(TEST.p2 ? TEST.p2.frames : 0, TEST.p3 ? TEST.p3.frames : 0); }
-
-function testDrawFrame(idx) {
-  testDraw2d(idx);
-  testDraw3d(idx);
-  testDrawCurves(idx);
-  testDrawOsr6(idx);
-  const n = testFrameCount();
-  const sk = document.getElementById("test-seek");
-  if (sk) sk.value = n > 1 ? (idx / (n - 1)) * 100 : 0;
-  const tm = document.getElementById("test-time");
-  if (tm) tm.textContent = (idx / (TEST.fps || 15)).toFixed(1) + "s";
-}
-
-function testDraw2d(idx) {
-  const v = document.getElementById("t2d-video");
-  const cv = document.getElementById("t2d-canvas");
-  const d = TEST.p2;
-  if (!v || !cv || !d) return;
-  const W = v.clientWidth || 0, H = v.clientHeight || 0;
-  if (!W || !H) return;
-  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
-  const ctx = cv.getContext("2d");
-  ctx.clearRect(0, 0, W, H);
-  const vw = v.videoWidth || 0, vh = v.videoHeight || 0;
-  let rx = 0, ry = 0, rw = W, rh = H;
-  if (vw && vh) { const sc = Math.min(W/vw, H/vh); rw = vw*sc; rh = vh*sc; rx = (W-rw)/2; ry = (H-rh)/2; }
-  const fr = d.landmarks[idx] || [];
-  ctx.strokeStyle = "#5b8cff"; ctx.lineWidth = 2;
-  for (const ab of POSE_CONN) {
-    const a = fr[ab[0]], b = fr[ab[1]];
-    if (!a || !b) continue;
-    ctx.beginPath();
-    ctx.moveTo(rx + a[0]*rw, ry + a[1]*rh);
-    ctx.lineTo(rx + b[0]*rw, ry + b[1]*rh);
-    ctx.stroke();
-  }
-  ctx.fillStyle = "#ffd166";
-  for (const p of fr) { if (!p) continue; ctx.beginPath(); ctx.arc(rx + p[0]*rw, ry + p[1]*rh, 2.2, 0, Math.PI*2); ctx.fill(); }
-}
-
-function testDraw3d(idx) {
-  const cv = document.getElementById("t3d-canvas");
-  const d = TEST.p3;
-  if (!cv || !d) return;
-  const W = cv.clientWidth || 480, H = cv.clientHeight || 420;
-  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
-  const ctx = cv.getContext("2d");
-  ctx.fillStyle = "#0a0d12"; ctx.fillRect(0, 0, W, H);
-  const scale = Math.min(W, H) * 0.9;
-  const fr = d.world[idx] || [];
-  const cy = Math.cos(TEST.yaw), sy = Math.sin(TEST.yaw);
-  const cp = Math.cos(TEST.pitch), sp = Math.sin(TEST.pitch);
-  const proj = p => {
-    const x = p[0], y = -p[1], z = -p[2];
-    const x1 = x*cy - z*sy, z1 = x*sy + z*cy;
-    const y1 = y*cp - z1*sp, z2 = y*sp + z1*cp;
-    const persp = 1.8 / (1.8 + z2);
-    return [W/2 + x1*scale*persp, H/2 - y1*scale*persp];
-  };
-  const pts = fr.map(proj);
-  ctx.strokeStyle = "#5b8cff"; ctx.lineWidth = 2;
-  for (const ab of POSE_CONN) {
-    const a = pts[ab[0]], b = pts[ab[1]];
-    if (!a || !b) continue;
-    ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
-  }
-  ctx.fillStyle = "#ffd166";
-  for (const p of pts) { ctx.beginPath(); ctx.arc(p[0], p[1], 2.4, 0, Math.PI*2); ctx.fill(); }
-}
-
-function testDrawCurves(idx) {
-  const cv = document.getElementById("test-curve");
-  const s = TEST.signals;
-  if (!cv || !s) return;
-  const W = cv.clientWidth || 600, H = 150;
-  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
-  const ctx = cv.getContext("2d");
-  ctx.clearRect(0, 0, W, H);
-  const axes = [["L0","#5b8cff"],["L1","#4bd08a"],["L2","#ffb454"],["R0","#ff6b6b"],["R1","#b48cff"],["R2","#e88cff"]];
-  const n = s.L0.length;
-  ctx.lineWidth = 1.4;
-  for (const kv of axes) {
-    const arr = s[kv[0]];
-    if (!arr || !arr.length) continue;
-    ctx.strokeStyle = kv[1];
-    ctx.beginPath();
-    for (let i = 0; i < n; i++) {
-      const x = (i / Math.max(1, n-1)) * W;
-      const y = H - arr[i] * (H - 6) - 3;
-      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-    }
-    ctx.stroke();
-  }
-  if (n > 1) {
-    const px = (idx / (n - 1)) * W;
-    ctx.strokeStyle = "rgba(255,255,255,.8)"; ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, H); ctx.stroke();
-  }
-  ctx.font = "11px monospace";
-  axes.forEach((kv, i) => { ctx.fillStyle = kv[1]; ctx.fillText(kv[0], 8 + i*40, 14); });
-}
-
-function roundRect(ctx, x, y, w, h, r) {
-  r = Math.min(r, w/2, h/2);
-  ctx.beginPath();
-  ctx.moveTo(x+r, y);
-  ctx.arcTo(x+w, y, x+w, y+h, r);
-  ctx.arcTo(x+w, y+h, x, y+h, r);
-  ctx.arcTo(x, y+h, x, y, r);
-  ctx.arcTo(x, y, x+w, y, r);
-  ctx.closePath();
-}
-
-let _osr6emu = null;
-let _osr6emuTried = false;
-
-async function initOsr6Emu() {
-  if (_osr6emu || _osr6emuTried) return;
-  _osr6emuTried = true;
-  const el = document.getElementById("osr6-emu");
-  if (!el) return;
-  try {
-    const mod = await import("/vendor/osr-emu/osr-emu.dist.module.min.js");
-    _osr6emu = new mod.OSREmulator(el, { model: "SR6" });
-    const hint = document.getElementById("osr6-emu-hint");
-    if (hint) hint.textContent = "模型已加载 · 拖动旋转";
-    emuWrite(TEST.frame);
-  } catch (e) {
-    console.warn("osr-emu 加载失败", e);
-    const hint = document.getElementById("osr6-emu-hint");
-    if (hint) hint.textContent = "3D 模拟器加载失败：" + (e && e.message ? e.message : e);
-  }
-}
-
-const manualVals = { L0: 50, L1: 50, L2: 50, R0: 50, R1: 50, R2: 50 };
-function manualMode() {
-  const el = document.getElementById("manual-mode");
-  return !!el && el.checked;
-}
-function signalSource() {
-  const el = document.getElementById("src-flow");
-  return (el && el.checked) ? "flow" : "skel";
-}
-
-function emuWrite(idx) {
-  const hint = document.getElementById("osr6-emu-hint");
-  if (!_osr6emu) {
-    if (hint) hint.textContent = "模拟器未加载（导入失败？）";
-    return;
-  }
-  if (!manualMode() && !TEST.signals) {
-    if (hint) hint.textContent = "信号未就绪";
-    return;
-  }
-  const s = TEST.signals;
-  const AXES = ["L0", "L1", "L2", "R0", "R1", "R2"];
-  let v;
-  if (manualMode()) {
-    v = {
-      L0: manualVals.L0 * 99.99,
-      L1: manualVals.L1 * 99.99,
-      L2: manualVals.L2 * 99.99,
-      R0: manualVals.R0 * 99.99,
-      R1: manualVals.R1 * 99.99,
-      R2: manualVals.R2 * 99.99,
-    };
-  } else {
-    v = {
-      L0: testVal(s.L0, idx) * 9999,
-      L1: testVal(s.L1, idx) * 9999,
-      L2: testVal(s.L2, idx) * 9999,
-      R0: testVal(s.R0, idx) * 9999,
-      R1: testVal(s.R1, idx) * 9999,
-      R2: testVal(s.R2, idx) * 9999,
-    };
-  }
-  const cmd = AXES.map(a => {
-    const n = Math.max(0, Math.min(9999, Math.round(v[a])));
-    return a + String(n).padStart(4, "0") + "I50";
-  }).join(" ") + "\n";
-  try {
-    _osr6emu.write(cmd);
-    if (hint) hint.textContent = "L0=" + Math.round(v.L0/99.99) + " L1=" + Math.round(v.L1/99.99) + " L2=" + Math.round(v.L2/99.99) + " R0=" + Math.round(v.R0/99.99) + " R1=" + Math.round(v.R1/99.99) + " R2=" + Math.round(v.R2/99.99);
-  } catch (e) {
-    if (hint) hint.textContent = "写入错误：" + (e && e.message ? e.message : e);
-  }
-  const testOsrChk = document.getElementById("test-osr-sync");
-  if (testOsrChk && testOsrChk.checked && typeof OSR_BRIDGE !== "undefined" && OSR_BRIDGE.connected) {
-    OSR_BRIDGE.pushAxes({
-      L0: v.L0 / 99.99, L1: v.L1 / 99.99, L2: v.L2 / 99.99,
-      R0: v.R0 / 99.99, R1: v.R1 / 99.99, R2: v.R2 / 99.99,
-    }, "test");
-  }
-}
-
-function testDrawOsr6(idx) { emuWrite(idx); }
-
-function testPlayLoop() {
-  if (!TEST.playing) return;
-  const v = document.getElementById("t2d-video");
-  const t = (v && v.duration) ? v.currentTime : (performance.now() - TEST.t0) / 1000;
-  let idx = Math.floor(t * (TEST.fps || 15));
-  const n = testFrameCount();
-  if (idx >= n) { idx = Math.max(0, n - 1); TEST.playing = false; document.getElementById("test-play").textContent = "▶ 播放"; }
-  TEST.frame = idx;
-  testDrawFrame(idx);
-  TEST.raf = requestAnimationFrame(testPlayLoop);
-}
-
-function emuReset() {
-  if (!_osr6emu) return;
-  try {
-    _osr6emu.write("L005000I50 L105000I50 L205000I50 R005000I50 R105000I50 R205000I50\n");
-  } catch (e) {}
-}
-
-function testTogglePlay() {
-  const v = document.getElementById("t2d-video");
-  if (!v || !TEST.id) return;
-  if (TEST.playing) {
-    TEST.playing = false; try { v.pause(); } catch(e){}
-    document.getElementById("test-play").textContent = "▶ 播放";
-    if (TEST.raf) { cancelAnimationFrame(TEST.raf); TEST.raf = null; }
-    if (typeof OSR_BRIDGE !== "undefined" && OSR_BRIDGE.connected) OSR_BRIDGE.hold();
-  } else {
-    emuReset();                       // 播放前先回正
-    TEST.playing = true;
-    document.getElementById("test-play").textContent = "⏸ 暂停";
-    try { v.play(); } catch(e){}
-    TEST.raf = requestAnimationFrame(testPlayLoop);
-  }
-}
-
-document.getElementById("test-load").addEventListener("click", () => testLoad());
-document.getElementById("test-play").addEventListener("click", testTogglePlay);
-document.getElementById("test-seek").addEventListener("input", e => {
-  const v = document.getElementById("t2d-video");
-  const n = testFrameCount();
-  const idx = Math.round((parseFloat(e.target.value) / 100) * (n - 1));
-  TEST.frame = idx;
-  if (v && v.duration) { try { v.currentTime = (idx / (TEST.fps || 15)); } catch(e){} }
-  testDrawFrame(idx);
-});
-document.getElementById("test-3d-auto").addEventListener("change", e => { TEST.auto3d = e.target.checked; syncTest3dTimer(); });
-["l0","l1","l2","r0","r1","r2"].forEach(a => {
-  const el = document.getElementById("m-" + a);
-  if (el) el.addEventListener("input", () => {
-    manualVals[a.toUpperCase()] = parseFloat(el.value);
-    const lbl = document.getElementById("m-" + a + "-v");
-    if (lbl) lbl.textContent = el.value;
-    if (manualMode()) testDrawOsr6(TEST.frame);
-  });
-});
-["src-skel", "src-flow"].forEach(id => {
-  const el = document.getElementById(id);
-  if (el) el.addEventListener("change", async () => {
-    if (signalSource() === "flow" && TEST.id && !TEST.flow) {
-      const d = await api("/api/flow/" + TEST.id);
-      TEST.flow = d.ok ? d : null;
-    }
-    TEST.signals = testComputeSignals();
-    testDrawCurves(TEST.frame);
-    testDrawOsr6(TEST.frame);
-  });
-});
-document.getElementById("manual-mode").addEventListener("change", e => {
-  document.getElementById("manual-sliders").style.display = e.target.checked ? "" : "none";
-  testDrawOsr6(TEST.frame);
-});
-["l0","l1","l2","r0","r1","r2"].forEach(a => {
-  const el = document.getElementById("en-" + a);
-  if (el) el.addEventListener("change", () => {
-    TEST.signals = testComputeSignals();
-    testDrawCurves(TEST.frame);
-    testDrawOsr6(TEST.frame);
-  });
-});
-["l0","l1","l2","r0","r1","r2"].forEach(a => {
-  const el = document.getElementById("inv-" + a);
-  if (el) el.addEventListener("change", () => {
-    TEST.signals = testComputeSignals();
-    testDrawCurves(TEST.frame);
-    testDrawOsr6(TEST.frame);
-  });
-});
-["sig-gain"].forEach(id => {
-  const el = document.getElementById(id);
-  if (el) el.addEventListener("input", () => {
-    TEST.signals = testComputeSignals();
-    testDrawCurves(TEST.frame);
-    testDrawOsr6(TEST.frame);
-  });
-});
-
-// 3D 拖动
-const _t3d = document.getElementById("t3d-canvas");
-_t3d.addEventListener("mousedown", e => { TEST.dragging = true; TEST.lx = e.clientX; TEST.ly = e.clientY; });
-window.addEventListener("mousemove", e => {
-  if (!TEST.dragging) return;
-  TEST.yaw += (e.clientX - TEST.lx) * 0.01;
-  TEST.pitch = Math.max(-1.2, Math.min(1.2, TEST.pitch + (e.clientY - TEST.ly) * 0.01));
-  TEST.lx = e.clientX; TEST.ly = e.clientY;
-  testDraw3d(TEST.frame);
-});
-window.addEventListener("mouseup", () => { TEST.dragging = false; });
-
-// （OSR6 视角由内置模拟器的轨道控制处理）
-
-// 3D 自动旋转（仅在测试页激活且勾选自动旋转时运行，避免后台常驻定时器）
-let _test3dTimer = null;
-function syncTest3dTimer() {
-  const shouldRun = st.activeView === "test" && TEST.auto3d;
-  if (shouldRun && !_test3dTimer) {
-    _test3dTimer = setInterval(() => {
-      if (st.activeView !== "test" || !TEST.auto3d) { syncTest3dTimer(); return; }
-      if (!TEST.dragging && TEST.p3) {
-        TEST.yaw += 0.008;
-        testDraw3d(TEST.frame);
-      }
-    }, 40);
-  } else if (!shouldRun && _test3dTimer) {
-    clearInterval(_test3dTimer);
-    _test3dTimer = null;
-  }
-}
-
-
-
 // ---- 源文件详情 ----
 async function showDetail(id) {
   st.detailId = id;
@@ -5968,6 +6099,8 @@ window.addEventListener("message", e => {
     OSR_BRIDGE.estop();
   } else if (msg.type === "osr-open-panel") {
     switchView("osr");
+  } else if (msg.type === "editor-header-sync") {
+    _syncFunscriptBarState(msg);
   }
 });
 $("#script-select-close").addEventListener("click", closeScriptSelect);
@@ -6416,7 +6549,6 @@ function gridCard(v) {
   d.innerHTML = `<input type="checkbox" class="ck" ${checked}>
     <div class="thumb-wrap">
       ${media}
-      <div class="hover-btns"><button data-kind="orig">原片</button><button data-kind="skel">骨架</button><button data-kind="clip">片段</button></div>
     </div>
     <div class="meta"><div class="name">${esc(v.name)}</div>
     <div class="badges">${stateBadge("音乐", v.music_state)}${stateBadge("动作", v.dance_state)}${funscriptBadge(v)}</div>${(v.music_name||v.dance_name)?`<div class="grp-badges">${v.music_name?`<span class="badge grp" data-tip="音乐:${esc(v.music_name)}">音乐:${esc(v.music_name)}</span>`:""}${v.dance_name?`<span class="badge grp" data-tip="动作:${esc(v.dance_name)}">动作:${esc(v.dance_name)}</span>`:""}</div>`:""}</div>`;
@@ -6593,8 +6725,7 @@ function renderGroups(type, restoreScroll) {
       pv.dataset.vid = String(rep.id);
       pv.dataset.vname = rep.name || "";
       pv.title = "点击查看详情：" + rep.name;
-      pv.innerHTML = `<img src="/api/thumb/${rep.id}" loading="lazy" decoding="async">
-        <div class="hover-btns"><button data-kind="orig">原片</button><button data-kind="skel">骨架</button><button data-kind="clip">片段</button></div>`;
+      pv.innerHTML = `<img src="/api/thumb/${rep.id}" loading="lazy" decoding="async">`;
       body.appendChild(pv);
     }
     const mem = document.createElement("div"); mem.className = "members";
@@ -6606,7 +6737,7 @@ function renderGroups(type, restoreScroll) {
       const mmedia = st.anim
         ? `<video class="thumb-media" loop muted playsinline preload="none" poster="/api/thumb/${m.id}" data-src="/api/preview_video/${m.id}"></video>`
         : `<img class="thumb-media" src="/api/thumb/${m.id}" loading="lazy" decoding="async">`;
-      mm.innerHTML = `<div class="thumb-wrap">${mmedia}<div class="hover-btns"><button data-kind="orig">原片</button><button data-kind="skel">骨架</button><button data-kind="clip">片段</button></div></div><div class="mname ${m.status==="no_pose"?"np":""}">${esc(m.name)}</div><div style="margin-top:3px">${funscriptBadge(m)}</div>`;
+      mm.innerHTML = `<div class="thumb-wrap">${mmedia}</div><div class="mname ${m.status==="no_pose"?"np":""}">${esc(m.name)}</div><div style="margin-top:3px">${funscriptBadge(m)}</div>`;
       observeThumb(mm.querySelector("video.thumb-media"));
       mem.appendChild(mm);
     });
@@ -6770,8 +6901,6 @@ document.addEventListener("keydown", e => {
     if (f && f.contentWindow) {
       try { f.contentWindow.postMessage({ type: "editor-toggle-play" }, "*"); handled = true; } catch (err) {}
     }
-  } else if (document.getElementById("view-test")?.classList.contains("active")) {
-    if (typeof testTogglePlay === "function") { testTogglePlay(); handled = true; }
   }
   if (handled) e.preventDefault();
 });
@@ -7003,7 +7132,7 @@ function createVideoOsrSync(videoId, checkboxId, sourceName, opts) {
 }
 const _playOsrSync = createVideoOsrSync("play-video", "play-osr-sync", "player");
 const _detailOsrSync = createVideoOsrSync("detail-video", "detail-osr-sync", "detail");
-["cmp-osr-sync", "test-osr-sync"].forEach(id => {
+["cmp-osr-sync"].forEach(id => {
   const el = document.getElementById(id);
   if (el) el.addEventListener("change", () => {
     OSR_BRIDGE.applyStatus({ connected: OSR_BRIDGE.connected, label: OSR_BRIDGE.label, mode: OSR_BRIDGE.mode });
@@ -8374,8 +8503,1013 @@ function _pelvisLoop() {
   $("#plv-inv-l0")?.addEventListener("change", _pelvisScheduleSolve);
 })();
 
+// ---- 窗口接管与真全屏控制（无边框自定义标题栏 + 拖拽/缩放/最大化/真全屏/托盘关闭 + 视频全屏联动） ----
+const WIN_FS = { active: false, maximized: false, desktop: false, frameless: false, beforeElFs: false };
+function _winSyncChrome() {
+  document.body.classList.toggle("is-frameless", !!WIN_FS.frameless);
+  document.body.classList.toggle("win-fullscreen", !!WIN_FS.active);
+  document.body.classList.toggle("win-maximized", !!WIN_FS.maximized);
+  const b = $("#btn-fullscreen");
+  if (b) b.textContent = WIN_FS.active ? "✕ 退出全屏" : "⛶ 全屏";
+  const ico = $("#wtb-max-ico");
+  if (ico) {
+    ico.innerHTML = WIN_FS.maximized
+      ? '<path d="M5 5V3h8v8h-2"/><rect x="3" y="5" width="8" height="8" rx="1"/>'
+      : '<rect x="3" y="3" width="10" height="10" rx="1"/>';
+  }
+}
+async function _winInitState() {
+  try {
+    const r = await api("/api/window/state");
+    if (r && r.ok) {
+      WIN_FS.desktop = !!r.desktop;
+      WIN_FS.frameless = !!r.frameless;
+      WIN_FS.active = !!r.fullscreen;
+      WIN_FS.maximized = !!r.maximized;
+      _winSyncChrome();
+    }
+  } catch (e) {}
+}
+async function toggleWindowMaximize(target) {
+  try {
+    const r = await post("/api/window/control", { action: "maximize", value: target === undefined ? "toggle" : target });
+    if (r && r.desktop) {
+      WIN_FS.desktop = true;
+      WIN_FS.active = !!r.fullscreen;
+      WIN_FS.maximized = !!r.maximized;
+      _winSyncChrome();
+    }
+  } catch (e) {}
+}
+async function toggleWindowFullscreen(target) {
+  try {
+    const r = await post("/api/window/fullscreen", { fullscreen: target === undefined ? "toggle" : target });
+    if (r && r.desktop) {
+      WIN_FS.desktop = true;
+      WIN_FS.active = !!r.fullscreen;
+      if (r.maximized !== undefined) WIN_FS.maximized = !!r.maximized;
+      _winSyncChrome();
+      return;
+    }
+  } catch (e) {}
+  // 浏览器模式兜底 HTML5 全屏
+  try {
+    const want = target === undefined ? !document.fullscreenElement : !!target;
+    if (want && !document.fullscreenElement) await document.documentElement.requestFullscreen();
+    else if (!want && document.fullscreenElement) await document.exitFullscreen();
+    WIN_FS.active = !!document.fullscreenElement;
+    _winSyncChrome();
+  } catch (e) {}
+}
+$("#btn-fullscreen")?.addEventListener("click", () => toggleWindowFullscreen());
+$("#wtb-fs")?.addEventListener("click", () => toggleWindowFullscreen());
+$("#wtb-exit-fs")?.addEventListener("click", () => toggleWindowFullscreen(false));
+$("#wtb-max")?.addEventListener("click", () => toggleWindowMaximize());
+$("#wtb-min")?.addEventListener("click", () => {
+  if (window.pywebview?.api?.minimize) window.pywebview.api.minimize();
+  else post("/api/window/control", { action: "minimize" }).catch(() => {});
+});
+$("#wtb-close")?.addEventListener("click", () => {
+  if (window.pywebview?.api?.close) window.pywebview.api.close();
+  else post("/api/window/control", { action: "close" }).catch(() => {});
+});
+const _wtbDrag = $("#wtb-drag");
+if (_wtbDrag) {
+  _wtbDrag.addEventListener("mousedown", e => {
+    if (e.button !== 0 || e.detail >= 2) return;
+    if (WIN_FS.active) return;
+    e.preventDefault();
+    if (window.pywebview?.api?.start_drag) {
+      window.pywebview.api.start_drag();
+    } else {
+      post("/api/window/control", { action: "drag" }).catch(() => {});
+    }
+    if (WIN_FS.maximized) {
+      const onUp = () => {
+        window.removeEventListener("mouseup", onUp);
+        setTimeout(_winInitState, 40);
+      };
+      window.addEventListener("mouseup", onUp);
+    }
+  });
+  _wtbDrag.addEventListener("dblclick", () => toggleWindowMaximize());
+}
+document.querySelectorAll("#win-resize-handles .w-rsz").forEach(el => {
+  el.addEventListener("mousedown", e => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const edge = el.dataset.edge;
+    if (!edge) return;
+    if (window.pywebview?.api?.start_resize) {
+      window.pywebview.api.start_resize(edge);
+    } else {
+      post("/api/window/control", { action: "resize", value: edge }).catch(() => {});
+    }
+  });
+});
+window.addEventListener("keydown", e => {
+  if (e.key === "F11") {
+    e.preventDefault();
+    toggleWindowFullscreen();
+  } else if (e.key === "Escape" && WIN_FS.desktop && WIN_FS.active && !document.fullscreenElement) {
+    const hasModal = !!document.querySelector(".modal.on, .cmp-modal.on");
+    if (!hasModal) toggleWindowFullscreen(false);
+  }
+});
+document.addEventListener("fullscreenchange", () => {
+  const hasEl = !!document.fullscreenElement;
+  if (hasEl) {
+    WIN_FS.beforeElFs = WIN_FS.active;
+    post("/api/window/fullscreen", { fullscreen: true }).then(r => {
+      if (r && r.desktop) { WIN_FS.desktop = true; WIN_FS.active = !!r.fullscreen; _winSyncChrome(); }
+    }).catch(() => {});
+  } else {
+    if (WIN_FS.desktop && !WIN_FS.beforeElFs) {
+      post("/api/window/fullscreen", { fullscreen: false }).then(r => {
+        if (r && r.desktop) { WIN_FS.active = !!r.fullscreen; if (r.maximized !== undefined) WIN_FS.maximized = !!r.maximized; _winSyncChrome(); }
+      }).catch(() => {});
+    } else if (!WIN_FS.desktop) {
+      WIN_FS.active = false;
+      _winSyncChrome();
+    }
+  }
+});
+window.addEventListener("message", ev => {
+  const d = ev && ev.data;
+  if (!d || d.type !== "dc-fullscreen") return;
+  if (d.action === "toggle") toggleWindowFullscreen();
+  else if (d.action === "enter") {
+    WIN_FS.beforeElFs = WIN_FS.active;
+    toggleWindowFullscreen(true);
+  } else if (d.action === "exit" && !WIN_FS.beforeElFs) {
+    toggleWindowFullscreen(false);
+  }
+});
+
+// ================= 文件系统管理（虚拟目录树 + 直连真实文件与伴生资产操作） =================
+const FM = {
+  items: [],
+  roots: [],
+  diskTree: [],
+  vfolders: [],
+  summary: null,
+  filterType: "smart",     // "smart" | "vfolder" | "disk"
+  filterKey: "all",        // smart key | vfolder id | disk dir path
+  viewMode: "list",        // "list" | "grid"
+  selectedIds: new Set(),
+  activeId: null,
+  activeDetail: null,
+  dragIds: [],
+};
+
+function _fmFmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+  return (n / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+}
+function _fmAxes(it) {
+  if (!it || !it.funscript_axes) return [];
+  if (Array.isArray(it.funscript_axes)) return it.funscript_axes;
+  if (typeof it.funscript_axes === "string") {
+    try {
+      const p = JSON.parse(it.funscript_axes);
+      if (Array.isArray(p)) return p;
+    } catch {}
+    return it.funscript_axes.split(",").map(s => s.trim()).filter(Boolean);
+  }
+  return [];
+}
+function fmPrompt(title, defaultVal = "", desc = "") {
+  return new Promise(resolve => {
+    const m = $("#fm-prompt-modal");
+    const t = $("#fm-prompt-title");
+    const d = $("#fm-prompt-desc");
+    const inp = $("#fm-prompt-input");
+    const okBtn = $("#fm-prompt-ok");
+    const cBtn = $("#fm-prompt-cancel");
+    if (!m || !inp) { resolve(null); return; }
+    t.textContent = title || "输入";
+    if (desc) { d.textContent = desc; d.style.display = ""; }
+    else { d.textContent = ""; d.style.display = "none"; }
+    inp.value = defaultVal || "";
+    m.style.display = "flex";
+    const done = val => {
+      m.style.display = "none";
+      okBtn.onclick = null; cBtn.onclick = null; m.onclick = null; inp.onkeydown = null;
+      resolve(val);
+    };
+    okBtn.onclick = () => done(inp.value);
+    cBtn.onclick = () => done(null);
+    m.onclick = e => { if (e.target === m) done(null); };
+    inp.onkeydown = e => {
+      if (e.key === "Enter") { e.preventDefault(); done(inp.value); }
+      else if (e.key === "Escape") { e.preventDefault(); done(null); }
+    };
+    setTimeout(() => { inp.focus(); inp.select(); }, 20);
+  });
+}
+function _fmNorm(p) {
+  return String(p || "").replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+}
+function _fmVFolderDescendants(fid) {
+  const set = new Set([Number(fid)]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const f of FM.vfolders) {
+      if (f.parent_id != null && set.has(Number(f.parent_id)) && !set.has(Number(f.id))) {
+        set.add(Number(f.id));
+        changed = true;
+      }
+    }
+  }
+  return set;
+}
+function _fmVFolderFullPath(fid) {
+  const map = new Map(FM.vfolders.map(f => [Number(f.id), f]));
+  const parts = [];
+  let cur = map.get(Number(fid));
+  let guard = 0;
+  while (cur && guard++ < 20) {
+    parts.unshift(cur.name);
+    cur = cur.parent_id != null ? map.get(Number(cur.parent_id)) : null;
+  }
+  return parts.join(" / ");
+}
+
+async function fmLoadOverview(keepActive = true) {
+  const d = await api("/api/fs/overview");
+  if (!d || !d.ok) {
+    const wrap = $("#fm-list-wrap");
+    if (wrap) wrap.innerHTML = `<div class="fm-insp-empty">${esc((d && d.error) || "请先在设置页配置缓存目录")}</div>`;
+    return;
+  }
+  FM.items = d.items || [];
+  FM.roots = d.roots || [];
+  FM.diskTree = d.disk_tree || [];
+  FM.vfolders = d.virtual_folders || [];
+  FM.summary = d.summary || {};
+  const validIds = new Set(FM.items.map(x => x.id));
+  for (const id of [...FM.selectedIds]) if (!validIds.has(id)) FM.selectedIds.delete(id);
+  if (!keepActive || !validIds.has(FM.activeId)) {
+    FM.activeId = null;
+    FM.activeDetail = null;
+  }
+  fmRenderStats();
+  fmRenderTrees();
+  fmRenderList();
+  if (FM.activeId != null) await fmLoadInspector(FM.activeId);
+  else fmRenderInspector();
+}
+
+function fmRenderStats() {
+  const el = $("#fm-stats");
+  if (!el || !FM.summary) return;
+  const s = FM.summary;
+  el.innerHTML = `
+    <span class="fm-stat-pill">视频 ${s.total_videos || 0}</span>
+    <span class="fm-stat-pill">总占用 ${_fmFmtBytes(s.total_video_bytes)}</span>
+    <span class="fm-stat-pill ${(s.total_cache_bytes || 0) > 200*1024*1024 ? "warn" : ""}">缓存 ${_fmFmtBytes(s.total_cache_bytes)}</span>
+    ${(s.missing_count || 0) > 0 ? `<span class="fm-stat-pill bad">⚠ 缺失 ${s.missing_count}</span>` : ""}
+  `;
+}
+
+function fmRenderTrees() {
+  const s = FM.summary || {};
+  const unfiled = FM.items.filter(x => !(x.vfolder_ids && x.vfolder_ids.length)).length;
+  const smarts = [
+    { key: "all", icon: "🗂", name: "全部文件", cnt: s.total_videos || 0 },
+    { key: "unfiled", icon: "📥", name: "未归入虚拟目录", cnt: unfiled },
+    { key: "with_script", icon: "📜", name: "已有伴生脚本", cnt: s.with_script_count || 0 },
+    { key: "no_script", icon: "📄", name: "暂无脚本", cnt: s.without_script_count || 0 },
+    { key: "has_cache", icon: "⚡", name: "含 AI / 骨盆缓存", cnt: s.with_ai_or_pelvis || 0 },
+    { key: "missing", icon: "⚠", name: "源文件缺失", cnt: s.missing_count || 0 },
+  ];
+  $("#fm-smart-list").innerHTML = smarts.map(x => `
+    <div class="fm-node ${FM.filterType === "smart" && FM.filterKey === x.key ? "active" : ""}" data-fm-smart="${x.key}">
+      <span>${x.icon}</span>
+      <span class="fm-node-name">${x.name}</span>
+      <span class="fm-node-cnt">${x.cnt}</span>
+    </div>
+  `).join("");
+
+  // 虚拟目录树
+  const vfEl = $("#fm-vfolder-tree");
+  if (!FM.vfolders.length) {
+    vfEl.innerHTML = `<div class="muted" style="font-size:11px;padding:4px 8px">暂无虚拟目录，点右上角「＋ 新建」可自由归类整理（不改动硬盘路径）</div>`;
+  } else {
+    const byParent = new Map();
+    for (const f of FM.vfolders) {
+      const pk = f.parent_id == null ? 0 : Number(f.parent_id);
+      if (!byParent.has(pk)) byParent.set(pk, []);
+      byParent.get(pk).push(f);
+    }
+    const vfLines = [];
+    const walkVf = (pid, depth) => {
+      for (const f of (byParent.get(pid) || [])) {
+        const desc = _fmVFolderDescendants(f.id);
+        const cnt = FM.items.filter(it => (it.vfolder_ids || []).some(v => desc.has(Number(v)))).length;
+        const active = FM.filterType === "vfolder" && Number(FM.filterKey) === Number(f.id);
+        vfLines.push(`
+          <div class="fm-node ${active ? "active" : ""}" style="padding-left:${8 + depth * 14}px" data-fm-vf="${f.id}">
+            <span>📁</span>
+            <span class="fm-node-name" title="${esc(f.name)}">${esc(f.name)}</span>
+            <span class="fm-node-cnt">${cnt}</span>
+            <span class="fm-node-acts">
+              <button type="button" class="fm-ico-btn" data-vf-add="${f.id}" title="新建子目录">+</button>
+              <button type="button" class="fm-ico-btn" data-vf-ren="${f.id}" title="重命名">✎</button>
+              <button type="button" class="fm-ico-btn bad" data-vf-del="${f.id}" title="删除虚拟目录（不删视频）">✕</button>
+            </span>
+          </div>
+        `);
+        walkVf(Number(f.id), depth + 1);
+      }
+    };
+    walkVf(0, 0);
+    vfEl.innerHTML = vfLines.join("");
+  }
+
+  // 已导入真实目录树
+  const diskEl = $("#fm-disk-tree");
+  if (!FM.diskTree.length) {
+    diskEl.innerHTML = `<div class="muted" style="font-size:11px;padding:4px 8px">尚未添加导入目录，点右上角「＋ 添加」</div>`;
+  } else {
+    const dLines = [];
+    const walkDisk = (node, depth) => {
+      const active = FM.filterType === "disk" && _fmNorm(FM.filterKey) === _fmNorm(node.path);
+      const label = node.is_root ? node.path : node.name;
+      dLines.push(`
+        <div class="fm-node ${active ? "active" : ""}" style="padding-left:${8 + depth * 13}px;${node.exists ? "" : "opacity:.55"}" data-fm-disk="${esc(node.path)}">
+          <span>${node.is_root ? "💾" : "📂"}</span>
+          <span class="fm-node-name" title="${esc(node.path)}">${esc(label)}</span>
+          <span class="fm-node-cnt">${node.total_count}</span>
+          <span class="fm-node-acts">
+            <button type="button" class="fm-ico-btn" data-dk-mkdir="${esc(node.path)}" title="在此新建真实子文件夹">+</button>
+            <button type="button" class="fm-ico-btn" data-dk-open="${esc(node.path)}" title="在资源管理器中打开">↗</button>
+            ${node.is_root && !node.inferred ? `<button type="button" class="fm-ico-btn bad" data-dk-rmroot="${esc(node.path)}" title="移除导入根目录（不删硬盘文件）">✕</button>` : ""}
+          </span>
+        </div>
+      `);
+      for (const ch of (node.children || [])) walkDisk(ch, depth + 1);
+    };
+    for (const root of FM.diskTree) walkDisk(root, 0);
+    diskEl.innerHTML = dLines.join("");
+  }
+
+  // 拖拽目标绑定：拖到虚拟目录 = 归入；拖到真实目录 = 移动真实文件及伴生脚本
+  document.querySelectorAll("#fm-vfolder-tree .fm-node[data-fm-vf]").forEach(el => {
+    el.addEventListener("dragover", e => { e.preventDefault(); el.classList.add("drag-over"); });
+    el.addEventListener("dragleave", () => el.classList.remove("drag-over"));
+    el.addEventListener("drop", async e => {
+      e.preventDefault(); el.classList.remove("drag-over");
+      const fid = Number(el.getAttribute("data-fm-vf"));
+      if (!FM.dragIds.length || !fid) return;
+      const r = await post("/api/fs/vfolder/assign", { video_ids: FM.dragIds, folder_id: fid });
+      if (!r.ok) { alert(r.error || "归入失败"); return; }
+      FM.dragIds = [];
+      await fmLoadOverview(true);
+    });
+  });
+  document.querySelectorAll("#fm-disk-tree .fm-node[data-fm-disk]").forEach(el => {
+    el.addEventListener("dragover", e => { e.preventDefault(); el.classList.add("drag-over"); });
+    el.addEventListener("dragleave", () => el.classList.remove("drag-over"));
+    el.addEventListener("drop", async e => {
+      e.preventDefault(); el.classList.remove("drag-over");
+      const dest = el.getAttribute("data-fm-disk");
+      const ids = [...FM.dragIds];
+      FM.dragIds = [];
+      if (!ids.length || !dest) return;
+      if (!confirm(`确定将选中的 ${ids.length} 个视频及其同级全部 .funscript 真实移动到：\n${dest}\n\n（数据库路径会自动同步更新）`)) return;
+      await fmDoRealMove(ids, dest);
+    });
+  });
+}
+
+function _fmFilteredItems() {
+  let list = FM.items;
+  if (FM.filterType === "smart") {
+    if (FM.filterKey === "unfiled") list = list.filter(x => !(x.vfolder_ids && x.vfolder_ids.length));
+    else if (FM.filterKey === "with_script") list = list.filter(x => x.funscript_count > 0);
+    else if (FM.filterKey === "no_script") list = list.filter(x => !x.funscript_count);
+    else if (FM.filterKey === "has_cache") list = list.filter(x => x.has_ai_cache || x.has_pelvis_cache);
+    else if (FM.filterKey === "missing") list = list.filter(x => !x.exists);
+  } else if (FM.filterType === "vfolder") {
+    const desc = _fmVFolderDescendants(FM.filterKey);
+    list = list.filter(x => (x.vfolder_ids || []).some(v => desc.has(Number(v))));
+  } else if (FM.filterType === "disk") {
+    const base = _fmNorm(FM.filterKey);
+    list = list.filter(x => {
+      const d = _fmNorm(x.dir);
+      return d === base || d.startsWith(base + "\\");
+    });
+  }
+  const q = ($("#fm-search")?.value || "").trim().toLowerCase();
+  if (q) {
+    list = list.filter(x =>
+      x.name.toLowerCase().includes(q) ||
+      x.dir.toLowerCase().includes(q) ||
+      _fmAxes(x).some(a => String(a).toLowerCase().includes(q))
+    );
+  }
+  const sort = $("#fm-sort")?.value || "mtime_desc";
+  const out = [...list];
+  if (sort === "name_asc") out.sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+  else if (sort === "size_desc") out.sort((a, b) => (b.size || 0) - (a.size || 0));
+  else if (sort === "cache_desc") out.sort((a, b) => (b.cache_bytes || 0) - (a.cache_bytes || 0));
+  else if (sort === "dur_desc") out.sort((a, b) => (b.duration || 0) - (a.duration || 0));
+  else out.sort((a, b) => (b.mtime_ts || 0) - (a.mtime_ts || 0));
+  return out;
+}
+
+function fmUpdateCrumbAndBatch(visibleItems) {
+  const crumb = $("#fm-crumb");
+  if (crumb) {
+    if (FM.filterType === "smart") {
+      const map = { all: "🗂 全部文件", unfiled: "📥 未归入虚拟目录", with_script: "📜 已有伴生脚本", no_script: "📄 暂无脚本", has_cache: "⚡ 含 AI / 骨盆缓存", missing: "⚠ 源文件缺失" };
+      crumb.textContent = `${map[FM.filterKey] || "文件管理"} (${visibleItems.length})`;
+    } else if (FM.filterType === "vfolder") {
+      crumb.textContent = `📂 ${_fmVFolderFullPath(FM.filterKey) || "虚拟目录"} (${visibleItems.length})`;
+    } else {
+      crumb.textContent = `💾 ${FM.filterKey} (${visibleItems.length})`;
+    }
+  }
+  const bar = $("#fm-batch");
+  if (bar) {
+    bar.classList.toggle("show", FM.selectedIds.size > 0);
+    $("#fm-batch-cnt").textContent = `已选 ${FM.selectedIds.size} 项`;
+    const unvf = $("#fm-batch-unvfolder");
+    if (unvf) unvf.style.display = FM.filterType === "vfolder" ? "" : "none";
+  }
+}
+
+function fmRenderList() {
+  const wrap = $("#fm-list-wrap");
+  if (!wrap) return;
+  const list = _fmFilteredItems();
+  fmUpdateCrumbAndBatch(list);
+  if (!list.length) {
+    wrap.innerHTML = `<div class="fm-insp-empty">当前视图下没有匹配的视频文件</div>`;
+    return;
+  }
+  const vfMap = new Map(FM.vfolders.map(f => [Number(f.id), f.name]));
+  if (FM.viewMode === "grid") {
+    wrap.innerHTML = `<div class="fm-grid">${list.map(it => {
+      const sel = FM.selectedIds.has(it.id);
+      const act = FM.activeId === it.id;
+      const axHtml = _fmAxes(it).slice(0, 6).map(a => `<span class="fm-tag ax">${esc(a)}</span>`).join("");
+      return `
+        <div class="fm-card ${act ? "selected" : ""}" draggable="true" data-fm-id="${it.id}">
+          <div class="fm-card-img">
+            <input type="checkbox" class="fm-card-chk" data-fm-chk="${it.id}" ${sel ? "checked" : ""}>
+            <img loading="lazy" src="/api/thumb/${it.id}" alt="">
+          </div>
+          <div class="fm-card-body">
+            <div class="fm-fname" title="${esc(it.name)}">${it.exists ? "" : '<span class="fm-tag miss">缺失</span> '}${esc(it.name)}</div>
+            <div class="muted" style="font-size:11px;display:flex;justify-content:space-between">
+              <span>${_fmFmtBytes(it.size)} · ${fmtDurationSec(it.duration)}</span>
+              <span>缓存 ${_fmFmtBytes(it.cache_bytes)}</span>
+            </div>
+            <div class="fm-tags">${axHtml || '<span class="muted" style="font-size:10px">无脚本</span>'}</div>
+          </div>
+        </div>
+      `;
+    }).join("")}</div>`;
+  } else {
+    wrap.innerHTML = `
+      <table class="fm-table">
+        <thead>
+          <tr>
+            <th style="width:28px"><input type="checkbox" id="fm-chk-all" ${list.length && list.every(x => FM.selectedIds.has(x.id)) ? "checked" : ""}></th>
+            <th style="width:66px">预览</th>
+            <th>文件名 / 路径 / 虚拟归类</th>
+            <th style="width:82px">体积</th>
+            <th style="width:64px">时长</th>
+            <th style="width:150px">伴生脚本</th>
+            <th style="width:92px">缓存占用</th>
+            <th style="width:138px">直连操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${list.map(it => {
+            const sel = FM.selectedIds.has(it.id);
+            const act = FM.activeId === it.id;
+            const vfHtml = (it.vfolder_ids || []).map(fid => `<span class="fm-tag">📁 ${esc(vfMap.get(Number(fid)) || fid)}</span>`).join("");
+            const axHtml = _fmAxes(it).map(a => `<span class="fm-tag ax">${esc(a)}</span>`).join("");
+            const cTags = [it.has_ai_cache ? "AI" : "", it.has_pelvis_cache ? "骨盆" : ""].filter(Boolean).join("/");
+            return `
+              <tr class="fm-row ${act ? "selected" : ""} ${it.exists ? "" : "missing"}" draggable="true" data-fm-id="${it.id}">
+                <td><input type="checkbox" data-fm-chk="${it.id}" ${sel ? "checked" : ""}></td>
+                <td><img class="fm-thumb" loading="lazy" src="/api/thumb/${it.id}" alt=""></td>
+                <td>
+                  <div class="fm-fname" title="${esc(it.name)}">${it.exists ? "" : '<span class="fm-tag miss">源文件缺失</span> '}${esc(it.name)}</div>
+                  <div class="fm-fdir" title="${esc(it.dir)}">${esc(it.dir)}</div>
+                  ${vfHtml ? `<div class="fm-tags">${vfHtml}</div>` : ""}
+                </td>
+                <td style="font-variant-numeric:tabular-nums">${it.exists ? _fmFmtBytes(it.size) : "-"}</td>
+                <td style="font-variant-numeric:tabular-nums">${fmtDurationSec(it.duration)}</td>
+                <td><div class="fm-tags">${axHtml || '<span class="muted" style="font-size:11px">无</span>'}</div></td>
+                <td style="font-variant-numeric:tabular-nums">
+                  <span>${_fmFmtBytes(it.cache_bytes)}</span>
+                  ${cTags ? `<div><span class="fm-tag cache">${cTags}</span></div>` : ""}
+                </td>
+                <td>
+                  <div class="fm-quick">
+                    <button type="button" class="ghost" data-fm-act="play" data-id="${it.id}" title="播放">▶</button>
+                    <button type="button" class="ghost" data-fm-act="edit" data-id="${it.id}" title="脚本编辑器">✎</button>
+                    <button type="button" class="ghost" data-fm-act="pelvis" data-id="${it.id}" title="骨盆随动">🦴</button>
+                    <button type="button" class="ghost" data-fm-act="reveal" data-id="${it.id}" title="在资源管理器中定位">📂</button>
+                  </div>
+                </td>
+              </tr>
+            `;
+          }).join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
+  // 行拖拽开始
+  wrap.querySelectorAll("[draggable='true'][data-fm-id]").forEach(el => {
+    el.addEventListener("dragstart", e => {
+      const id = Number(el.getAttribute("data-fm-id"));
+      FM.dragIds = FM.selectedIds.has(id) ? [...FM.selectedIds] : [id];
+      e.dataTransfer.effectAllowed = "move";
+      try { e.dataTransfer.setData("text/plain", FM.dragIds.join(",")); } catch {}
+    });
+  });
+}
+
+async function fmLoadInspector(videoId) {
+  FM.activeId = Number(videoId);
+  const insp = $("#fm-inspector");
+  if (!insp) return;
+  const d = await api("/api/fs/item/" + videoId);
+  if (!d || !d.ok) {
+    FM.activeDetail = null;
+    fmRenderInspector();
+    return;
+  }
+  FM.activeDetail = d;
+  fmRenderInspector();
+}
+
+function fmRenderInspector() {
+  const insp = $("#fm-inspector");
+  if (!insp) return;
+  const d = FM.activeDetail;
+  if (!d) {
+    insp.innerHTML = `<div class="fm-insp-empty">点击任意视频查看完整关联资产<br><span style="opacity:.7">（支持联动重命名、真实移动、伴生脚本管理、历史备份与缓存精准清理；也可直接拖拽视频到左侧虚拟目录或真实目录）</span></div>`;
+    return;
+  }
+  const vfSet = new Set((d.vfolder_ids || []).map(Number));
+  const c = d.cache || {};
+  insp.innerHTML = `
+    <div class="fm-insp-sec">
+      <div class="fm-insp-title">
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(d.name)}">${esc(d.name)}</span>
+        ${d.exists ? "" : '<span class="fm-tag miss">缺失</span>'}
+      </div>
+      <div style="aspect-ratio:16/9;background:#080a0f;border-radius:7px;overflow:hidden;border:1px solid var(--line)">
+        <img src="/api/thumb/${d.id}" style="width:100%;height:100%;object-fit:contain;display:block">
+      </div>
+      <div class="row" style="gap:5px;flex-wrap:wrap">
+        <button type="button" class="small" id="fm-in-play">▶ 播放</button>
+        <button type="button" class="ghost small" id="fm-in-edit">✎ 脚本编辑</button>
+        <button type="button" class="ghost small" id="fm-in-pelvis">🦴 骨盆随动</button>
+        <button type="button" class="ghost small" id="fm-in-reveal">📂 定位文件</button>
+      </div>
+      <div class="fm-insp-kv">
+        <span>真实路径</span><b>${esc(d.path)}</b>
+        <span>文件体积</span><b>${d.exists ? _fmFmtBytes(d.size) : "源文件不存在"}</b>
+        <span>画面参数</span><b>${d.width}×${d.height} · ${d.fps ? d.fps.toFixed(1) + " FPS" : "-"} · ${fmtDurationSec(d.duration)}</b>
+        <span>修改时间</span><b>${esc(d.mtime || "-")}</b>
+      </div>
+      <div class="row" style="gap:5px;flex-wrap:wrap;padding-top:4px;border-top:1px solid #1d2332">
+        ${d.exists ? `<button type="button" class="ghost small" id="fm-in-rename" title="同步重命名视频本体及全部同级 .funscript">✏ 联动重命名</button>` : ""}
+        ${d.exists ? `<button type="button" class="ghost small" id="fm-in-move" title="将视频与全部伴生脚本移动到其他目录">📦 真实移动</button>` : ""}
+        ${!d.exists ? `<button type="button" class="small" id="fm-in-relink">🔗 重新定位源文件</button>` : ""}
+        <button type="button" class="ghost small" id="fm-in-rmlib">🗑 移出库</button>
+        <button type="button" class="btn-danger small" id="fm-in-recycle">♻ 回收站</button>
+      </div>
+    </div>
+
+    <div class="fm-insp-sec">
+      <div class="fm-insp-title">
+        <span>📂 虚拟目录归属</span>
+        <button type="button" class="ghost small" id="fm-in-newvf" style="padding:2px 6px;font-size:11px">＋ 新建</button>
+      </div>
+      ${FM.vfolders.length ? `
+        <div class="fm-vf-checks">
+          ${FM.vfolders.map(f => {
+            const on = vfSet.has(Number(f.id));
+            return `<label class="fm-vf-chip ${on ? "on" : ""}" data-in-vf="${f.id}">
+              <input type="checkbox" ${on ? "checked" : ""} style="display:none">
+              <span>${on ? "✓ " : ""}${esc(_fmVFolderFullPath(f.id))}</span>
+            </label>`;
+          }).join("")}
+        </div>
+      ` : `<div class="muted" style="font-size:11px">暂无虚拟目录，点击「＋ 新建」创建</div>`}
+    </div>
+
+    <div class="fm-insp-sec">
+      <div class="fm-insp-title">
+        <span>📜 伴生脚本 (${(d.scripts || []).length} 个 · ${_fmFmtBytes(d.script_bytes)})</span>
+        <button type="button" class="ghost small" id="fm-in-impscript" style="padding:2px 7px;font-size:11px">＋ 导入脚本</button>
+      </div>
+      <div class="fm-insp-list">
+        ${(d.scripts || []).length ? d.scripts.map(sp => `
+          <div class="fm-asset-row">
+            <span class="fm-tag ax">${esc(sp.axis)}</span>
+            <span class="fm-asset-name" title="${esc(sp.path)}">${esc(sp.name)}</span>
+            <span class="fm-asset-sz">${_fmFmtBytes(sp.size)}</span>
+            <button type="button" class="fm-ico-btn" data-sp-open="${esc(sp.path)}" title="资源管理器定位">📂</button>
+            <button type="button" class="fm-ico-btn bad" data-sp-del="${esc(sp.path)}" title="删除到回收站">✕</button>
+          </div>
+        `).join("") : `<div class="muted" style="font-size:11px">当前同级目录暂无 .funscript 脚本</div>`}
+      </div>
+      ${d.source_backup && d.source_backup.exists ? `
+        <div class="fm-asset-row" style="margin-top:2px">
+          <span class="fm-asset-name" title="${esc(d.source_backup.path)}">🔒 源脚本备份 (${d.source_backup.count} 文件)</span>
+          <span class="fm-asset-sz">${_fmFmtBytes(d.source_backup.bytes)}</span>
+          <button type="button" class="fm-ico-btn" data-sp-open="${esc(d.source_backup.path)}" title="打开源备份目录">📂</button>
+        </div>
+      ` : ""}
+    </div>
+
+    <div class="fm-insp-sec">
+      <div class="fm-insp-title">
+        <span>🧹 缓存与历史备份 (${_fmFmtBytes(c.total_cache_bytes)})</span>
+        <button type="button" class="ghost small" id="fm-in-clean-all" style="padding:2px 7px;font-size:11px" ${(c.total_cache_bytes || 0) ? "" : "disabled"}>全清缓存</button>
+      </div>
+      <div class="fm-insp-list">
+        <div class="fm-asset-row">
+          <span class="fm-asset-name">🎬 预览与缩略图缓存 (${c.media_count || 0})</span>
+          <span class="fm-asset-sz">${_fmFmtBytes(c.media_bytes)}</span>
+          <button type="button" class="fm-ico-btn" data-cln-scope="media" ${(c.media_bytes || 0) ? "" : "disabled"}>清</button>
+        </div>
+        <div class="fm-asset-row">
+          <span class="fm-asset-name">✨ AI 脚本信号缓存 (${c.ai_count || 0})</span>
+          <span class="fm-asset-sz">${_fmFmtBytes(c.ai_bytes)}</span>
+          <button type="button" class="fm-ico-btn" data-cln-scope="ai" ${(c.ai_bytes || 0) ? "" : "disabled"}>清</button>
+        </div>
+        <div class="fm-asset-row">
+          <span class="fm-asset-name">🦴 骨盆 GVHMR 缓存 (${c.pelvis_count || 0})</span>
+          <span class="fm-asset-sz">${_fmFmtBytes(c.pelvis_bytes)}</span>
+          <button type="button" class="fm-ico-btn" data-cln-scope="pelvis" ${(c.pelvis_bytes || 0) ? "" : "disabled"}>清</button>
+        </div>
+        <div class="fm-asset-row">
+          <span class="fm-asset-name">🕘 写回历史版本 (${(d.history && d.history.count) || 0} 版)</span>
+          <span class="fm-asset-sz">${_fmFmtBytes(c.history_bytes)}</span>
+          <button type="button" class="fm-ico-btn" data-cln-scope="history" ${(c.history_bytes || 0) ? "" : "disabled"}>清</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  // 绑定右侧检查器操作
+  $("#fm-in-play")?.addEventListener("click", () => switchView("player", { videoId: d.id, autoplay: true }));
+  $("#fm-in-edit")?.addEventListener("click", () => { loadFunscriptTool(d.id); switchView("funscript", { skipLoad: true }); });
+  $("#fm-in-pelvis")?.addEventListener("click", async () => { await switchView("pelvis"); await _pelvisSelectVideo(d.id); });
+  $("#fm-in-reveal")?.addEventListener("click", () => post("/api/fs/disk/reveal", { path: d.path }));
+  $("#fm-in-rename")?.addEventListener("click", async () => {
+    const next = await fmPrompt("联动重命名视频与伴生脚本", d.stem, `输入新文件名（不含扩展名 ${d.ext}，同级全部 .funscript 将自动同步改名）`);
+    if (!next || next.trim() === d.stem) return;
+    const r = await post("/api/fs/disk/rename", { video_id: d.id, new_stem: next.trim() });
+    if (!r.ok) { alert(r.error || "重命名失败"); return; }
+    markDataDirty();
+    await fmLoadOverview(true);
+    if (r.renamed_scripts && r.renamed_scripts.length) {
+      alert(`已重命名为：${r.name}\n同步重命名脚本 ${r.renamed_scripts.length} 个`);
+    }
+  });
+  $("#fm-in-move")?.addEventListener("click", async () => {
+    const picked = await post("/api/pick_folder", {});
+    let dest = picked && picked.ok ? picked.path : "";
+    if (!dest) {
+      if (picked && picked.error === "已取消") return;
+      dest = (await fmPrompt("真实移动到目标目录", d.dir, "输入目标文件夹完整路径（同级 .funscript 将一起移动）")) || "";
+    }
+    if (!dest.trim()) return;
+    await fmDoRealMove([d.id], dest.trim());
+  });
+  $("#fm-in-relink")?.addEventListener("click", async () => {
+    const picked = await post("/api/pick_files", {});
+    let np = picked && picked.ok && picked.paths && picked.paths[0] ? picked.paths[0] : "";
+    if (!np) {
+      if (picked && picked.error === "已取消") return;
+      np = (await fmPrompt("重新定位源文件", d.path, "输入新的本地视频完整路径")) || "";
+    }
+    if (!np.trim()) return;
+    const r = await post("/api/fs/disk/relink", { video_id: d.id, new_path: np.trim() });
+    if (!r.ok) { alert(r.error || "重新关联失败"); return; }
+    markDataDirty();
+    await fmLoadOverview(true);
+  });
+  $("#fm-in-rmlib")?.addEventListener("click", () => fmDoDelete([d.id], "library_only"));
+  $("#fm-in-recycle")?.addEventListener("click", () => fmDoDelete([d.id], "recycle"));
+  $("#fm-in-newvf")?.addEventListener("click", async () => {
+    const name = await fmPrompt("新建虚拟目录", "", "创建后会自动将当前视频归入该虚拟目录（不影响硬盘路径）");
+    if (!name || !name.trim()) return;
+    const r = await post("/api/fs/vfolder/create", { name: name.trim(), parent_id: null });
+    if (!r.ok) { alert(r.error || "创建失败"); return; }
+    await post("/api/fs/vfolder/assign", { video_ids: [d.id], folder_id: r.folder.id });
+    await fmLoadOverview(true);
+  });
+  insp.querySelectorAll("[data-in-vf]").forEach(lbl => {
+    lbl.addEventListener("click", async e => {
+      e.preventDefault();
+      const fid = Number(lbl.getAttribute("data-in-vf"));
+      const next = new Set((d.vfolder_ids || []).map(Number));
+      if (next.has(fid)) next.delete(fid); else next.add(fid);
+      const r = await post("/api/fs/vfolder/assign", { video_id: d.id, folder_ids: [...next] });
+      if (!r.ok) { alert(r.error || "更新失败"); return; }
+      await fmLoadOverview(true);
+    });
+  });
+  $("#fm-in-impscript")?.addEventListener("click", async () => {
+    const picked = await post("/api/pick_files", {});
+    if (!picked || !picked.ok || !picked.paths || !picked.paths.length) return;
+    const r = await post("/api/fs/script/import", { video_id: d.id, paths: picked.paths });
+    if (!r.ok) { alert(r.error || "导入失败"); return; }
+    markDataDirty();
+    await fmLoadOverview(true);
+    alert(`已导入脚本：${(r.copied || []).join("、") || "无有效 .funscript"}`);
+  });
+  insp.querySelectorAll("[data-sp-open]").forEach(btn => {
+    btn.addEventListener("click", () => post("/api/fs/disk/reveal", { path: btn.getAttribute("data-sp-open") }));
+  });
+  insp.querySelectorAll("[data-sp-del]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const sp = btn.getAttribute("data-sp-del");
+      if (!confirm(`确定将伴生脚本移入 Windows 回收站？\n${sp}`)) return;
+      const r = await post("/api/fs/script/delete", { video_id: d.id, script_path: sp });
+      if (!r.ok) { alert(r.error || "删除失败"); return; }
+      markDataDirty();
+      await fmLoadOverview(true);
+    });
+  });
+  insp.querySelectorAll("[data-cln-scope]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const sc = btn.getAttribute("data-cln-scope");
+      const r = await post("/api/fs/cache/clean", { video_ids: [d.id], scopes: [sc] });
+      if (!r.ok) { alert(r.error || "清理失败"); return; }
+      await fmLoadOverview(true);
+    });
+  });
+  $("#fm-in-clean-all")?.addEventListener("click", async () => {
+    if (!confirm(`确定清理「${d.name}」的全部缓存与历史备份？（不会影响原视频与当前脚本）`)) return;
+    const r = await post("/api/fs/cache/clean", { video_ids: [d.id], scopes: ["ai", "pelvis", "history", "media"] });
+    if (!r.ok) { alert(r.error || "清理失败"); return; }
+    await fmLoadOverview(true);
+    alert(`已释放 ${_fmFmtBytes(r.freed_bytes)}（清理 ${r.deleted_files} 个文件）`);
+  });
+}
+
+async function fmDoRealMove(ids, destDir) {
+  const r = await post("/api/fs/disk/move", { video_ids: ids, dest_dir: destDir });
+  if (!r.ok) { alert(r.error || "移动失败"); return; }
+  markDataDirty();
+  await fmLoadOverview(true);
+  const movedN = (r.moved || []).length;
+  const errTxt = (r.errors && r.errors.length) ? ("\n\n跳过/失败：\n" + r.errors.join("\n")) : "";
+  alert(`已移动 ${movedN} 个视频及全部伴生脚本至：\n${destDir}${errTxt}`);
+}
+
+async function fmDoDelete(ids, mode) {
+  const msg = mode === "recycle"
+    ? `确定将选中的 ${ids.length} 个视频及其同级 .funscript 移入 Windows 回收站，并同步清除库记录与缓存？\n（可在系统回收站恢复）`
+    : `确定将选中的 ${ids.length} 个视频移出库并清理应用缓存？\n（硬盘上的原视频文件不会被删除）`;
+  if (!confirm(msg)) return;
+  const r = await post("/api/fs/disk/delete", { video_ids: ids, mode });
+  if (!r.ok) { alert(r.error || "删除失败"); return; }
+  ids.forEach(i => FM.selectedIds.delete(i));
+  markDataDirty();
+  await fmLoadOverview(false);
+}
+
+// 顶栏与树交互绑定
+(function initFileManagerBindings() {
+  $("#fm-refresh-btn")?.addEventListener("click", () => fmLoadOverview(true));
+  $("#fm-search")?.addEventListener("input", () => fmRenderList());
+  $("#fm-sort")?.addEventListener("change", () => fmRenderList());
+  $("#fm-toggle-insp")?.addEventListener("click", () => {
+    $("#fm-inspector")?.classList.toggle("collapsed");
+  });
+  $("#fm-view-seg")?.addEventListener("click", e => {
+    const b = e.target.closest("button[data-fmode]");
+    if (!b) return;
+    FM.viewMode = b.getAttribute("data-fmode");
+    $("#fm-view-seg").querySelectorAll("button").forEach(x => x.classList.toggle("on", x === b));
+    fmRenderList();
+  });
+
+  $("#fm-new-vfolder")?.addEventListener("click", async () => {
+    const name = await fmPrompt("新建虚拟目录", "", "虚拟目录仅用于逻辑整理，不改动硬盘真实路径");
+    if (!name || !name.trim()) return;
+    const r = await post("/api/fs/vfolder/create", { name: name.trim(), parent_id: null });
+    if (!r.ok) { alert(r.error || "创建失败"); return; }
+    await fmLoadOverview(true);
+  });
+  $("#fm-add-root")?.addEventListener("click", async () => {
+    const picked = await post("/api/pick_folder", {});
+    let p = picked && picked.ok ? picked.path : "";
+    if (!p) {
+      if (picked && picked.error === "已取消") return;
+      p = (await fmPrompt("添加导入根目录", "", "输入要导入的本地文件夹路径")) || "";
+    }
+    if (!p.trim()) return;
+    const r = await post("/api/library/add", { path: p.trim() });
+    if (!r.ok) { alert(r.error || "添加失败"); return; }
+    markDataDirty();
+    await fmLoadOverview(true);
+  });
+
+  // 左侧树点击委托
+  $("#fm-tree")?.addEventListener("click", async e => {
+    const btnAddVf = e.target.closest("[data-vf-add]");
+    if (btnAddVf) {
+      e.stopPropagation();
+      const pid = Number(btnAddVf.getAttribute("data-vf-add"));
+      const name = await fmPrompt("新建子虚拟目录", "", `上级目录：${_fmVFolderFullPath(pid)}`);
+      if (!name || !name.trim()) return;
+      const r = await post("/api/fs/vfolder/create", { name: name.trim(), parent_id: pid });
+      if (!r.ok) { alert(r.error || "创建失败"); return; }
+      await fmLoadOverview(true);
+      return;
+    }
+    const btnRenVf = e.target.closest("[data-vf-ren]");
+    if (btnRenVf) {
+      e.stopPropagation();
+      const fid = Number(btnRenVf.getAttribute("data-vf-ren"));
+      const cur = FM.vfolders.find(x => Number(x.id) === fid);
+      const name = await fmPrompt("重命名虚拟目录", cur ? cur.name : "");
+      if (!name || !name.trim()) return;
+      const r = await post("/api/fs/vfolder/rename", { id: fid, name: name.trim() });
+      if (!r.ok) { alert(r.error || "重命名失败"); return; }
+      await fmLoadOverview(true);
+      return;
+    }
+    const btnDelVf = e.target.closest("[data-vf-del]");
+    if (btnDelVf) {
+      e.stopPropagation();
+      const fid = Number(btnDelVf.getAttribute("data-vf-del"));
+      if (!confirm("确定删除此虚拟目录及其子目录？（仅移除归类，绝不删除视频文件）")) return;
+      await post("/api/fs/vfolder/delete", { id: fid });
+      if (FM.filterType === "vfolder" && Number(FM.filterKey) === fid) {
+        FM.filterType = "smart"; FM.filterKey = "all";
+      }
+      await fmLoadOverview(true);
+      return;
+    }
+    const btnMkdir = e.target.closest("[data-dk-mkdir]");
+    if (btnMkdir) {
+      e.stopPropagation();
+      const pdir = btnMkdir.getAttribute("data-dk-mkdir");
+      const name = await fmPrompt("新建真实子文件夹", "", `将直接在硬盘创建子目录于：\n${pdir}`);
+      if (!name || !name.trim()) return;
+      const r = await post("/api/fs/disk/mkdir", { parent_dir: pdir, name: name.trim() });
+      if (!r.ok) { alert(r.error || "创建失败"); return; }
+      await fmLoadOverview(true);
+      return;
+    }
+    const btnOpen = e.target.closest("[data-dk-open]");
+    if (btnOpen) {
+      e.stopPropagation();
+      post("/api/fs/disk/reveal", { path: btnOpen.getAttribute("data-dk-open") });
+      return;
+    }
+    const btnRmRoot = e.target.closest("[data-dk-rmroot]");
+    if (btnRmRoot) {
+      e.stopPropagation();
+      const rp = btnRmRoot.getAttribute("data-dk-rmroot");
+      if (!confirm(`从导入根目录列表移除：\n${rp}\n（不会删除硬盘文件）`)) return;
+      await post("/api/library/remove", { path: rp });
+      if (FM.filterType === "disk") { FM.filterType = "smart"; FM.filterKey = "all"; }
+      markDataDirty();
+      await fmLoadOverview(true);
+      return;
+    }
+
+    const sm = e.target.closest("[data-fm-smart]");
+    if (sm) { FM.filterType = "smart"; FM.filterKey = sm.getAttribute("data-fm-smart"); fmRenderTrees(); fmRenderList(); return; }
+    const vf = e.target.closest("[data-fm-vf]");
+    if (vf) { FM.filterType = "vfolder"; FM.filterKey = Number(vf.getAttribute("data-fm-vf")); fmRenderTrees(); fmRenderList(); return; }
+    const dk = e.target.closest("[data-fm-disk]");
+    if (dk) { FM.filterType = "disk"; FM.filterKey = dk.getAttribute("data-fm-disk"); fmRenderTrees(); fmRenderList(); return; }
+  });
+
+  // 中栏列表点击与双击委托
+  $("#fm-list-wrap")?.addEventListener("click", async e => {
+    const chkAll = e.target.closest("#fm-chk-all");
+    if (chkAll) {
+      const list = _fmFilteredItems();
+      if (chkAll.checked) list.forEach(x => FM.selectedIds.add(x.id));
+      else list.forEach(x => FM.selectedIds.delete(x.id));
+      fmRenderList();
+      return;
+    }
+    const chk = e.target.closest("input[data-fm-chk]");
+    if (chk) {
+      e.stopPropagation();
+      const id = Number(chk.getAttribute("data-fm-chk"));
+      if (chk.checked) FM.selectedIds.add(id); else FM.selectedIds.delete(id);
+      fmUpdateCrumbAndBatch(_fmFilteredItems());
+      return;
+    }
+    const actBtn = e.target.closest("button[data-fm-act]");
+    if (actBtn) {
+      e.stopPropagation();
+      const act = actBtn.getAttribute("data-fm-act");
+      const id = Number(actBtn.getAttribute("data-id"));
+      const item = FM.items.find(x => x.id === id);
+      if (act === "play") switchView("player", { videoId: id, autoplay: true });
+      else if (act === "edit") { loadFunscriptTool(id); switchView("funscript", { skipLoad: true }); }
+      else if (act === "pelvis") { await switchView("pelvis"); await _pelvisSelectVideo(id); }
+      else if (act === "reveal" && item) post("/api/fs/disk/reveal", { path: item.path });
+      return;
+    }
+    const row = e.target.closest("[data-fm-id]");
+    if (row) {
+      const id = Number(row.getAttribute("data-fm-id"));
+      FM.activeId = id;
+      $("#fm-inspector")?.classList.remove("collapsed");
+      fmRenderList();
+      await fmLoadInspector(id);
+    }
+  });
+  $("#fm-list-wrap")?.addEventListener("dblclick", e => {
+    if (e.target.closest("input, button")) return;
+    const row = e.target.closest("[data-fm-id]");
+    if (row) switchView("player", { videoId: Number(row.getAttribute("data-fm-id")), autoplay: true });
+  });
+
+  // 批量操作栏
+  $("#fm-batch-all")?.addEventListener("click", () => {
+    _fmFilteredItems().forEach(x => FM.selectedIds.add(x.id));
+    fmRenderList();
+  });
+  $("#fm-batch-clear")?.addEventListener("click", () => {
+    FM.selectedIds.clear();
+    fmRenderList();
+  });
+  $("#fm-batch-vfolder")?.addEventListener("click", async () => {
+    const ids = [...FM.selectedIds];
+    if (!ids.length) return;
+    if (!FM.vfolders.length) {
+      const name = await fmPrompt("新建虚拟目录并归入", "", `当前暂无虚拟目录，输入名称后自动归入已选 ${ids.length} 个视频`);
+      if (!name || !name.trim()) return;
+      const cr = await post("/api/fs/vfolder/create", { name: name.trim(), parent_id: null });
+      if (!cr.ok) { alert(cr.error || "创建失败"); return; }
+      await post("/api/fs/vfolder/assign", { video_ids: ids, folder_id: cr.folder.id });
+      await fmLoadOverview(true);
+      return;
+    }
+    const menu = FM.vfolders.map((f, i) => `${i + 1}. ${_fmVFolderFullPath(f.id)}`).join("\n");
+    const ans = await fmPrompt(`归入虚拟目录（已选 ${ids.length} 项）`, "1", `请输入目标虚拟目录序号：\n${menu}`);
+    if (!ans) return;
+    const idx = parseInt(ans, 10) - 1;
+    if (!FM.vfolders[idx]) { alert("序号无效"); return; }
+    const r = await post("/api/fs/vfolder/assign", { video_ids: ids, folder_id: FM.vfolders[idx].id });
+    if (!r.ok) { alert(r.error || "归入失败"); return; }
+    await fmLoadOverview(true);
+  });
+  $("#fm-batch-unvfolder")?.addEventListener("click", async () => {
+    if (FM.filterType !== "vfolder" || !FM.selectedIds.size) return;
+    await post("/api/fs/vfolder/unassign", { video_ids: [...FM.selectedIds], folder_id: Number(FM.filterKey) });
+    FM.selectedIds.clear();
+    await fmLoadOverview(true);
+  });
+  $("#fm-batch-move")?.addEventListener("click", async () => {
+    const ids = [...FM.selectedIds];
+    if (!ids.length) return;
+    const picked = await post("/api/pick_folder", {});
+    let dest = picked && picked.ok ? picked.path : "";
+    if (!dest) {
+      if (picked && picked.error === "已取消") return;
+      dest = (await fmPrompt("批量真实移动到目标目录", "", "输入目标文件夹完整路径")) || "";
+    }
+    if (!dest.trim()) return;
+    if (!confirm(`确定将选中的 ${ids.length} 个视频及全部伴生 .funscript 真实移动到：\n${dest.trim()}`)) return;
+    await fmDoRealMove(ids, dest.trim());
+    FM.selectedIds.clear();
+  });
+  $("#fm-batch-clean")?.addEventListener("click", async () => {
+    const ids = [...FM.selectedIds];
+    if (!ids.length) return;
+    if (!confirm(`确定清理已选 ${ids.length} 个视频的全部缓存（缩略图/预览、AI 信号、骨盆 GVHMR、历史备份）？\n（不会影响原视频与当前生效脚本）`)) return;
+    const r = await post("/api/fs/cache/clean", { video_ids: ids, scopes: ["ai", "pelvis", "history", "media"] });
+    if (!r.ok) { alert(r.error || "清理失败"); return; }
+    await fmLoadOverview(true);
+    alert(`已释放 ${_fmFmtBytes(r.freed_bytes)}（清理 ${r.deleted_files} 个文件）`);
+  });
+  $("#fm-batch-rmlib")?.addEventListener("click", () => fmDoDelete([...FM.selectedIds], "library_only"));
+  $("#fm-batch-recycle")?.addEventListener("click", () => fmDoDelete([...FM.selectedIds], "recycle"));
+})();
+
 // ---- 启动 ----
-(async function init(){ await refreshConfig(); OSR_BRIDGE.refresh(); if (st.configured) { switchView("library"); } })();
+(async function init(){ await _winInitState(); await refreshConfig(); OSR_BRIDGE.refresh(); if (st.configured) { switchView("library"); } })();
 </script>
 </body>
 </html>
