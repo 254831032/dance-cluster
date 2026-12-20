@@ -804,8 +804,9 @@ class Store:
     def rename_group(self, group_type: str, key: int, name: str) -> None:
         name = (name or "").strip()
         self.conn.execute(
-            "UPDATE groups SET name = ?, renamed = 1 WHERE group_type = ? AND group_key = ?",
-            (name, group_type, int(key)),
+            "INSERT INTO groups (group_type, group_key, name, renamed) VALUES (?, ?, ?, 1) "
+            "ON CONFLICT(group_type, group_key) DO UPDATE SET name = excluded.name, renamed = 1",
+            (group_type, int(key), name),
         )
         self.conn.commit()
 
@@ -862,12 +863,15 @@ class Store:
             f"SELECT id, name, status, funscript_count, funscript_axes, {col} AS gkey FROM videos "
             f"WHERE {col} IS NOT NULL ORDER BY {col}, name"
         ).fetchall()
-        named = {
-            r["group_key"]: r["name"]
-            for r in self.conn.execute(
-                "SELECT group_key, name FROM groups WHERE group_type = ?", (group_type,)
-            )
-        }
+        named: dict[int, str] = {}
+        renamed_map: dict[int, bool] = {}
+        for r in self.conn.execute(
+            "SELECT group_key, name, renamed FROM groups WHERE group_type = ?", (group_type,)
+        ):
+            gk = int(r["group_key"])
+            if r["name"]:
+                named[gk] = r["name"]
+            renamed_map[gk] = bool(r["renamed"])
         grouped: dict[int, dict] = {}
         for r in rows:
             k = int(r["gkey"])
@@ -883,6 +887,7 @@ class Store:
             out.append({
                 "key": k,
                 "name": named.get(k) or Path(members[0]["name"]).stem,
+                "renamed": renamed_map.get(k, False),
                 "members": members,
             })
         return out

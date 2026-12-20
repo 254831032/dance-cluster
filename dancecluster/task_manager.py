@@ -23,6 +23,7 @@ KIND_LABELS: dict[str, str] = {
     "dance": "动作分组",
     "scriptgen": "生成多轴脚本",
     "pelvis": "骨盆随动提取",
+    "music_id": "联网识曲",
 }
 
 STAGE_LABELS: dict[str, str] = {
@@ -58,6 +59,10 @@ PHASE_TEMPLATES: dict[str, list[tuple[str, str]]] = {
         ("extracting", "GVHMR + SMPL 3D"),
         ("grouping", "双向 LK 光流"),
         ("finalizing", "融合与落盘"),
+    ],
+    "music_id": [
+        ("extracting", "联网识曲"),
+        ("finalizing", "汇总结果"),
     ],
 }
 
@@ -104,6 +109,11 @@ def build_task_title(kind: str, payload: dict) -> str:
         if ids:
             return f"批量生成多轴脚本（{len(ids)} 个视频）"
         return "生成多轴脚本"
+    if kind == "music_id":
+        gkeys = payload.get("group_keys") or []
+        if gkeys:
+            return f"批量联网识曲（{len(gkeys)} 个音频分组）"
+        return "批量联网识曲"
     return KIND_LABELS.get(kind, kind)
 
 

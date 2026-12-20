@@ -66,6 +66,15 @@ try:
 except Exception:
     pass
 
+# shazamio / shazamio_core（按需联网听歌识曲，含 Rust 原生扩展）
+for _sh_pkg in ("shazamio", "shazamio_core"):
+    try:
+        _d, _b, _h = collect_all(_sh_pkg)
+        datas += _d
+        binaries += _b
+    except Exception:
+        pass
+
 # pywebview 的 JS 资源 + 平台后端
 datas += collect_data_files("webview", includes=["js/*.js", "js/lib/*.js"])
 hiddenimports_webview = ["webview", "bottle", "proxy_tools"]
@@ -102,6 +111,13 @@ hiddenimports = [
     "scipy.interpolate",
     "scipy.ndimage",
     "scipy.signal",
+    "dancecluster.music_id",
+    "requests",
+    "shazamio",
+    "shazamio_core",
+    "aiohttp",
+    "aiohttp_retry",
+    "pydantic",
     "dancecluster.scriptgen",
     "dancecluster.scriptgen.runtime",
     "dancecluster.scriptgen.shot_detect",

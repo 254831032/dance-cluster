@@ -27,7 +27,7 @@ from pathlib import Path
 
 from flask import Flask, Response, jsonify, request, send_file
 
-from . import config, db, ffmpeg, flow, fs_manager, funscript, osr, pipeline, pose, scriptgen, scripts, task_manager
+from . import config, db, ffmpeg, flow, fs_manager, funscript, music_id, osr, pipeline, pose, scriptgen, scripts, task_manager
 from .config import AppConfig
 from .db import Store, _now
 
@@ -684,6 +684,137 @@ def _run_pelvis_task(ctx: task_manager.TaskContext, payload: dict) -> None:
     })
 
 
+def _run_music_id_task(ctx: task_manager.TaskContext, payload: dict) -> None:
+    """按需联网识别音频分组歌名（每组仅抽 1 个代表视频 12 秒，不扫描全库）。
+
+    默认 auto_rename=False：只产出候选识别结果供用户在「音频分组」确认写回。
+    """
+    gkeys = [int(k) for k in (payload.get("group_keys") or [])]
+    auto_rename = bool(payload.get("auto_rename", False))
+    force_rename = bool(payload.get("force_rename", False))
+    proxy = str(payload.get("proxy") or "").strip() or None
+    engine = str(payload.get("engine") or "").strip() or None
+    total = len(gkeys)
+    if total == 0:
+        ctx.set_phase("finalizing", "没有需要识别的音频分组")
+        ctx.set_detail({
+            "summary": {"total": 0, "done": 0, "skipped": 0, "error": 0, "pending": 0},
+            "videos": [],
+            "candidates": [],
+        })
+        return
+
+    eff_engine = engine or music_id.load_acr_config()["engine"]
+    ctx.set_phase("extracting", f"准备联网识曲（{eff_engine} · 共 {total} 个分组）", total=total)
+    matched_cnt = 0
+    missed_cnt = 0
+    err_cnt = 0
+    items = []
+    candidates = []
+    store = _store()
+    try:
+        cur_names = {int(g["key"]): g["name"] for g in store.groups_overview("music")}
+
+        def _flush_detail() -> None:
+            ctx.set_detail({
+                "summary": {
+                    "total": total,
+                    "done": matched_cnt,
+                    "skipped": missed_cnt,
+                    "error": err_cnt,
+                    "pending": max(0, total - matched_cnt - missed_cnt - err_cnt),
+                },
+                "videos": items,
+                "candidates": candidates,
+            })
+
+        for idx, gk in enumerate(gkeys, start=1):
+            ctx.check_cancel()
+            cur_name = cur_names.get(gk, f"音乐组 {gk}")
+            ctx.progress(idx - 1, total, f"正在识别音频分组 #{gk} ({cur_name}) [{idx}/{total}]", "extracting")
+            try:
+                res = music_id.recognize_music_group(
+                    store,
+                    gk,
+                    auto_rename=auto_rename,
+                    force_rename=force_rename,
+                    proxy=proxy,
+                    cancel_check=ctx.check_cancel,
+                    engine=eff_engine,
+                )
+                if res.get("matched"):
+                    matched_cnt += 1
+                    disp = res.get("display_name") or ""
+                    rt = f" [{res['route']}]" if res.get("route") else ""
+                    ctx.log(f"✓ 组 #{gk} ({cur_name}) → {disp}{rt}")
+                    items.append({
+                        "id": int(res.get("rep_video_id") or 0),
+                        "name": f"组 #{gk} → {disp}",
+                        "status": "ok",
+                    })
+                    candidates.append({
+                        "group_key": gk,
+                        "current_name": cur_name,
+                        "matched": True,
+                        "display_name": disp,
+                        "title": res.get("title") or "",
+                        "artist": res.get("artist") or "",
+                        "genre": res.get("genre") or "",
+                        "album": res.get("album") or "",
+                        "provider": res.get("provider") or "",
+                        "route": res.get("route") or "",
+                        "score": res.get("score"),
+                        "rep_video_id": int(res.get("rep_video_id") or 0),
+                        "rep_video_name": res.get("rep_video_name") or "",
+                        "sample_sec": float(res.get("sample_sec") or 0.0),
+                        "applied": bool(res.get("renamed")),
+                    })
+                else:
+                    missed_cnt += 1
+                    ctx.log(f"○ 组 #{gk} ({cur_name}) 未识别到曲目")
+                    items.append({
+                        "id": int(res.get("rep_video_id") or 0),
+                        "name": f"组 #{gk} ({cur_name}) 未命中",
+                        "status": "skipped",
+                    })
+            except task_manager.TaskCancelled:
+                _flush_detail()
+                raise
+            except Exception as exc:
+                err_cnt += 1
+                ctx.log(f"✗ 组 #{gk} ({cur_name}) 识别失败：{exc}")
+                items.append({
+                    "id": 0,
+                    "name": f"组 #{gk} ({cur_name})",
+                    "status": "error",
+                    "error": str(exc),
+                })
+
+            _flush_detail()
+            ctx.progress(idx, total, f"已处理 {idx}/{total}（命中 {matched_cnt} · 未命中 {missed_cnt}）", "extracting")
+            # 纯 ACRCloud/腾讯云商业接口只需短间隔 0.5s；含 Shazam 时保持 2.5s 礼貌间隔
+            if idx < total:
+                chunks = 2 if eff_engine in ("acrcloud", "tencent", "acr_then_tencent") else 10
+                for _ in range(chunks):
+                    ctx.check_cancel()
+                    time.sleep(0.25)
+    finally:
+        store.close()
+
+    ctx.set_phase("finalizing", f"识曲完成：命中 {matched_cnt} / {total}（待确认写回）")
+    ctx.set_detail({
+        "summary": {
+            "total": total,
+            "done": matched_cnt,
+            "skipped": missed_cnt,
+            "error": err_cnt,
+            "pending": 0,
+        },
+        "videos": items,
+        "candidates": candidates,
+    })
+
+
 _task_mgr = task_manager.TaskManager(
     store_factory=_store,
     runners={
@@ -691,6 +822,7 @@ _task_mgr = task_manager.TaskManager(
         "dance": _run_dance_task,
         "scriptgen": _run_scriptgen_task,
         "pelvis": _run_pelvis_task,
+        "music_id": _run_music_id_task,
     },
 )
 
@@ -762,6 +894,8 @@ def get_config():
         "suggested": _writable_default_cache(),
         "model": s.get("model", "heavy"),
         "models": [{"value": k, "label": v} for k, v in config.MODEL_LABELS.items()],
+        "acr": music_id.load_acr_config(),
+        "tencent": music_id.load_tencent_config(),
     })
 
 
@@ -1328,6 +1462,244 @@ def groups_rename():
     try:
         store.rename_group(gtype, key, name)
         return jsonify({"ok": True})
+    finally:
+        store.close()
+
+
+@app.post("/api/music/acr_config")
+def music_acr_config():
+    """保存 ACRCloud 凭据与默认联网识曲引擎配置。"""
+    body = request.get_json(force=True, silent=True) or {}
+    s = config.load_settings()
+    if "host" in body:
+        host = str(body.get("host") or "").strip()
+        if host.startswith("http://") or host.startswith("https://"):
+            host = host.split("://", 1)[1].split("/", 1)[0].strip()
+        s["acr_host"] = host or music_id.DEFAULT_ACR_HOST
+    if "access_key" in body:
+        s["acr_access_key"] = str(body.get("access_key") or "").strip()
+    if "access_secret" in body:
+        s["acr_access_secret"] = str(body.get("access_secret") or "").strip()
+    if "engine" in body:
+        eng = str(body.get("engine") or "").strip()
+        if eng in music_id.VALID_ENGINES:
+            s["music_id_engine"] = eng
+    config.save_settings(s)
+    return jsonify({"ok": True, "acr": music_id.load_acr_config()})
+
+
+@app.post("/api/music/acr_test")
+def music_acr_test():
+    """即时校验 ACRCloud Host / Access Key / Access Secret 鉴权是否有效。"""
+    body = request.get_json(force=True, silent=True) or {}
+    cfg = music_id.load_acr_config(body)
+    proxy = str(body.get("proxy") or "").strip() or None
+    res = music_id.test_acrcloud_connection(
+        host=cfg["host"],
+        access_key=cfg["access_key"],
+        access_secret=cfg["access_secret"],
+        proxy=proxy,
+    )
+    return jsonify(res), (200 if res.get("ok") else 400)
+
+
+@app.post("/api/music/tencent_config")
+def music_tencent_config():
+    """保存腾讯云 MPS 音乐识别凭据与 COS 临时中转桶配置。"""
+    body = request.get_json(force=True, silent=True) or {}
+    s = config.load_settings()
+    if "secret_id" in body:
+        s["tc_secret_id"] = str(body.get("secret_id") or "").strip()
+    if "secret_key" in body:
+        s["tc_secret_key"] = str(body.get("secret_key") or "").strip()
+    if "cos_bucket" in body:
+        s["tc_cos_bucket"] = str(body.get("cos_bucket") or "").strip()
+    if "cos_region" in body:
+        s["tc_cos_region"] = str(body.get("cos_region") or "").strip()
+    if "engine" in body:
+        eng = str(body.get("engine") or "").strip()
+        if eng in music_id.VALID_ENGINES:
+            s["music_id_engine"] = eng
+    config.save_settings(s)
+    return jsonify({"ok": True, "tencent": music_id.load_tencent_config()})
+
+
+@app.post("/api/music/tencent_test")
+def music_tencent_test():
+    """零费用检测腾讯云 MPS 模板 21 权限与 COS 存储桶状态。"""
+    body = request.get_json(force=True, silent=True) or {}
+    cfg = music_id.load_tencent_config(body)
+    proxy = str(body.get("proxy") or "").strip() or None
+    res = music_id.test_tencent_connection(
+        secret_id=cfg["secret_id"],
+        secret_key=cfg["secret_key"],
+        cos_bucket=cfg["cos_bucket"],
+        cos_region=cfg["cos_region"],
+        proxy=proxy,
+    )
+    return jsonify(res), (200 if res.get("ok") else 400)
+
+
+@app.post("/api/music/recognize_group")
+def music_recognize_group():
+    """单组按需联网识曲：仅从该音乐分组挑 1 个代表视频抽 12s 临时片段识别歌名。"""
+    body = request.get_json(force=True, silent=True) or {}
+    if "group_key" not in body:
+        return jsonify({"ok": False, "error": "缺少 group_key"}), 400
+    gkey = int(body.get("group_key"))
+    auto_rename = bool(body.get("auto_rename", True))
+    force_rename = bool(body.get("force_rename", True))
+    proxy = str(body.get("proxy") or "").strip() or None
+    engine = str(body.get("engine") or "").strip() or None
+    store = _store()
+    try:
+        res = music_id.recognize_music_group(
+            store,
+            gkey,
+            auto_rename=auto_rename,
+            force_rename=force_rename,
+            proxy=proxy,
+            engine=engine,
+        )
+        return jsonify({"ok": True, **res})
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 404
+    except FileNotFoundError as e:
+        return jsonify({"ok": False, "error": str(e)}), 404
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+    finally:
+        store.close()
+
+
+@app.post("/api/music/recognize_batch")
+def music_recognize_batch():
+    """批量联网识曲：仅针对未命名（或指定）音频分组，每组抽 1 个代表视频提交后台任务。
+
+    默认 auto_rename=False，识别完成后在「音频分组」页待确认列表供用户勾选写回。
+    """
+    body = request.get_json(force=True, silent=True) or {}
+    only_unrenamed = bool(body.get("only_unrenamed", True))
+    auto_rename = bool(body.get("auto_rename", False))
+    force_rename = bool(body.get("force_rename", not only_unrenamed))
+    limit = int(body.get("limit", 20) or 0)
+    proxy = str(body.get("proxy") or "").strip()
+    engine = str(body.get("engine") or "").strip() or music_id.load_acr_config()["engine"]
+    explicit_keys = body.get("group_keys")
+
+    if engine == "acrcloud" and not music_id.load_acr_config()["configured"]:
+        return jsonify({"ok": False, "error": "尚未配置 ACRCloud 凭据，请先到「设置」中填写 Host、Access Key 和 Access Secret"}), 400
+    if engine == "tencent" and not music_id.load_tencent_config()["configured"]:
+        return jsonify({"ok": False, "error": "尚未配置腾讯云凭据，请先到「设置」中填写 SecretId 和 SecretKey"}), 400
+
+    store = _store()
+    try:
+        groups_list = store.groups_overview("music")
+    finally:
+        store.close()
+
+    if explicit_keys is not None:
+        valid = {int(g["key"]) for g in groups_list}
+        target_keys = [int(k) for k in explicit_keys if int(k) in valid]
+    else:
+        target_keys = [
+            int(g["key"]) for g in groups_list
+            if (not only_unrenamed) or (not g.get("renamed"))
+        ]
+        if limit > 0:
+            target_keys = target_keys[:limit]
+
+    if not target_keys:
+        return jsonify({"ok": False, "error": "没有符合条件的未命名音频分组"}), 400
+
+    eng_label = {
+        "acrcloud": "ACRCloud",
+        "shazam": "Shazam",
+        "tencent": "腾讯云MPS",
+        "shazam_then_acr": "Shazam→ACR",
+        "acr_then_shazam": "ACR→Shazam",
+        "shazam_then_tencent": "Shazam→腾讯云",
+        "acr_then_tencent": "ACR→腾讯云",
+    }.get(engine, engine)
+    tid = _task_mgr.submit(
+        "music_id",
+        {
+            "group_keys": target_keys,
+            "auto_rename": auto_rename,
+            "force_rename": force_rename,
+            "proxy": proxy,
+            "engine": engine,
+        },
+        title=f"批量联网识曲·{eng_label}（{len(target_keys)} 个音频分组）",
+    )
+    return jsonify({"ok": True, "task_id": tid, "total": len(target_keys)})
+
+
+@app.post("/api/music/apply_renames")
+def music_apply_renames():
+    """批量确认写回音频分组名称。"""
+    body = request.get_json(force=True, silent=True) or {}
+    raw_items = body.get("items") or []
+    if not isinstance(raw_items, list) or not raw_items:
+        return jsonify({"ok": False, "error": "没有需要写回的分组"}), 400
+    store = _store()
+    applied = []
+    try:
+        for it in raw_items:
+            if not isinstance(it, dict):
+                continue
+            try:
+                gk = int(it.get("group_key"))
+            except (TypeError, ValueError):
+                continue
+            name = str(it.get("name") or "").strip()
+            if not name:
+                continue
+            store.rename_group("music", gk, name)
+            applied.append({"group_key": gk, "name": name})
+        return jsonify({"ok": True, "applied": len(applied), "items": applied})
+    finally:
+        store.close()
+
+
+@app.get("/api/music/last_id_candidates")
+def music_last_id_candidates():
+    """读取最近一次批量联网识曲的候选结果，结合当前组名标记是否已写回。"""
+    try:
+        store = _store()
+    except RuntimeError:
+        return jsonify({"ok": True, "task_id": None, "candidates": [], "summary": None})
+    try:
+        row = store.conn.execute(
+            "SELECT id, state, detail FROM tasks WHERE kind = 'music_id' "
+            "AND state IN ('done', 'canceled', 'failed') ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if row is None or not row["detail"]:
+            return jsonify({"ok": True, "task_id": None, "candidates": [], "summary": None})
+        detail = json.loads(row["detail"])
+        raw_cands = detail.get("candidates") or []
+        cur_groups = {int(g["key"]): g for g in store.groups_overview("music")}
+        out = []
+        for c in raw_cands:
+            gk = int(c.get("group_key", -1))
+            if gk not in cur_groups:
+                continue
+            cg = cur_groups[gk]
+            disp = str(c.get("display_name") or "").strip()
+            already_same = bool(cg.get("renamed")) and (cg.get("name") == disp)
+            out.append({
+                **c,
+                "current_name": cg.get("name") or c.get("current_name") or "",
+                "group_renamed": bool(cg.get("renamed")),
+                "applied": bool(c.get("applied")) or already_same,
+            })
+        return jsonify({
+            "ok": True,
+            "task_id": int(row["id"]),
+            "task_state": row["state"],
+            "candidates": out,
+            "summary": detail.get("summary"),
+        })
     finally:
         store.close()
 
@@ -3221,7 +3593,18 @@ INDEX_HTML = r"""<!doctype html>
   .group-preview .play { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; font-size:13px; color:#fff; background:rgba(0,0,0,.38); transition:background .15s; }
   .group-preview:hover .play { background:rgba(0,0,0,.6); }
   .empty { color:var(--dim); padding:30px 0; text-align:center; }
-  .settings-box { max-width:560px; margin:30px auto 0; }
+  .settings-layout { display:flex; align-items:flex-start; gap:18px; max-width:960px; margin:14px auto 0; }
+  .settings-nav { width:190px; flex-shrink:0; position:sticky; top:14px; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:10px 8px; display:flex; flex-direction:column; gap:4px; }
+  .settings-nav-title { font-size:11px; color:var(--dim); padding:4px 10px 6px; letter-spacing:.5px; }
+  .settings-tab { display:flex; align-items:center; gap:8px; width:100%; text-align:left; background:transparent; color:var(--dim); border:1px solid transparent; border-radius:8px; padding:9px 12px; font-size:13px; cursor:pointer; transition:background .15s, color .15s, border-color .15s; }
+  .settings-tab:hover { background:rgba(255,255,255,.04); color:var(--text); }
+  .settings-tab.active { background:rgba(91,140,255,.16); color:#fff; border-color:rgba(91,140,255,.45); font-weight:600; }
+  .settings-tab.danger.active { background:rgba(239,68,68,.14); color:#fca5a5; border-color:rgba(239,68,68,.4); }
+  .settings-content { flex:1; min-width:0; }
+  .settings-pane { display:none; }
+  .settings-pane.active { display:block; }
+  .settings-pane h2 { margin:0 0 6px; font-size:18px; }
+  .settings-card-gap { margin-top:14px; }
   .path-box { flex:1; background:#0c0f15; border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:13px; color:var(--dim); word-break:break-all; min-height:38px; }
   .path-box.set { color:var(--text); border-color:#33405a; }
   .modal { position:fixed; top:var(--tb-h); left:0; right:0; bottom:0; background:rgba(0,0,0,.62); display:flex; align-items:center; justify-content:center; z-index:100; }
@@ -3322,9 +3705,41 @@ INDEX_HTML = r"""<!doctype html>
 
   /* 任务中心页 */
   .tasks-head { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:6px; }
-  .group-search-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:0 0 14px; }
+  .group-search-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:0 0 10px; }
   .group-search-bar input { flex:1; max-width:420px; min-width:200px; }
   .group-search-bar .hidden { display:none; }
+  .music-id-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:0 0 14px; padding:8px 12px; border-radius:10px; border:1px solid var(--line); background:rgba(255,255,255,.025); }
+  .music-id-bar select { background:#1c222d; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:5px 8px; font-size:12px; }
+  .music-id-bar input { width:165px; font-size:12px; padding:5px 8px; }
+  .group-head-actions { display:flex; align-items:center; gap:6px; margin-left:auto; flex-shrink:0; }
+  .group-id-status { font-size:12px; color:var(--dim); max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .group-id-status.ok { color:var(--ok); }
+  .group-id-status.warn { color:var(--warn); }
+  .group-id-status.bad { color:var(--bad); }
+  .group-named-dot { width:6px; height:6px; border-radius:50%; background:var(--ok); flex-shrink:0; opacity:.8; }
+  .group-id-confirm { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:8px 0 2px; padding:8px 10px; border-radius:8px; border:1px solid rgba(75,208,138,.4); background:rgba(75,208,138,.08); }
+  .group-id-confirm .gic-label { font-size:11px; color:var(--ok); font-weight:600; white-space:nowrap; }
+  .group-id-confirm .gic-input { flex:1; min-width:220px; max-width:420px; padding:5px 8px; font-size:13px; border-color:rgba(75,208,138,.45); }
+  .group-id-confirm .gic-meta { font-size:11px; color:var(--dim); max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .group-id-confirm .gic-apply { background:var(--ok); color:#0b1410; border:none; font-weight:600; }
+  .group-id-confirm .gic-apply:hover { filter:brightness(1.08); }
+  .group-id-confirm.miss { border-color:rgba(240,180,41,.4); background:rgba(240,180,41,.07); }
+  .group-id-confirm.miss .gic-label { color:var(--warn); }
+  .group-id-confirm.err { border-color:rgba(239,68,68,.42); background:rgba(239,68,68,.07); }
+  .group-id-confirm.err .gic-label { color:var(--bad); }
+  .gic-switch-wrap { display:inline-flex; align-items:center; gap:5px; flex-wrap:wrap; }
+  .gic-retry-btn { font-size:11px; padding:3px 8px; }
+  .music-id-review { margin:0 0 14px; border:1px solid rgba(91,140,255,.42); border-radius:10px; background:linear-gradient(180deg, rgba(91,140,255,.08), rgba(16,20,28,.92)); padding:10px 12px; }
+  .music-id-review.hidden { display:none; }
+  .mir-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:8px; }
+  .mir-title { font-weight:600; font-size:13px; color:#dbeafe; }
+  .mir-list { max-height:260px; overflow-y:auto; display:flex; flex-direction:column; gap:6px; padding-right:4px; }
+  .mir-row { display:flex; align-items:center; gap:8px; padding:6px 8px; border-radius:8px; background:rgba(255,255,255,.03); border:1px solid var(--line); }
+  .mir-orig { font-size:12px; color:var(--dim); width:170px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex-shrink:0; }
+  .mir-arrow { color:var(--accent); font-size:12px; flex-shrink:0; }
+  .mir-name { flex:1; min-width:180px; padding:4px 8px; font-size:12px; }
+  .mir-meta { font-size:11px; color:var(--dim); max-width:160px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex-shrink:0; }
+  .mir-apply-btn { background:var(--ok); color:#0b1410; border:none; font-weight:600; }
   .member.search-hit { border-color:var(--accent); box-shadow:0 0 0 1px rgba(91,140,255,.55); background:rgba(91,140,255,.08); }
   .group-hit-badge { font-size:11px; padding:2px 7px; border-radius:999px; background:rgba(91,140,255,.18); color:#9bc0ff; border:1px solid rgba(91,140,255,.4); }
   .tasks-head h2 { margin:0; }
@@ -3621,30 +4036,98 @@ INDEX_HTML = r"""<!doctype html>
   <main>
     <!-- 设置 -->
     <div class="view" id="view-settings">
-      <div class="settings-box panel">
-        <h2>设置</h2>
-        <p class="sub">缓存目录用于存放数据库和中间文件，<b>必须设置</b>。</p>
-        <div class="row">
-          <div id="cache-dir" class="path-box">未选择缓存目录</div>
-          <button id="btn-pick-cache" class="ghost">选择…</button>
-          <button id="btn-default-cache" class="ghost">使用默认目录</button>
-          <button id="btn-save-cache">保存并启用</button>
+      <div class="settings-layout">
+        <div class="settings-nav" id="settings-nav">
+          <div class="settings-nav-title">设置分类</div>
+          <button type="button" class="settings-tab active" data-stab="general">📁 缓存目录</button>
+          <button type="button" class="settings-tab" data-stab="ui">🎛 界面与菜单</button>
+          <button type="button" class="settings-tab" data-stab="music-id">🎵 联网识曲</button>
+          <button type="button" class="settings-tab danger" data-stab="danger">⚠️ 数据管理</button>
         </div>
-        <p class="muted" id="cache-hint"></p>
-        <div class="row" style="margin-top:14px">
-          <label for="pose-model" style="margin-right:10px; white-space:nowrap">MediaPipe 模型</label>
-          <select id="pose-model" style="flex:1"></select>
-        </div>
-        <p class="muted">模型决定骨架精度与速度：Heavy 最准但慢、Full 均衡、Lite 最快但精度低。切换只影响之后新提取的视频，已完成的不会重新提取。</p>
-        <div class="row" style="margin-top:16px; padding-top:14px; border-top:1px solid var(--line); justify-content:space-between; flex-wrap:wrap;">
-          <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer; font-size:13px; color:var(--text);">
-            <input type="checkbox" id="opt-show-dance-nav" />
-            <span>显示「动作分组」菜单</span>
-          </label>
-          <span class="muted" style="font-size:12px">默认隐藏；开启后左侧导航栏显示「动作分组」入口</span>
-        </div>
-        <div class="row" style="margin-top:18px; padding-top:14px; border-top:1px solid var(--line)">
-          <button id="btn-clear" class="ghost" style="color:var(--bad)">清除全部数据（重新开始）</button>
+        <div class="settings-content">
+          <!-- 分类 1：缓存目录 -->
+          <div class="settings-pane panel active" data-spane="general">
+            <h2>缓存目录</h2>
+            <p class="sub">缓存目录用于存放数据库和中间文件，<b>必须设置</b>。</p>
+            <div class="row">
+              <div id="cache-dir" class="path-box">未选择缓存目录</div>
+              <button id="btn-pick-cache" class="ghost">选择…</button>
+              <button id="btn-default-cache" class="ghost">使用默认目录</button>
+              <button id="btn-save-cache">保存并启用</button>
+            </div>
+            <p class="muted" id="cache-hint"></p>
+          </div>
+
+          <!-- 分类 2：界面与菜单 -->
+          <div class="settings-pane panel" data-spane="ui">
+            <h2>界面与菜单</h2>
+            <p class="sub">自定义左侧导航栏与页面显示选项。</p>
+            <div class="row" style="justify-content:space-between; flex-wrap:wrap; padding:8px 0;">
+              <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer; font-size:13px; color:var(--text);">
+                <input type="checkbox" id="opt-show-dance-nav" />
+                <span>显示「动作分组」菜单</span>
+              </label>
+              <span class="muted" style="font-size:12px">默认隐藏；开启后左侧导航栏显示「动作分组」入口</span>
+            </div>
+          </div>
+
+          <!-- 分类 3：联网识曲 -->
+          <div class="settings-pane" data-spane="music-id">
+            <div class="panel" id="acr-settings-section">
+              <h2 style="font-size:16px">🎵 ACRCloud 凭据</h2>
+              <p class="sub" style="margin-bottom:10px">请填写 ACRCloud 控制台「音频及视频识别」项目内的 Host / Access Key / Access Secret。</p>
+              <div class="row" style="margin-top:8px">
+                <label for="acr-host" style="width:100px; flex-shrink:0; font-size:12px; color:var(--dim)">Host</label>
+                <input type="text" id="acr-host" placeholder="例如 identify-cn-north-1.acrcloud.cn" style="flex:1" autocomplete="off">
+              </div>
+              <div class="row" style="margin-top:8px">
+                <label for="acr-ak" style="width:100px; flex-shrink:0; font-size:12px; color:var(--dim)">Access Key</label>
+                <input type="text" id="acr-ak" placeholder="项目的 Access Key" style="flex:1" autocomplete="off">
+              </div>
+              <div class="row" style="margin-top:8px">
+                <label for="acr-sk" style="width:100px; flex-shrink:0; font-size:12px; color:var(--dim)">Access Secret</label>
+                <input type="password" id="acr-sk" placeholder="项目的 Access Secret" style="flex:1" autocomplete="off">
+                <label class="muted" style="font-size:12px; cursor:pointer; white-space:nowrap"><input type="checkbox" id="acr-sk-show"> 显示</label>
+              </div>
+              <div class="row" style="margin-top:12px">
+                <button type="button" id="btn-acr-save" class="small">保存 ACRCloud 配置</button>
+                <button type="button" id="btn-acr-test" class="ghost small">🔌 测试连接</button>
+                <span class="muted" id="acr-status" style="font-size:12px"></span>
+              </div>
+            </div>
+            <div class="panel settings-card-gap" id="tc-settings-section">
+              <h2 style="font-size:16px">🎵 腾讯云 MPS（QQ音乐曲库）</h2>
+              <p class="sub" style="margin-bottom:10px">基于模板 21 听歌识曲，需 1 个 COS 存储桶中转 12 秒临时音频（识别后自动删除）。</p>
+              <div class="row" style="margin-top:8px">
+                <label for="tc-sid" style="width:100px; flex-shrink:0; font-size:12px; color:var(--dim)">SecretId</label>
+                <input type="text" id="tc-sid" placeholder="腾讯云 API SecretId" style="flex:1" autocomplete="off">
+              </div>
+              <div class="row" style="margin-top:8px">
+                <label for="tc-skey" style="width:100px; flex-shrink:0; font-size:12px; color:var(--dim)">SecretKey</label>
+                <input type="password" id="tc-skey" placeholder="腾讯云 API SecretKey" style="flex:1" autocomplete="off">
+                <label class="muted" style="font-size:12px; cursor:pointer; white-space:nowrap"><input type="checkbox" id="tc-skey-show"> 显示</label>
+              </div>
+              <div class="row" style="margin-top:8px">
+                <label for="tc-bucket" style="width:100px; flex-shrink:0; font-size:12px; color:var(--dim)">COS 桶名</label>
+                <input type="text" id="tc-bucket" placeholder="留空自动探测首个 COS 桶（如 demo-1250000000）" style="flex:1" autocomplete="off">
+                <input type="text" id="tc-region" placeholder="地域（如 ap-guangzhou）" style="width:180px" autocomplete="off">
+              </div>
+              <div class="row" style="margin-top:12px">
+                <button type="button" id="btn-tc-save" class="small">保存腾讯云配置</button>
+                <button type="button" id="btn-tc-test" class="ghost small">🔌 测试连接</button>
+                <span class="muted" id="tc-status" style="font-size:12px"></span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 分类 4：数据管理 -->
+          <div class="settings-pane panel" data-spane="danger">
+            <h2>数据管理</h2>
+            <p class="sub">重置本地索引数据库与缓存文件（不会删除你的原始视频文件）。</p>
+            <div class="row" style="margin-top:12px">
+              <button id="btn-clear" class="ghost" style="color:var(--bad); border-color:rgba(239,68,68,.4)">清除全部数据（重新开始）</button>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -3719,12 +4202,31 @@ INDEX_HTML = r"""<!doctype html>
     <!-- 音频分组 -->
     <div class="view" id="view-music">
       <h2>音频分组</h2>
-      <p class="sub">按背景音乐分组。组名默认取组内一个视频的文件名，可点击改名。</p>
+      <p class="sub">按背景音乐分组。组名默认取组内一个视频的文件名，可手动改名或点击「识别歌名」联网匹配曲名。</p>
       <div class="group-search-bar">
         <input type="text" id="music-search" placeholder="搜索分组名称或组内文件名…" autocomplete="off">
         <button type="button" id="music-search-clear" class="ghost small hidden">清空</button>
         <span class="muted" id="music-search-stat"></span>
       </div>
+      <div class="music-id-bar">
+        <button type="button" id="btn-music-id-batch" class="small" title="仅对未命名分组按需抽 1 个代表视频（12 秒临时片段）联网识曲，识别后可确认写回，绝不扫描全库">🎵 批量联网识曲</button>
+        <select id="music-id-engine" title="选择联网识曲引擎（可在「商用识别设置」中配置 ACRCloud / 腾讯云凭据）">
+          <option value="shazam">引擎：Shazam（免费直连）</option>
+          <option value="acrcloud">引擎：ACRCloud（商业曲库）</option>
+          <option value="tencent">引擎：腾讯云 MPS（QQ音乐）</option>
+        </select>
+        <select id="music-id-limit" title="单次批量识曲的分组上限">
+          <option value="10">前 10 个未命名分组</option>
+          <option value="20" selected>前 20 个未命名分组</option>
+          <option value="50">前 50 个未命名分组</option>
+          <option value="0">全部未命名分组</option>
+        </select>
+        <input type="text" id="music-id-proxy" placeholder="代理（留空优先直连）" autocomplete="off" title="留空将优先使用本机直连（大幅减少 Shazam 429 限流），受限时自动切换系统代理；也可手动填代理如 http://127.0.0.1:17890">
+        <button type="button" id="btn-open-acr-settings" class="ghost small" title="前往「设置」配置或测试 ACRCloud / 腾讯云商用识曲凭据">⚙ 商用识别设置</button>
+        <button type="button" id="btn-music-id-review" class="ghost small hidden" title="展开/收起批量识曲待确认列表">📋 待确认</button>
+        <span class="muted" id="music-id-hint">每组仅抽 1 个代表视频 12 秒联网识别，确认后再写回组名</span>
+      </div>
+      <div id="music-id-review" class="music-id-review hidden"></div>
       <div id="music-groups"></div>
     </div>
 
@@ -4867,9 +5369,23 @@ document.getElementById("funscript-tool-clear").addEventListener("click", () => 
 document.getElementById("funscript-tool-reload").addEventListener("click", () => loadFunscriptTool(st.funscriptVideoId));
 
 // ---- 设置 ----
+function switchSettingsTab(tabKey) {
+  const nav = document.getElementById("settings-nav");
+  if (!nav) return;
+  nav.querySelectorAll(".settings-tab").forEach(b => {
+    b.classList.toggle("active", b.dataset.stab === tabKey);
+  });
+  document.querySelectorAll("#view-settings .settings-pane").forEach(p => {
+    p.classList.toggle("active", p.dataset.spane === tabKey);
+  });
+}
+document.getElementById("settings-nav")?.addEventListener("click", e => {
+  const btn = e.target.closest(".settings-tab[data-stab]");
+  if (btn) switchSettingsTab(btn.dataset.stab);
+});
 document.getElementById("btn-save-cache").addEventListener("click", async () => {
   if (!st.cacheDir) { $("#cache-hint").textContent = "请先选择缓存目录"; $("#cache-hint").style.color="var(--bad)"; return; }
-  const r = await post("/api/config/set", {cache_dir: st.cacheDir, model: $("#pose-model").value});
+  const r = await post("/api/config/set", {cache_dir: st.cacheDir});
   if (!r.ok) { $("#cache-hint").textContent = "✗ " + (r.error||"失败"); $("#cache-hint").style.color="var(--bad)"; return; }
   $("#cache-hint").textContent = "✓ 已启用：" + r.cache_dir; $("#cache-hint").style.color="var(--ok)";
   markDataDirty();
@@ -4897,17 +5413,116 @@ async function refreshConfig() {
   st.cacheDir = c.cache_dir || "";
   $("#cache-dir").textContent = st.cacheDir || "未选择缓存目录";
   $("#cache-dir").classList.toggle("set", !!st.cacheDir);
-  const sel = $("#pose-model");
-  sel.innerHTML = "";
-  (c.models||[]).forEach(m => {
-    const o = document.createElement("option");
-    o.value = m.value; o.textContent = m.label;
-    if (m.value === c.model) o.selected = true;
-    sel.appendChild(o);
-  });
   if (!c.configured && c.suggested) $("#cache-hint").textContent = "建议：" + c.suggested;
+  if (c.acr) {
+    const h = document.getElementById("acr-host");
+    const ak = document.getElementById("acr-ak");
+    const sk = document.getElementById("acr-sk");
+    const eng = document.getElementById("music-id-engine");
+    if (h) h.value = c.acr.host || "";
+    if (ak) ak.value = c.acr.access_key || "";
+    if (sk) sk.value = c.acr.access_secret || "";
+    if (eng && c.acr.engine) {
+      const normEng = (c.acr.engine === "acrcloud" || c.acr.engine === "tencent" || c.acr.engine === "shazam")
+        ? c.acr.engine
+        : (c.acr.engine.startsWith("acr") ? "acrcloud" : "shazam");
+      eng.value = normEng;
+    }
+  }
+  if (c.tencent) {
+    const sid = document.getElementById("tc-sid");
+    const skey = document.getElementById("tc-skey");
+    const bk = document.getElementById("tc-bucket");
+    const rg = document.getElementById("tc-region");
+    if (sid) sid.value = c.tencent.secret_id || "";
+    if (skey) skey.value = c.tencent.secret_key || "";
+    if (bk) bk.value = c.tencent.cos_bucket || "";
+    if (rg) rg.value = c.tencent.cos_region || "";
+  }
   applyGate();
 }
+document.getElementById("tc-skey-show")?.addEventListener("change", e => {
+  const sk = document.getElementById("tc-skey");
+  if (sk) sk.type = e.target.checked ? "text" : "password";
+});
+document.getElementById("btn-tc-save")?.addEventListener("click", async () => {
+  const secret_id = (document.getElementById("tc-sid")?.value || "").trim();
+  const secret_key = (document.getElementById("tc-skey")?.value || "").trim();
+  const cos_bucket = (document.getElementById("tc-bucket")?.value || "").trim();
+  const cos_region = (document.getElementById("tc-region")?.value || "").trim();
+  const stEl = document.getElementById("tc-status");
+  if (stEl) { stEl.style.color = "var(--dim)"; stEl.textContent = "保存中…"; }
+  const r = await post("/api/music/tencent_config", { secret_id, secret_key, cos_bucket, cos_region });
+  if (stEl) {
+    if (r.ok) { stEl.style.color = "var(--ok)"; stEl.textContent = "✓ 已保存腾讯云配置"; }
+    else { stEl.style.color = "var(--bad)"; stEl.textContent = "✗ " + (r.error || "保存失败"); }
+  }
+});
+document.getElementById("btn-tc-test")?.addEventListener("click", async () => {
+  const btn = document.getElementById("btn-tc-test");
+  const stEl = document.getElementById("tc-status");
+  const secret_id = (document.getElementById("tc-sid")?.value || "").trim();
+  const secret_key = (document.getElementById("tc-skey")?.value || "").trim();
+  const cos_bucket = (document.getElementById("tc-bucket")?.value || "").trim();
+  const cos_region = (document.getElementById("tc-region")?.value || "").trim();
+  if (btn) btn.disabled = true;
+  if (stEl) { stEl.style.color = "var(--dim)"; stEl.textContent = "正在检测 MPS 与 COS…"; }
+  try {
+    const r = await post("/api/music/tencent_test", { secret_id, secret_key, cos_bucket, cos_region });
+    if (stEl) {
+      if (r.ok) {
+        stEl.style.color = "var(--ok)";
+        stEl.textContent = "✓ " + (r.message || "鉴权通过");
+        if (!cos_bucket && r.detected_bucket) {
+          const bk = document.getElementById("tc-bucket");
+          const rg = document.getElementById("tc-region");
+          if (bk) bk.value = r.detected_bucket;
+          if (rg && r.detected_region) rg.value = r.detected_region;
+        }
+      } else {
+        stEl.style.color = "var(--bad)";
+        stEl.textContent = "✗ " + (r.error || "检测失败");
+      }
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+document.getElementById("acr-sk-show")?.addEventListener("change", e => {
+  const sk = document.getElementById("acr-sk");
+  if (sk) sk.type = e.target.checked ? "text" : "password";
+});
+document.getElementById("btn-acr-save")?.addEventListener("click", async () => {
+  const host = (document.getElementById("acr-host")?.value || "").trim();
+  const access_key = (document.getElementById("acr-ak")?.value || "").trim();
+  const access_secret = (document.getElementById("acr-sk")?.value || "").trim();
+  const engine = document.getElementById("music-id-engine")?.value || undefined;
+  const stEl = document.getElementById("acr-status");
+  if (stEl) { stEl.style.color = "var(--dim)"; stEl.textContent = "保存中…"; }
+  const r = await post("/api/music/acr_config", { host, access_key, access_secret, ...(engine ? { engine } : {}) });
+  if (stEl) {
+    if (r.ok) { stEl.style.color = "var(--ok)"; stEl.textContent = "✓ 已保存 ACRCloud 配置"; }
+    else { stEl.style.color = "var(--bad)"; stEl.textContent = "✗ " + (r.error || "保存失败"); }
+  }
+});
+document.getElementById("btn-acr-test")?.addEventListener("click", async () => {
+  const btn = document.getElementById("btn-acr-test");
+  const stEl = document.getElementById("acr-status");
+  const host = (document.getElementById("acr-host")?.value || "").trim();
+  const access_key = (document.getElementById("acr-ak")?.value || "").trim();
+  const access_secret = (document.getElementById("acr-sk")?.value || "").trim();
+  if (btn) btn.disabled = true;
+  if (stEl) { stEl.style.color = "var(--dim)"; stEl.textContent = "正在连接测试…"; }
+  try {
+    const r = await post("/api/music/acr_test", { host, access_key, access_secret });
+    if (stEl) {
+      if (r.ok) { stEl.style.color = "var(--ok)"; stEl.textContent = "✓ " + (r.message || "鉴权通过"); }
+      else { stEl.style.color = "var(--bad)"; stEl.textContent = "✗ " + (r.error || "鉴权失败"); }
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
 function applyGate() {
   document.querySelectorAll(".nav").forEach(b => { if (b.dataset.view!=="settings" && b.dataset.view!=="osr") b.disabled = !st.configured; });
   applyRunUI(false);
@@ -4950,7 +5565,7 @@ function beginPolling() {
       if (wasRunning && !s.running) {
         markDataDirty();
         if (st.activeView === "library") refreshLibrary();
-        else if (st.activeView === "music") loadGroups("music");
+        else if (st.activeView === "music") { loadGroups("music"); loadMusicIdCandidates(true); }
         else if (st.activeView === "dance") loadGroups("dance");
       }
     } catch (_) {}
@@ -5167,7 +5782,7 @@ function renderTasks(tasks) {
   el.innerHTML = list.map(t => {
     const stateLabel = {pending:"排队中", running:"处理中", done:"完成", failed:"失败", canceled:"已取消"}[t.state] || t.state;
     const stateClass = {done:"done", failed:"bad", running:"running", pending:"pending", canceled:"dim"}[t.state] || "dim";
-    const kind = t.kind === "dance" ? "动作分组" : t.kind === "scriptgen" ? "生成多轴脚本" : t.kind === "pelvis" ? "骨盆随动提取" : "音乐分组";
+    const kind = t.kind === "dance" ? "动作分组" : t.kind === "scriptgen" ? "生成多轴脚本" : t.kind === "pelvis" ? "骨盆随动提取" : t.kind === "music_id" ? "联网识曲" : "音乐分组";
     const title = t.title || kind;
     const sm = (t.detail && t.detail.summary);
     const summary = sm ? `完成 ${sm.done||0} · 失败 ${sm.error||0} · 未处理 ${sm.pending||0}` : "";
@@ -5757,8 +6372,11 @@ async function openScriptSelect() {
   syncMediaPlayback();
   const mus = [...new Set(d.pool.filter(p => p.music_group != null).map(p => p.music_group))].sort((a,b)=>a-b);
   const dan = [...new Set(d.pool.filter(p => p.dance_group != null).map(p => p.dance_group))].sort((a,b)=>a-b);
-  $("#ss-music").innerHTML = `<option value="">全部音乐组</option>` + mus.map(g => `<option value="${g}">音乐组 ${g}</option>`).join("");
-  $("#ss-dance").innerHTML = `<option value="">全部动作组</option>` + dan.map(g => `<option value="${g}">动作组 ${g}</option>`).join("");
+  const gOpts = groupOptions();
+  const musMap = new Map(gOpts.m);
+  const danMap = new Map(gOpts.d);
+  $("#ss-music").innerHTML = `<option value="">全部音乐组</option>` + mus.map(g => `<option value="${g}">${esc(musMap.get(g) || ("音乐组 " + g))}</option>`).join("");
+  $("#ss-dance").innerHTML = `<option value="">全部动作组</option>` + dan.map(g => `<option value="${g}">${esc(danMap.get(g) || ("动作组 " + g))}</option>`).join("");
   if (d.music_group != null) $("#ss-music").value = String(d.music_group);
   // 右侧：当前要关联的视频动态预览
   $("#ss-cur-name").textContent = $("#detail-name").textContent || "";
@@ -6176,10 +6794,47 @@ function renderAssignSelect() {
 function groupOptions() {
   const m = new Map(); const d = new Map();
   st.videos.forEach(v => {
-    if (v.music_group) m.set(v.music_group, v.music_name || ("M"+v.music_group));
-    if (v.dance_group) d.set(v.dance_group, v.dance_name || ("D"+v.dance_group));
+    if (v.music_group != null) m.set(v.music_group, v.music_name || ("M"+v.music_group));
+    if (v.dance_group != null) d.set(v.dance_group, v.dance_name || ("D"+v.dance_group));
   });
   return { m: [...m.entries()].sort((a,b)=>a[0]-b[0]), d: [...d.entries()].sort((a,b)=>a[0]-b[0]) };
+}
+
+function _syncGroupNameLocally(type, gkey, newName) {
+  const key = Number(gkey);
+  const name = String(newName || "").trim();
+  if (!name || !Number.isFinite(key)) return;
+  // 1. 同步分组列表缓存
+  const cached = _groupStore[type];
+  if (cached && cached.groups) {
+    const target = cached.groups.find(g => g.key === key);
+    if (target) { target.name = name; target.renamed = true; }
+  }
+  // 2. 立即同步内存中的 st.videos（原文件列表 / 筛选下拉 / 详情页移动分组 / 关联脚本弹窗均依赖它）
+  const colKey = type === "music" ? "music_group" : "dance_group";
+  const colName = type === "music" ? "music_name" : "dance_name";
+  (st.videos || []).forEach(v => {
+    if (v[colKey] === key) v[colName] = name;
+  });
+  if (st.loaded.library) {
+    renderGroupFilters();
+    if (st.activeView === "library") renderVideos();
+  }
+  // 3. 同步播放页当前分组横幅
+  if (typeof PLAYER !== "undefined" && PLAYER.groupFilter && PLAYER.groupFilter.type === type && PLAYER.groupFilter.key === key) {
+    PLAYER.groupFilter.name = name;
+    _playerUpdateGroupBar();
+  }
+  // 4. 同步音频分组待确认列表中的当前组名
+  if (type === "music" && typeof _musicIdReview !== "undefined" && Array.isArray(_musicIdReview.items)) {
+    let changed = false;
+    _musicIdReview.items.forEach(it => {
+      if (it.group_key === key) { it.current_name = name; changed = true; }
+    });
+    if (changed && _musicIdReview.open) _renderMusicIdReview();
+  }
+  if (type === "music") _updateMusicIdHint();
+  markDataDirty("library");
 }
 function updateMselLabel(btnId, selected) {
   const b = document.getElementById(btnId);
@@ -6567,15 +7222,101 @@ const _groupSearchTimer = { music: null, dance: null };
       const inp = e.target.closest("input[data-gkey]");
       if (!inp) return;
       const gkey = parseInt(inp.dataset.gkey, 10);
-      await post("/api/groups/rename", { type, key: gkey, name: inp.value });
-      const cached = _groupStore[type];
-      if (cached && cached.groups) {
-        const target = cached.groups.find(g => g.key === gkey);
-        if (target) target.name = inp.value;
+      const newName = (inp.value || "").trim();
+      if (!newName) return;
+      const r = await post("/api/groups/rename", { type, key: gkey, name: newName });
+      if (!r || !r.ok) return;
+      const head = inp.closest(".group-head");
+      const playBtn = head ? head.querySelector(".group-play-btn") : null;
+      if (playBtn) playBtn.dataset.gname = newName;
+      if (type === "music" && head && !head.querySelector(".group-named-dot")) {
+        const dot = document.createElement("span");
+        dot.className = "group-named-dot";
+        dot.title = "已命名 / 已识别";
+        head.insertBefore(dot, head.firstChild);
       }
-      markDataDirty("library");
+      _syncGroupNameLocally(type, gkey, newName);
     });
-    box.addEventListener("click", e => {
+    box.addEventListener("keydown", e => {
+      if (e.key === "Enter" && e.target.classList.contains("gic-input")) {
+        e.preventDefault();
+        const bar = e.target.closest(".group-id-confirm");
+        const applyBtn = bar ? bar.querySelector(".gic-apply") : null;
+        if (applyBtn) applyBtn.click();
+      } else if (e.key === "Escape" && e.target.classList.contains("gic-input")) {
+        const bar = e.target.closest(".group-id-confirm");
+        if (bar) bar.remove();
+      }
+    });
+    box.addEventListener("click", async e => {
+      const gicCancel = e.target.closest(".gic-cancel");
+      if (gicCancel && type === "music") {
+        const bar = gicCancel.closest(".group-id-confirm");
+        const grp = bar ? bar.closest(".group") : null;
+        const stSpan = grp ? grp.querySelector(".group-id-status") : null;
+        if (bar) bar.remove();
+        if (stSpan) { stSpan.className = "group-id-status"; stSpan.textContent = "已忽略"; }
+        return;
+      }
+      const gicApply = e.target.closest(".gic-apply");
+      if (gicApply && type === "music") {
+        const bar = gicApply.closest(".group-id-confirm");
+        const grp = bar ? bar.closest(".group") : null;
+        const gkey = parseInt(bar.dataset.gkey, 10);
+        const sugInp = bar.querySelector(".gic-input");
+        const newName = (sugInp ? sugInp.value : "").trim();
+        if (!newName) { alert("组名不能为空"); return; }
+        gicApply.disabled = true;
+        gicApply.textContent = "写回中…";
+        try {
+          const wr = await post("/api/groups/rename", { type: "music", key: gkey, name: newName });
+          if (!wr.ok) { alert(wr.error || "写回组名失败"); gicApply.disabled = false; gicApply.textContent = "✓ 确认写回"; return; }
+          const head = grp ? grp.querySelector(".group-head") : null;
+          const nameInp = head ? head.querySelector("input[data-gkey]") : null;
+          const playBtn = head ? head.querySelector(".group-play-btn") : null;
+          const stSpan = head ? head.querySelector(".group-id-status") : null;
+          if (nameInp) nameInp.value = newName;
+          if (playBtn) playBtn.dataset.gname = newName;
+          if (head && !head.querySelector(".group-named-dot")) {
+            const dot = document.createElement("span");
+            dot.className = "group-named-dot";
+            dot.title = "已命名 / 已识别";
+            head.insertBefore(dot, head.firstChild);
+          }
+          if (bar) bar.remove();
+          if (stSpan) { stSpan.className = "group-id-status ok"; stSpan.textContent = "✓ 已写回组名"; stSpan.title = newName; }
+          _syncGroupNameLocally("music", gkey, newName);
+        } catch (err) {
+          alert("写回异常：" + err);
+          gicApply.disabled = false;
+          gicApply.textContent = "✓ 确认写回";
+        }
+        return;
+      }
+      const gicRetry = e.target.closest(".gic-retry-btn");
+      if (gicRetry && type === "music") {
+        if (gicRetry.disabled) return;
+        const bar = gicRetry.closest(".group-id-confirm");
+        const grp = gicRetry.closest(".group");
+        const gkey = parseInt(bar ? bar.dataset.gkey : gicRetry.dataset.gkey, 10);
+        const nextEng = gicRetry.dataset.engine;
+        if (grp && Number.isFinite(gkey) && nextEng) {
+          await _runSingleGroupMusicId(grp, gkey, nextEng);
+        }
+        return;
+      }
+      const idBtn = e.target.closest(".group-id-btn");
+      if (idBtn && type === "music") {
+        if (idBtn.disabled) return;
+        const gkey = parseInt(idBtn.dataset.gkey, 10);
+        const grp = idBtn.closest(".group");
+        const engSel = document.getElementById("music-id-engine");
+        const engVal = engSel ? engSel.value : "shazam";
+        if (grp && Number.isFinite(gkey)) {
+          await _runSingleGroupMusicId(grp, gkey, engVal);
+        }
+        return;
+      }
       const playGrpBtn = e.target.closest(".group-play-btn");
       if (playGrpBtn) {
         const gkey = parseInt(playGrpBtn.dataset.gkey, 10);
@@ -6654,6 +7395,348 @@ function _matchGroupQuery(g, terms) {
   return { matched: nameHit || hitIds.size > 0 || crossHit, nameHit, hitIds };
 }
 
+const _MUSIC_ID_ENGINES = [
+  { key: "shazam", label: "Shazam" },
+  { key: "acrcloud", label: "ACRCloud" },
+  { key: "tencent", label: "腾讯云" },
+];
+function _otherEngineButtonsHtml(curEng, gkey, clsName) {
+  return _MUSIC_ID_ENGINES
+    .filter(e => e.key !== curEng)
+    .map(e => `<button type="button" class="ghost small ${clsName}" data-gkey="${gkey}" data-engine="${e.key}" title="改用 ${e.label} 重新识别本组">换 ${e.label}</button>`)
+    .join("");
+}
+async function _runSingleGroupMusicId(grp, gkey, engVal) {
+  const head = grp.querySelector(".group-head");
+  const idBtn = head ? head.querySelector(".group-id-btn") : null;
+  const stSpan = head ? head.querySelector(".group-id-status") : null;
+  const proxyInp = document.getElementById("music-id-proxy");
+  const proxyVal = proxyInp ? proxyInp.value.trim() : "";
+  const engInfo = _MUSIC_ID_ENGINES.find(x => x.key === engVal) || _MUSIC_ID_ENGINES[0];
+  const origTxt = idBtn ? idBtn.textContent : "🎵 识别歌名";
+  if (idBtn) { idBtn.disabled = true; idBtn.textContent = "识别中…"; }
+  grp.querySelectorAll(".gic-retry-btn").forEach(b => { b.disabled = true; });
+  if (stSpan) { stSpan.className = "group-id-status"; stSpan.textContent = `正在用 ${engInfo.label} 识别…`; }
+  try {
+    const r = await post("/api/music/recognize_group", {
+      group_key: gkey,
+      auto_rename: false,
+      force_rename: false,
+      proxy: proxyVal,
+      engine: engVal,
+    });
+    const oldBar = grp.querySelector(".group-id-confirm");
+    if (oldBar) oldBar.remove();
+    const otherBtns = _otherEngineButtonsHtml(engVal, gkey, "gic-retry-btn");
+    const bar = document.createElement("div");
+    bar.dataset.gkey = String(gkey);
+    if (!r.ok) {
+      const errTxt = r.error || "识别失败";
+      if (stSpan) { stSpan.className = "group-id-status bad"; stSpan.textContent = `${engInfo.label} 失败`; stSpan.title = errTxt; }
+      bar.className = "group-id-confirm err";
+      bar.innerHTML = `<span class="gic-label">✗ ${esc(engInfo.label)} 失败</span>`
+        + `<span class="gic-meta" style="max-width:360px;color:var(--text)" title="${esc(errTxt)}">${esc(errTxt)}</span>`
+        + `<span class="gic-switch-wrap">${otherBtns}</span>`
+        + `<button type="button" class="ghost small gic-cancel">关闭</button>`;
+      head.insertAdjacentElement("afterend", bar);
+    } else if (r.matched) {
+      const disp = r.display_name || r.title || "";
+      if (stSpan) { stSpan.className = "group-id-status ok"; stSpan.textContent = `${engInfo.label} 已识别 · 请确认`; stSpan.title = disp; }
+      const metaParts = [];
+      if (r.route) metaParts.push(r.route);
+      if (r.genre) metaParts.push(r.genre);
+      if (r.rep_video_name) metaParts.push("抽样: " + r.rep_video_name);
+      bar.className = "group-id-confirm";
+      bar.innerHTML = `<span class="gic-label">🎵 ${esc(engInfo.label)} 结果</span>`
+        + `<input type="text" class="gic-input" value="${esc(disp)}" placeholder="可微调后确认写回分组名">`
+        + (metaParts.length ? `<span class="gic-meta" title="${esc(metaParts.join(" · "))}">${esc(metaParts.join(" · "))}</span>` : "")
+        + `<button type="button" class="small gic-apply">✓ 确认写回</button>`
+        + `<span class="gic-switch-wrap">${otherBtns}</span>`
+        + `<button type="button" class="ghost small gic-cancel">忽略</button>`;
+      head.insertAdjacentElement("afterend", bar);
+      const sugInp = bar.querySelector(".gic-input");
+      if (sugInp) { sugInp.focus(); sugInp.select(); }
+    } else {
+      if (stSpan) { stSpan.className = "group-id-status warn"; stSpan.textContent = `${engInfo.label} 未命中`; stSpan.title = r.rep_video_name ? "已抽样：" + r.rep_video_name : ""; }
+      bar.className = "group-id-confirm miss";
+      bar.innerHTML = `<span class="gic-label">○ ${esc(engInfo.label)} 未识别到曲目</span>`
+        + (r.rep_video_name ? `<span class="gic-meta" title="${esc(r.rep_video_name)}">已抽样：${esc(r.rep_video_name)}</span>` : "")
+        + `<span class="gic-switch-wrap">${otherBtns}</span>`
+        + `<button type="button" class="ghost small gic-cancel">关闭</button>`;
+      head.insertAdjacentElement("afterend", bar);
+    }
+  } catch (err) {
+    if (stSpan) { stSpan.className = "group-id-status bad"; stSpan.textContent = "请求异常"; stSpan.title = String(err); }
+  } finally {
+    if (idBtn) { idBtn.disabled = false; idBtn.textContent = origTxt; }
+  }
+}
+
+function _updateMusicIdHint() {
+  const hint = document.getElementById("music-id-hint");
+  const d = _groupStore.music;
+  if (!hint) return;
+  if (!d || !d.configured || !(d.groups || []).length) {
+    hint.textContent = "每组仅抽 1 个代表视频 12 秒联网识别，用完即删";
+    return;
+  }
+  const all = d.groups;
+  const unrenamed = all.filter(g => !g.renamed).length;
+  hint.textContent = `未命名 ${unrenamed} / ${all.length} 组 · 每组仅抽 1 个代表视频 12 秒联网识曲，不扫描全库`;
+}
+
+let _musicIdReview = { taskId: null, items: [], summary: null, open: false };
+
+function _renderMusicIdReview() {
+  const box = document.getElementById("music-id-review");
+  const btn = document.getElementById("btn-music-id-review");
+  if (!box || !btn) return;
+  const pending = (_musicIdReview.items || []).filter(it => !it.applied && !it.skipped);
+  if (!pending.length) {
+    btn.classList.add("hidden");
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    _musicIdReview.open = false;
+    return;
+  }
+  btn.classList.remove("hidden");
+  btn.textContent = `📋 待确认 (${pending.length})`;
+  if (!_musicIdReview.open) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  const sm = _musicIdReview.summary || {};
+  const extraTxt = sm.total ? `（共检测 ${sm.total} 组 · 命中 ${sm.done || pending.length} · 未命中 ${sm.skipped || 0}）` : "";
+  box.innerHTML = `
+    <div class="mir-head">
+      <span class="mir-title">🎵 批量识曲待确认写回（${pending.length} 条）<span class="muted" style="font-weight:400;margin-left:6px">${esc(extraTxt)}</span></span>
+      <span style="flex:1"></span>
+      <label class="muted" style="font-size:12px;cursor:pointer"><input type="checkbox" id="mir-check-all" checked> 全选</label>
+      <button type="button" class="small mir-apply-btn" id="btn-mir-apply">✓ 确认写回已勾选</button>
+      <button type="button" class="ghost small" id="btn-mir-close">收起</button>
+    </div>
+    <div class="mir-list">
+      ${pending.map(it => {
+        const meta = [it.route, it.genre, it.rep_video_name].filter(Boolean).join(" · ");
+        return `<div class="mir-row" data-gkey="${it.group_key}">
+          <input type="checkbox" class="mir-ck" checked>
+          <span class="mir-orig" title="当前组名：${esc(it.current_name)}">${esc(it.current_name)}</span>
+          <span class="mir-arrow">→</span>
+          <input type="text" class="mir-name" value="${esc(it.display_name)}" title="可编辑后再确认写回">
+          ${meta ? `<span class="mir-meta" title="${esc(meta)}">${esc(meta)}</span>` : ""}
+          <button type="button" class="small mir-apply-btn mir-one-apply">写回</button>
+          ${_otherEngineButtonsHtml(it.provider || "shazam", it.group_key, "mir-retry-btn")}
+          <button type="button" class="ghost small mir-one-skip" title="忽略此条">✕</button>
+        </div>`;
+      }).join("")}
+    </div>`;
+
+  const ckAll = box.querySelector("#mir-check-all");
+  if (ckAll) {
+    ckAll.addEventListener("change", () => {
+      box.querySelectorAll(".mir-ck").forEach(c => { c.checked = ckAll.checked; });
+    });
+  }
+  const closeBtn = box.querySelector("#btn-mir-close");
+  if (closeBtn) {
+    closeBtn.addEventListener("click", () => {
+      _musicIdReview.open = false;
+      try { if (_musicIdReview.taskId) localStorage.setItem("dc_mir_closed_tid", String(_musicIdReview.taskId)); } catch (_) {}
+      _renderMusicIdReview();
+    });
+  }
+  const applyBatchBtn = box.querySelector("#btn-mir-apply");
+  if (applyBatchBtn) {
+    applyBatchBtn.addEventListener("click", async () => {
+      const payload = [];
+      box.querySelectorAll(".mir-row").forEach(row => {
+        const ck = row.querySelector(".mir-ck");
+        const inp = row.querySelector(".mir-name");
+        if (ck && ck.checked && inp && inp.value.trim()) {
+          payload.push({ group_key: parseInt(row.dataset.gkey, 10), name: inp.value.trim() });
+        }
+      });
+      if (!payload.length) { alert("请至少勾选一条待写回结果"); return; }
+      applyBatchBtn.disabled = true;
+      applyBatchBtn.textContent = "写回中…";
+      try {
+        const r = await post("/api/music/apply_renames", { items: payload });
+        if (!r.ok) { alert(r.error || "批量写回失败"); return; }
+        const doneMap = new Map(payload.map(x => [x.group_key, x.name]));
+        _musicIdReview.items.forEach(it => {
+          if (doneMap.has(it.group_key)) { it.applied = true; it.display_name = doneMap.get(it.group_key); }
+        });
+        payload.forEach(x => _syncGroupNameLocally("music", x.group_key, x.name));
+        markDataDirty("library", "music");
+        await loadGroups("music");
+        _renderMusicIdReview();
+        const hint = document.getElementById("music-id-hint");
+        if (hint) hint.textContent = `✓ 已确认写回 ${r.applied} 个音频分组名称`;
+      } finally {
+        applyBatchBtn.disabled = false;
+      }
+    });
+  }
+  box.querySelectorAll(".mir-one-apply").forEach(b => {
+    b.addEventListener("click", async () => {
+      const row = b.closest(".mir-row");
+      const gkey = parseInt(row.dataset.gkey, 10);
+      const inp = row.querySelector(".mir-name");
+      const name = (inp ? inp.value : "").trim();
+      if (!name) { alert("组名不能为空"); return; }
+      b.disabled = true;
+      const r = await post("/api/music/apply_renames", { items: [{ group_key: gkey, name }] });
+      if (!r.ok) { alert(r.error || "写回失败"); b.disabled = false; return; }
+      const target = _musicIdReview.items.find(it => it.group_key === gkey);
+      if (target) target.applied = true;
+      _syncGroupNameLocally("music", gkey, name);
+      markDataDirty("library", "music");
+      await loadGroups("music");
+      _renderMusicIdReview();
+    });
+  });
+  box.querySelectorAll(".mir-retry-btn").forEach(b => {
+    b.addEventListener("click", async () => {
+      const row = b.closest(".mir-row");
+      const gkey = parseInt(b.dataset.gkey, 10);
+      const nextEng = b.dataset.engine;
+      const proxyInp = document.getElementById("music-id-proxy");
+      const proxyVal = proxyInp ? proxyInp.value.trim() : "";
+      const origTxt = b.textContent;
+      b.disabled = true;
+      b.textContent = "识别中…";
+      try {
+        const r = await post("/api/music/recognize_group", {
+          group_key: gkey,
+          auto_rename: false,
+          force_rename: false,
+          proxy: proxyVal,
+          engine: nextEng,
+        });
+        const target = _musicIdReview.items.find(it => it.group_key === gkey);
+        if (!r.ok) {
+          alert(r.error || "切换引擎识别失败");
+        } else if (r.matched && target) {
+          target.display_name = r.display_name || r.title || target.display_name;
+          target.provider = r.provider || nextEng;
+          target.route = r.route || nextEng;
+          target.genre = r.genre || "";
+          _renderMusicIdReview();
+          return;
+        } else {
+          alert(`使用 ${origTxt.replace(/^换\s*/, "")} 未识别到曲目`);
+        }
+      } finally {
+        b.disabled = false;
+        b.textContent = origTxt;
+      }
+    });
+  });
+  box.querySelectorAll(".mir-one-skip").forEach(b => {
+    b.addEventListener("click", () => {
+      const row = b.closest(".mir-row");
+      const gkey = parseInt(row.dataset.gkey, 10);
+      const target = _musicIdReview.items.find(it => it.group_key === gkey);
+      if (target) target.skipped = true;
+      _renderMusicIdReview();
+    });
+  });
+}
+
+async function loadMusicIdCandidates(autoOpenIfNew = false) {
+  try {
+    const r = await api("/api/music/last_id_candidates");
+    if (!r || !r.ok) return;
+    const prevTid = _musicIdReview.taskId;
+    _musicIdReview.taskId = r.task_id || null;
+    _musicIdReview.items = (r.candidates || []).map(c => ({ ...c, skipped: false }));
+    _musicIdReview.summary = r.summary || null;
+    const pending = _musicIdReview.items.filter(it => !it.applied);
+    if (pending.length) {
+      let closedTid = "";
+      try { closedTid = localStorage.getItem("dc_mir_closed_tid") || ""; } catch (_) {}
+      if (autoOpenIfNew || (String(_musicIdReview.taskId) !== closedTid && _musicIdReview.taskId !== prevTid)) {
+        _musicIdReview.open = true;
+      }
+    } else {
+      _musicIdReview.open = false;
+    }
+    _renderMusicIdReview();
+  } catch (_) {}
+}
+
+(function initMusicIdToolbar() {
+  const proxyInp = document.getElementById("music-id-proxy");
+  if (proxyInp) {
+    try { proxyInp.value = localStorage.getItem("dc_music_id_proxy") || ""; } catch (_) {}
+    proxyInp.addEventListener("change", () => {
+      try { localStorage.setItem("dc_music_id_proxy", proxyInp.value.trim()); } catch (_) {}
+    });
+  }
+  const revBtn = document.getElementById("btn-music-id-review");
+  if (revBtn) {
+    revBtn.addEventListener("click", () => {
+      _musicIdReview.open = !_musicIdReview.open;
+      _renderMusicIdReview();
+    });
+  }
+  const engSel = document.getElementById("music-id-engine");
+  if (engSel) {
+    engSel.addEventListener("change", () => {
+      post("/api/music/acr_config", { engine: engSel.value }).catch(() => {});
+    });
+  }
+  const openAcrBtn = document.getElementById("btn-open-acr-settings");
+  if (openAcrBtn) {
+    openAcrBtn.addEventListener("click", async () => {
+      await switchView("settings");
+      switchSettingsTab("music-id");
+      document.getElementById("acr-host")?.focus();
+    });
+  }
+  const batchBtn = document.getElementById("btn-music-id-batch");
+  if (batchBtn) {
+    batchBtn.addEventListener("click", async () => {
+      const limitSel = document.getElementById("music-id-limit");
+      const limit = limitSel ? parseInt(limitSel.value, 10) : 20;
+      const proxyVal = proxyInp ? proxyInp.value.trim() : "";
+      const engVal = engSel ? engSel.value : "shazam";
+      const d = _groupStore.music;
+      const unrenamed = d && d.groups ? d.groups.filter(g => !g.renamed).length : 0;
+      if (d && d.groups && unrenamed === 0) {
+        alert("当前所有音频分组都已经命名，如需重新识别请直接点具体分组右侧的「🎵 识别歌名」。");
+        return;
+      }
+      const planCnt = limit > 0 ? Math.min(unrenamed || limit, limit) : unrenamed;
+      const estSec = Math.max(3, Math.round(planCnt * (engVal === "acrcloud" ? 1.5 : 4)));
+      if (!confirm(`将使用【${engSel ? engSel.options[engSel.selectedIndex].text.replace(/^引擎：/, "") : engVal}】对 ${planCnt || (limit || "全部")} 个未命名音频分组联网识曲（每组仅抽 1 个代表视频 12 秒，预计约 ${estSec} 秒，识别完成后将列出结果供你确认后再写回分组名）。继续吗？`)) {
+        return;
+      }
+      batchBtn.disabled = true;
+      try {
+        const r = await post("/api/music/recognize_batch", {
+          only_unrenamed: true,
+          auto_rename: false,
+          limit: isNaN(limit) ? 20 : limit,
+          force_rename: false,
+          proxy: proxyVal,
+          engine: engVal,
+        });
+        if (!r.ok) {
+          alert(r.error || "提交识曲任务失败");
+          return;
+        }
+        const hint = document.getElementById("music-id-hint");
+        if (hint) hint.textContent = `已提交后台任务 #${r.task_id}（共 ${r.total} 组），识别完成后将弹出待确认列表…`;
+        poll();
+      } finally {
+        batchBtn.disabled = false;
+      }
+    });
+  }
+})();
+
 function renderGroups(type, restoreScroll) {
   const d = _groupStore[type];
   const el = document.getElementById(type + "-groups");
@@ -6696,6 +7779,12 @@ function renderGroups(type, restoreScroll) {
   matchedList.forEach(({ g, nameHit, hitIds }) => {
     const div = document.createElement("div"); div.className = "group";
     const head = document.createElement("div"); head.className = "group-head";
+    if (type === "music" && g.renamed) {
+      const dot = document.createElement("span");
+      dot.className = "group-named-dot";
+      dot.title = "已命名 / 已识别";
+      head.appendChild(dot);
+    }
     const inp = document.createElement("input"); inp.type = "text"; inp.value = g.name; inp.dataset.gkey = String(g.key);
     head.appendChild(inp);
     const cnt = document.createElement("span"); cnt.className = "muted"; cnt.textContent = g.members.length + " 个"; head.appendChild(cnt);
@@ -6709,14 +7798,27 @@ function renderGroups(type, restoreScroll) {
       }
       head.appendChild(tag);
     }
+    const actions = document.createElement("div");
+    actions.className = "group-head-actions";
+    if (type === "music") {
+      const stSpan = document.createElement("span");
+      stSpan.className = "group-id-status";
+      actions.appendChild(stSpan);
+      const idBtn = document.createElement("button");
+      idBtn.className = "ghost small group-id-btn";
+      idBtn.dataset.gkey = String(g.key);
+      idBtn.textContent = "🎵 识别歌名";
+      idBtn.title = "仅抽本组 1 个代表视频的 12 秒音频联网识别歌名，识别后可编辑并确认写回";
+      actions.appendChild(idBtn);
+    }
     const playBtn = document.createElement("button");
     playBtn.className = "ghost small group-play-btn";
     playBtn.dataset.gtype = type;
     playBtn.dataset.gkey = String(g.key);
     playBtn.dataset.gname = g.name || "";
     playBtn.textContent = "▶ 播放当前分组";
-    playBtn.style.marginLeft = "auto";
-    head.appendChild(playBtn);
+    actions.appendChild(playBtn);
+    head.appendChild(actions);
     div.appendChild(head);
     const body = document.createElement("div"); body.className = "group-body";
     const rep = g.members[0];
@@ -6745,6 +7847,7 @@ function renderGroups(type, restoreScroll) {
     div.appendChild(body); frag.appendChild(div);
   });
   el.appendChild(frag);
+  if (type === "music") _updateMusicIdHint();
   if (restoreScroll) _restoreViewScroll(type);
 }
 
@@ -6756,6 +7859,7 @@ async function loadGroups(type) {
   _groupStore[type] = d;
   if (d.configured) { st.dirty[type] = false; st.loaded[type] = true; }
   renderGroups(type, keep);
+  if (type === "music" && d.configured) loadMusicIdCandidates(false);
 }
 
 // ---- 视频控制栏自动隐藏：鼠标离开时隐藏菜单/进度条，仅保留时间角标 ----
@@ -7224,8 +8328,13 @@ function _playerUpdateGroupBar() {
   const lbl = $("#player-group-label");
   if (!bar || !lbl) return;
   if (PLAYER.groupFilter) {
-    const kind = PLAYER.groupFilter.type === "music" ? "音频分组" : "动作分组";
-    const text = `${kind}：${PLAYER.groupFilter.name}`;
+    const gf = PLAYER.groupFilter;
+    const colKey = gf.type === "music" ? "music_group" : "dance_group";
+    const colName = gf.type === "music" ? "music_name" : "dance_name";
+    const freshVid = (st.videos || []).find(v => v[colKey] === gf.key && v[colName]);
+    if (freshVid && freshVid[colName]) gf.name = freshVid[colName];
+    const kind = gf.type === "music" ? "音频分组" : "动作分组";
+    const text = `${kind}：${gf.name}`;
     lbl.textContent = text;
     lbl.title = text;
     bar.style.display = "flex";
