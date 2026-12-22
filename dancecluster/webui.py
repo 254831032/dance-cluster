@@ -481,9 +481,14 @@ def _run_music_task(ctx: task_manager.TaskContext, payload: dict) -> None:
     )
 
     ctx.check_cancel()
-    ctx.set_phase("grouping", f"准备音频分组（共 {len(records)} 个视频）…", total=len(records))
-    ctx.log(f"提取完成，正在对 {len(records)} 个视频进行音频分组…")
-    pipeline.group(records, cfg, progress=ctx.progress)
+    recluster_only = bool(payload.get("recluster_only"))
+    if recluster_only:
+        ctx.set_phase("grouping", f"准备全量重算音频分组（共 {len(records)} 个视频）…", total=len(records))
+        ctx.log(f"正在按新版算法全量重算 {len(records)} 个视频的音频分组…")
+    else:
+        ctx.set_phase("grouping", "正在增量归组新增视频（保留已有分组与手动调整）…", total=len(records))
+        ctx.log("提取完成，正在为新增/未分组视频增量分配音频分组（已有分组与手动拆分保持不变）…")
+    pipeline.group(records, cfg, progress=ctx.progress, incremental=not recluster_only)
 
     ctx.check_cancel()
     ctx.set_phase("finalizing", "正在保存任务详情与预热缩略图…")
@@ -6306,7 +6311,18 @@ async function showDetail(id) {
     <div class="di-row"><span>脚本</span><b>${d.funscript_count ? d.funscript_count + " 轴" : "无"}</b></div>
     ${fsLines}`;
   loadScriptStatus(id);
-  populateMoveGroup(d.music_group);
+  // 每次打开详情前，若分组可能变更则静默拉取最新音乐分组（不清除 st.dirty.music，以免切回音频分组页跳过重绘）
+  let freshMusic = null;
+  if (st.dirty.music || st.dirty.library || !_groupStore.music || !_groupStore.music.configured) {
+    try {
+      const gd = await api("/api/groups?type=music");
+      if (gd && gd.configured) {
+        freshMusic = gd;
+        _syncGroupsIntoVideos("music", gd);
+      }
+    } catch (_) {}
+  }
+  populateMoveGroup(d.music_group, freshMusic);
 }
 function closeDetail() {
   const v = $("#detail-video");
@@ -6321,8 +6337,8 @@ let moveCounts = new Map();
 let moveDupNames = new Set();
 let moveCurrentKey = null; // 当前视频原本所在的组 key
 let moveSelected = null;   // 目标组 key；null = 新建分组
-function populateMoveGroup(currentKey) {
-  const opts = groupOptions();
+function populateMoveGroup(currentKey, freshMusic) {
+  const opts = groupOptions(freshMusic);
   moveGroups = opts.m;
   moveCounts = opts.mCounts;
   moveDupNames = opts.mDup;
@@ -6984,19 +7000,55 @@ function renderAssignSelect() {
 }
 
 // ---- 搜索 / 分组过滤 ----
-function groupOptions() {
+function _syncGroupsIntoVideos(type, d) {
+  if (!d || !d.configured || !Array.isArray(d.groups) || !st.videoMap || !st.videoMap.size) return;
+  const colKey = type === "music" ? "music_group" : "dance_group";
+  const colName = type === "music" ? "music_name" : "dance_name";
+  d.groups.forEach(g => {
+    const gk = g.key;
+    const gn = g.name || ((type === "music" ? "M" : "D") + gk);
+    (g.members || []).forEach(m => {
+      const v = st.videoMap.get(m.id);
+      if (v) {
+        v[colKey] = gk;
+        v[colName] = gn;
+      }
+    });
+  });
+  if (st.loaded.library) renderGroupFilters();
+}
+
+function groupOptions(freshMusic) {
   const m = new Map(); const d = new Map();
   const mCounts = new Map(); const dCounts = new Map();
-  st.videos.forEach(v => {
-    if (v.music_group != null) {
-      m.set(v.music_group, v.music_name || ("M"+v.music_group));
-      mCounts.set(v.music_group, (mCounts.get(v.music_group) || 0) + 1);
-    }
-    if (v.dance_group != null) {
-      d.set(v.dance_group, v.dance_name || ("D"+v.dance_group));
-      dCounts.set(v.dance_group, (dCounts.get(v.dance_group) || 0) + 1);
-    }
-  });
+  const gm = (freshMusic && freshMusic.configured && Array.isArray(freshMusic.groups)) ? freshMusic : _groupStore.music;
+  const useFreshMusic = !!(gm && gm.configured && Array.isArray(gm.groups) && (freshMusic || !st.dirty.music || st.dirty.library || !st.videos.length));
+  if (useFreshMusic) {
+    gm.groups.forEach(g => {
+      m.set(g.key, g.name || ("M" + g.key));
+      mCounts.set(g.key, (g.members || []).length);
+    });
+  }
+  const gd = _groupStore.dance;
+  const useFreshDance = !!(gd && gd.configured && Array.isArray(gd.groups) && (!st.dirty.dance || st.dirty.library || !st.videos.length));
+  if (useFreshDance) {
+    gd.groups.forEach(g => {
+      d.set(g.key, g.name || ("D" + g.key));
+      dCounts.set(g.key, (g.members || []).length);
+    });
+  }
+  if (!useFreshMusic || !useFreshDance) {
+    st.videos.forEach(v => {
+      if (!useFreshMusic && v.music_group != null) {
+        m.set(v.music_group, v.music_name || ("M"+v.music_group));
+        mCounts.set(v.music_group, (mCounts.get(v.music_group) || 0) + 1);
+      }
+      if (!useFreshDance && v.dance_group != null) {
+        d.set(v.dance_group, v.dance_name || ("D"+v.dance_group));
+        dCounts.set(v.dance_group, (dCounts.get(v.dance_group) || 0) + 1);
+      }
+    });
+  }
   const _dups = (mp) => {
     const c = new Map();
     for (const nm of mp.values()) c.set(nm, (c.get(nm) || 0) + 1);
@@ -8160,7 +8212,7 @@ async function _ensureMusicSimOrder(force = false) {
   const reBtn = document.getElementById("btn-music-recluster");
   if (reBtn) {
     reBtn.addEventListener("click", async () => {
-      if (!confirm("将按新版音频评分算法（±15秒双向偏移 + 指纹/和声双验证）重新聚类音频分组。\n\n· 复用现有音频特征，不重抽音频\n· 自动迁移并完整保留你所有已识别/已修改的歌名\n\n确认开始吗？")) {
+      if (!confirm("将按新版音频评分算法（±15秒双向偏移 + 指纹/和声双验证）全量重新聚类音频分组。\n\n· 复用现有音频特征，不重抽音频\n· 自动保留所有已识别/已修改的歌名\n· 注意：全量重算会重置之前的手动拆分/合并（平时导入新视频已改为增量归组，不会影响手动拆分）\n\n确认全量重算吗？")) {
         return;
       }
       reBtn.disabled = true;
@@ -8406,7 +8458,11 @@ async function loadGroups(type) {
   const keep = st.activeView === type;
   if (keep) st._restoringScroll = true;
   _groupStore[type] = d;
-  if (d.configured) { st.dirty[type] = false; st.loaded[type] = true; }
+  if (d.configured) {
+    st.dirty[type] = false;
+    st.loaded[type] = true;
+    _syncGroupsIntoVideos(type, d);
+  }
   if (type === "music" && d.configured) {
     _musicSimOrder.order = null;
     const sortMode = document.getElementById("music-sort")?.value || "id";

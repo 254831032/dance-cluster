@@ -851,7 +851,229 @@ def _bridge_strong_music_clusters(
     return out
 
 
-def group(records: list[Record], cfg: AppConfig, progress=None) -> Result:
+def _compute_music_pairs_for_indices(
+    audios: list[dict | None],
+    ids: list[int],
+    target_indices: list[int],
+    store: Store,
+    n_jobs: int | None = None,
+    progress=None,
+) -> dict[tuple[int, int], float]:
+    """仅计算涉及 target_indices 的缺失音频对相似度（增量分组用），并批量写入 pair_cache。"""
+    import time
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    n = len(audios)
+    cache = store.get_pairs_all("music")
+    tset = set(target_indices)
+    pairs: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for i in target_indices:
+        if audios[i] is None:
+            continue
+        for j in range(n):
+            if i == j or audios[j] is None:
+                continue
+            a, b = (i, j) if i < j else (j, i)
+            if (a, b) in seen:
+                continue
+            seen.add((a, b))
+            key = (min(ids[a], ids[b]), max(ids[a], ids[b]))
+            if key not in cache:
+                pairs.append((a, b))
+
+    if pairs:
+        total_pairs = len(pairs)
+        if progress:
+            progress(0, total_pairs, f"比对新增音频 0/{total_pairs}", "grouping")
+        workers = n_jobs or min(8, os.cpu_count() or 4)
+        chunk_size = max(64, min(512, total_pairs // max(workers * 4, 1) or 1))
+        chunks = [pairs[k:k + chunk_size] for k in range(0, total_pairs, chunk_size)]
+
+        def _run_chunk(chunk):
+            return [(i, j, audio.music_similarity(audios[i], audios[j])) for i, j in chunk]
+
+        new_pairs: list[tuple[int, int, float]] = []
+        done_pairs = 0
+        last_report = time.monotonic()
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = [ex.submit(_run_chunk, ch) for ch in chunks]
+            try:
+                for fut in as_completed(futures):
+                    res = fut.result()
+                    for i, j, v in res:
+                        k = (min(ids[i], ids[j]), max(ids[i], ids[j]))
+                        cache[k] = v
+                        new_pairs.append((ids[i], ids[j], v))
+                    done_pairs += len(res)
+                    now = time.monotonic()
+                    if progress and (done_pairs >= total_pairs or now - last_report >= 0.25):
+                        last_report = now
+                        progress(done_pairs, total_pairs, f"比对新增音频 {done_pairs}/{total_pairs}", "grouping")
+            except BaseException:
+                for f in futures:
+                    f.cancel()
+                raise
+
+        if progress:
+            progress(total_pairs, total_pairs, "正在写入相似度缓存…", "grouping")
+        store.set_pairs_batch("music", new_pairs)
+    return cache
+
+
+def _group_incremental(
+    records: list[Record],
+    audios: list[dict | None],
+    tempos: np.ndarray,
+    cfg: AppConfig,
+    store: Store,
+    existing_map: dict[int, int],
+    progress=None,
+) -> Result:
+    """增量音频分组：完整保留已有视频的分组（含手动拆分/移动/合并与歌名），仅为新增/未分组视频归组或建新组。"""
+    n = len(records)
+    ids = [r.id for r in records]
+    existing_idx: list[int] = []
+    new_idx: list[int] = []
+    for i, r in enumerate(records):
+        if r.id in existing_map:
+            existing_idx.append(i)
+        else:
+            new_idx.append(i)
+
+    music_labels = np.array([existing_map.get(r.id, 0) for r in records], dtype=np.int32)
+    if not new_idx:
+        if progress:
+            progress(n, n, "已有分组无需变动", "grouping")
+        return Result(
+            records=records,
+            music_sim=np.zeros((0, 0), np.float32),
+            music_labels=music_labels,
+            dance_dist=np.zeros((0, 0), np.float32),
+            dance_labels=np.zeros(n, np.int32),
+            tempo=tempos,
+            confidence=np.zeros(n, np.float32),
+            db_path=str(db_path(cfg)),
+        )
+
+    cache = _compute_music_pairs_for_indices(audios, ids, new_idx, store, progress=progress)
+    if progress:
+        progress(n, n, f"正在为 {len(new_idx)} 个新视频分配音乐分组…", "grouping")
+
+    def _pair_sim(i: int, j: int) -> float:
+        if i == j:
+            return 1.0
+        k = (min(ids[i], ids[j]), max(ids[i], ids[j]))
+        return float(cache.get(k, 0.0))
+
+    # 现有分组的成员索引
+    groups_existing: dict[int, list[int]] = {}
+    for idx in existing_idx:
+        gk = existing_map[records[idx].id]
+        groups_existing.setdefault(gk, []).append(idx)
+
+    threshold = float(cfg.match.music_threshold)
+    new_assignments: dict[int, int] = {}
+    unmatched_audio_idx: list[int] = []
+    unmatched_no_audio_idx: list[int] = []
+
+    for i in new_idx:
+        ai = audios[i]
+        if ai is None:
+            unmatched_no_audio_idx.append(i)
+            continue
+        best_choice: tuple[int, float, float, int] | None = None
+        best_gkey: int | None = None
+        for gkey, members in groups_existing.items():
+            sims: list[float] = []
+            max_s = 0.0
+            has_strong = False
+            for j in members:
+                if audios[j] is None:
+                    continue
+                s = _pair_sim(i, j)
+                sims.append(s)
+                if s > max_s:
+                    max_s = s
+                if not has_strong and s >= 0.74 and audio.is_strong_bridge(ai, audios[j]):
+                    has_strong = True
+            if not sims or max_s <= 0.0:
+                continue
+            avg_s = float(sum(sims) / len(sims))
+            if has_strong or avg_s >= threshold:
+                cand = (1 if has_strong else 0, avg_s, max_s, -gkey)
+                if best_choice is None or cand > best_choice:
+                    best_choice = cand
+                    best_gkey = gkey
+        if best_gkey is not None:
+            new_assignments[i] = best_gkey
+        else:
+            unmatched_audio_idx.append(i)
+
+    # 分配全新组号（避开 videos 与 groups 表中已有最大组号）
+    max_v = store.conn.execute("SELECT COALESCE(MAX(music_group), 0) FROM videos").fetchone()[0]
+    max_g = store.conn.execute(
+        "SELECT COALESCE(MAX(group_key), 0) FROM groups WHERE group_type = 'music'"
+    ).fetchone()[0]
+    next_key = max(int(max_v or 0), int(max_g or 0)) + 1
+
+    # 未匹配到现有分组的新视频之间自行聚类，避免同批导入多首同一新歌被拆散
+    if len(unmatched_audio_idx) == 1:
+        new_assignments[unmatched_audio_idx[0]] = next_key
+        next_key += 1
+    elif len(unmatched_audio_idx) > 1:
+        m = len(unmatched_audio_idx)
+        sub_sim = np.eye(m, dtype=np.float32)
+        for a_pos in range(m):
+            ia = unmatched_audio_idx[a_pos]
+            for b_pos in range(a_pos + 1, m):
+                ib = unmatched_audio_idx[b_pos]
+                sub_sim[a_pos, b_pos] = sub_sim[b_pos, a_pos] = _pair_sim(ia, ib)
+        sub_audios = [audios[idx] for idx in unmatched_audio_idx]
+        sub_labels = clustering.cluster_from_distances(
+            1.0 - sub_sim, threshold=1.0 - threshold
+        )
+        sub_labels = _bridge_strong_music_clusters(sub_labels, sub_sim, sub_audios)
+        remap: dict[int, int] = {}
+        for pos, idx in enumerate(unmatched_audio_idx):
+            lab = int(sub_labels[pos])
+            if lab not in remap:
+                remap[lab] = next_key
+                next_key += 1
+            new_assignments[idx] = remap[lab]
+
+    for idx in unmatched_no_audio_idx:
+        new_assignments[idx] = next_key
+        next_key += 1
+
+    # 仅写入新增/未分组视频，完全不改动已有视频的分组和组名
+    assign_rows = [(records[i].id, gk) for i, gk in new_assignments.items()]
+    state_rows = [(records[i].id, 2 if audios[i] is not None else 0) for i in new_idx]
+    store.set_music_groups(assign_rows)
+    store.set_music_states(state_rows)
+    store.ensure_groups("music", sorted(set(new_assignments.values())))
+
+    for i, gk in new_assignments.items():
+        music_labels[i] = gk
+
+    return Result(
+        records=records,
+        music_sim=np.zeros((0, 0), np.float32),
+        music_labels=music_labels,
+        dance_dist=np.zeros((0, 0), np.float32),
+        dance_labels=np.zeros(n, np.int32),
+        tempo=tempos,
+        confidence=np.zeros(n, np.float32),
+        db_path=str(db_path(cfg)),
+    )
+
+
+def group(
+    records: list[Record],
+    cfg: AppConfig,
+    progress=None,
+    incremental: bool = False,
+) -> Result:
     store = Store(db_path(cfg))
     try:
         if progress:
@@ -883,6 +1105,19 @@ def group(records: list[Record], cfg: AppConfig, progress=None) -> Result:
         tempos = np.array(
             [float(a["tempo"]) if a else 0.0 for a in audios], dtype=np.float32
         )
+
+        # 增量模式：若库中已有已分组视频，则只对未分组的新视频归组，绝不打乱/覆盖已有分组与手动拆分
+        if incremental:
+            existing_map = {
+                int(r["id"]): int(r["music_group"])
+                for r in store.conn.execute(
+                    "SELECT id, music_group FROM videos WHERE music_group IS NOT NULL"
+                ).fetchall()
+            }
+            if existing_map:
+                return _group_incremental(
+                    records, audios, tempos, cfg, store, existing_map, progress=progress
+                )
 
         ids = [r.id for r in records]
         music_sim = _music_matrix(audios, ids, store, progress=progress)
