@@ -6007,9 +6007,13 @@
       }
       updateSaveModeUI();
       refreshHistory();
-      // 媒体：服务端原片（走 Range + 硬解）
-      mediaPlayer.src = `/api/video/${vid}`;
-      mediaInfo.textContent = (d && d.video_name) ? `${d.video_name}（服务端原片）` : `视频 #${vid}（服务端原片）`;
+      // 媒体：桌面模式走 WebView2 虚拟域名零拷贝直读，浏览器模式自动回退本地 HTTP 流
+      const directVideo = (window.parent && window.parent._WV2_DIRECT_OK && d && d.direct_video) ? d.direct_video : "";
+      const fallbackUrl = `/api/video/${vid}`;
+      mediaPlayer.onerror = directVideo ? () => { mediaPlayer.onerror = null; mediaPlayer.src = fallbackUrl; } : null;
+      mediaPlayer.src = directVideo || fallbackUrl;
+      const srcTag = directVideo ? "本地直读" : "服务端原片";
+      mediaInfo.textContent = (d && d.video_name) ? `${d.video_name}（${srcTag}）` : `视频 #${vid}（${srcTag}）`;
       // 音频波形：优先读后端缓存的 20ms Uint8 峰值（几 KB，零主线程解码），失败再回退前端解码
       try {
         const pr = await fetch(`/api/audio_peaks/${vid}`);

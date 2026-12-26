@@ -40,6 +40,31 @@ _video_path_cache: dict[int, tuple[str, str]] = {}
 _video_path_cache_guard = threading.Lock()
 
 
+def _direct_url(path: str | Path | None) -> str:
+    """将本地文件路径转为 WebView2 零拷贝虚拟域名 URL（仅桌面模式已挂载时返回，否则空串）。"""
+    fn = _ui.get("to_virtual_url")
+    if not fn or not path:
+        return ""
+    try:
+        return str(fn(path) or "")
+    except Exception:
+        return ""
+
+
+def _existing_thumb_names() -> tuple[Path, set[str]]:
+    """一次性扫描 thumbs 目录已有文件名（~1ms），避免对千余个视频逐一 stat。"""
+    tdir = _thumb_dir()
+    names: set[str] = set()
+    try:
+        with os.scandir(tdir) as it:
+            for entry in it:
+                if entry.is_file():
+                    names.add(entry.name)
+    except OSError:
+        pass
+    return tdir, names
+
+
 def _invalidate_video_cache(ids=None) -> None:
     with _video_path_cache_guard:
         if ids is None:
@@ -1192,6 +1217,12 @@ def set_config():
     config.save_settings(s)
     _app_state["cache_dir"] = resolved
     _invalidate_video_cache()
+    ref_vh = _ui.get("refresh_virtual_hosts")
+    if ref_vh:
+        try:
+            ref_vh(resolved)
+        except Exception:
+            pass
     # 立刻初始化数据库，让后续操作有表可用
     try:
         Store(pipeline.db_path(_cfg())).close()
@@ -1212,9 +1243,13 @@ def library():
         cat_map = store.video_categories()
         music_names = store.group_names("music")
         dance_names = store.group_names("dance")
-        videos = [
-            {
-                "id": r["id"],
+        use_vh = bool(_ui.get("virtual_hosts_ready"))
+        tdir, thumb_names = _existing_thumb_names() if use_vh else (Path(), set())
+        videos = []
+        for r in store.list_videos_meta():
+            vid = int(r["id"])
+            item = {
+                "id": vid,
                 "name": r["name"],
                 "duration": round(float(r["duration"] or 0), 1),
                 "width": int(r["width"] or 0),
@@ -1226,7 +1261,7 @@ def library():
                 "music_group": r["music_group"],
                 "dance_group": r["dance_group"],
                 "confidence": round(float(r["confidence"]), 2) if r["confidence"] is not None else None,
-                "cats": cat_map.get(int(r["id"]), []),
+                "cats": cat_map.get(vid, []),
                 "music_name": music_names.get(r["music_group"], f"M{r['music_group']}") if r["music_group"] is not None else None,
                 "dance_name": dance_names.get(r["dance_group"], f"D{r['dance_group']}") if r["dance_group"] is not None else None,
                 "funscript_count": int(r["funscript_count"] or 0),
@@ -1237,8 +1272,23 @@ def library():
                 "created_at": r.get("created_at") or r.get("updated_at") or "",
                 "updated_at": r.get("updated_at") or "",
             }
-            for r in store.list_videos_meta()
-        ]
+            if use_vh:
+                dv = _direct_url(r.get("path"))
+                if dv:
+                    item["direct_video"] = dv
+                tname = f"{vid}.jpg"
+                if tname in thumb_names:
+                    dt = _direct_url(tdir / tname)
+                    if dt:
+                        item["direct_thumb"] = dt
+                cd = r.get("cache_dir") or ""
+                if cd:
+                    pp = os.path.join(cd, "preview.mp4")
+                    if os.path.isfile(pp):
+                        dp = _direct_url(pp)
+                        if dp:
+                            item["direct_preview"] = dp
+            videos.append(item)
         return jsonify({
             "folders": folders,
             "videos": videos,
@@ -1378,6 +1428,7 @@ def video_detail(video_id):
         "categories": [c["name"] for c in cats if c["id"] in my_cats],
         "funscript_count": len(fs_axes),
         "funscript_axes": fs_axes,
+        "direct_video": _direct_url(row["path"]),
     })
 
 
@@ -1516,6 +1567,7 @@ def funscript_raw_files(video_id):
         "video_name": row["name"],
         "video_stem": p.stem,
         "video_dir": str(p.parent),
+        "direct_video": _direct_url(row["path"]),
         "files": files,
     })
 
@@ -1711,7 +1763,33 @@ def groups():
     except RuntimeError:
         return jsonify({"groups": [], "configured": False})
     try:
-        return jsonify({"groups": store.groups_overview(gtype), "configured": True})
+        groups_list = store.groups_overview(gtype)
+        if _ui.get("virtual_hosts_ready") and groups_list:
+            tdir, thumb_names = _existing_thumb_names()
+            cdir_map = {
+                int(r["id"]): (r["path"] or "", r["cache_dir"] or "")
+                for r in store.conn.execute("SELECT id, path, cache_dir FROM videos").fetchall()
+            }
+            for g in groups_list:
+                for m in g.get("members") or []:
+                    vid = int(m["id"])
+                    vp, cd = cdir_map.get(vid, ("", ""))
+                    if vp:
+                        dv = _direct_url(vp)
+                        if dv:
+                            m["direct_video"] = dv
+                    tname = f"{vid}.jpg"
+                    if tname in thumb_names:
+                        dt = _direct_url(tdir / tname)
+                        if dt:
+                            m["direct_thumb"] = dt
+                    if cd:
+                        pp = os.path.join(cd, "preview.mp4")
+                        if os.path.isfile(pp):
+                            dp = _direct_url(pp)
+                            if dp:
+                                m["direct_preview"] = dp
+        return jsonify({"groups": groups_list, "configured": True})
     finally:
         store.close()
 
@@ -5914,7 +5992,12 @@ function _flushThumbPlayback() {
     }
   }
   for (const v of keep) {
-    if (!v.getAttribute("src") && v.dataset.src) v.src = v.dataset.src;
+    if (!v.getAttribute("src") && v.dataset.src) {
+      if (v.dataset.fallback && v.dataset.src !== v.dataset.fallback) {
+        v.onerror = () => { v.onerror = null; v.src = v.dataset.fallback; v.play().catch(() => {}); };
+      }
+      v.src = v.dataset.src;
+    }
     _playingThumbs.add(v);
     if (v.paused) v.play().catch(() => {});
   }
@@ -6563,7 +6646,8 @@ function applyStatus(s) {
   const spin = $("#task-spinner");
   if (s.running || qCnt > 0) {
     spin.classList.remove("hidden");
-    $("#task-hover-title").textContent = (act && act.title) || ((s.kind === "dance" ? "动作分组" : s.kind === "scriptgen" ? "生成多轴脚本" : s.kind === "pelvis" ? "骨盆随动提取" : "音乐分组") + "处理中");
+    const kindFallback = s.kind === "dance" ? "动作分组" : s.kind === "scriptgen" ? "生成多轴脚本" : s.kind === "pelvis" ? "骨盆随动提取" : s.kind === "shrink" ? "视频压缩" : s.kind === "music_id" ? "联网识曲" : "音乐分组";
+    $("#task-hover-title").textContent = (act && act.title) || (kindFallback + "处理中");
     $("#task-hover-stage").textContent = `${stLbl}${s.name ? " · " + s.name : ""}`;
     $("#task-hover-fill").style.width = pct + "%";
     $("#task-hover-count").textContent = s.total ? `${s.progress} / ${s.total} · ${pct}%` : "处理中…";
@@ -6826,7 +6910,7 @@ document.getElementById("btn-dance-group").addEventListener("click", async () =>
   const r = await post("/api/dance/submit", { ids });
   if (!r.ok) { alert(r.error || "提交失败"); return; }
   alert("已提交动作分组，后台处理中…");
-  poll();
+  beginPolling();
 });
 document.getElementById("btn-batch-scriptgen").addEventListener("click", async () => {
   const ids = [...st.sel];
@@ -6841,7 +6925,7 @@ document.getElementById("btn-batch-scriptgen").addEventListener("click", async (
   const r = await post("/api/scriptgen/batch", { ids, preset, quality: "fast", skip_existing: skipExisting });
   if (!r.ok) { alert(r.error || "提交批量生成失败"); return; }
   alert(`已提交批量生成多轴脚本任务（#${r.task_id}，共 ${ids.length} 个视频，预设：${preset}），可在任务中心查看实时进度。`);
-  poll();
+  beginPolling();
 });
 document.getElementById("btn-preview").addEventListener("click", () => {
   if (st.sel.size !== 1) { alert("请先选中一个视频（单选）进行预览"); return; }
@@ -6866,7 +6950,7 @@ async function openPreview(id, name, mode) {
     $("#pv-audio").removeAttribute("src"); $("#pv-audio").load();
     $("#pv-fs-wrap").style.display = "none";
   } else {
-    $("#pv-video").src = "/api/video/" + id;
+    setVideoSrc($("#pv-video"), id);
     $("#pv-clip").src = "/api/clip/" + id;
     $("#pv-audio").src = "/api/audio/" + id;
     loadPreviewFunscript(id);
@@ -6878,10 +6962,10 @@ async function openPreview(id, name, mode) {
 const PLAY_SRC = { orig: "/api/video/", skel: "/api/preview/", clip: "/api/clip/" };
 const PLAY_LABEL = { orig: "原片", skel: "骨架视频", clip: "片段视频" };
 function playOne(id, kind, name) {
-  const base = PLAY_SRC[kind] || PLAY_SRC.orig;
   $("#play-name").textContent = (PLAY_LABEL[kind] || "") + " · " + (name || ("#" + id));
   _releaseVid($("#play-video"));
-  $("#play-video").src = base + id;
+  if (!kind || kind === "orig") setVideoSrc($("#play-video"), id);
+  else $("#play-video").src = (PLAY_SRC[kind] || PLAY_SRC.orig) + id;
   $("#play-modal").style.display = "flex";
   syncMediaPlayback();
   if (typeof _playOsrSync !== "undefined") _playOsrSync.load(kind === "orig" ? id : null);
@@ -7004,7 +7088,7 @@ async function showDetail(id) {
   const d = await api("/api/video_detail/" + id);
   if (!d.ok) { alert(d.error || "获取详情失败"); closeDetail(); return; }
   $("#detail-name").textContent = d.name;
-  $("#detail-video").src = "/api/video/" + id;
+  setVideoSrc($("#detail-video"), id, d.direct_video);
   if (typeof _detailOsrSync !== "undefined") _detailOsrSync.load(id);
   const fsLines = (d.funscript_axes || []).map(a =>
     `<div class="di-row"><span>${esc(a.axis)}</span><b>${a.count} 动作 · ${(a.duration_ms/1000).toFixed(1)}s · 速度 ${a.speed}</b></div>`
@@ -7416,8 +7500,8 @@ async function openCompare(srcId) {
   $("#compare-name").textContent = "对比：当前视频 vs 源视频";
   const v1 = $("#cmp-v1"), v2 = $("#cmp-v2");
   _releaseVid(v1); _releaseVid(v2);
-  v1.src = "/api/video/" + targetId;
-  v2.src = "/api/video/" + srcId;
+  setVideoSrc(v1, targetId);
+  setVideoSrc(v2, srcId);
   const d = await api("/api/funscript/" + srcId);
   cmpAxes = (d.axes || []).filter(a => a.actions && a.actions.length);
   await initCmpEmu();
@@ -8151,7 +8235,7 @@ function listRow(v) {
   tr.dataset.id = v.id;
   const checked = st.sel.has(v.id) ? "checked":"";
   tr.innerHTML = `<td><input type="checkbox" data-cb ${checked}></td>
-    <td><img class="thumb-sm" src="/api/thumb/${v.id}" loading="lazy" decoding="async"></td>
+    <td><img class="thumb-sm" src="${mediaThumbUrl(v)}" onerror="this.onerror=null;this.src='/api/thumb/${v.id}'" loading="lazy" decoding="async"></td>
     <td><span class="list-name">${esc(v.name)}</span></td><td>${v.duration}s</td>
     <td>${v.music_name||"-"}</td>
     <td>${v.dance_grouped ? (v.dance_name||"已分组") : (["ok","no_pose"].includes(v.status) ? '<span class="muted">未分组</span>' : "-")}</td>
@@ -8176,8 +8260,8 @@ function gridCard(v) {
   d.dataset.id = v.id;
   const checked = st.sel.has(v.id) ? "checked":"";
   const media = st.anim
-    ? `<video class="thumb-media" loop muted playsinline preload="none" poster="/api/thumb/${v.id}" data-src="/api/preview_video/${v.id}"></video>`
-    : `<img class="thumb-media" src="/api/thumb/${v.id}" loading="lazy" decoding="async">`;
+    ? `<video class="thumb-media" loop muted playsinline preload="none" poster="${mediaThumbUrl(v)}" data-src="${mediaPreviewUrl(v)}" data-fallback="/api/preview_video/${v.id}"></video>`
+    : `<img class="thumb-media" src="${mediaThumbUrl(v)}" onerror="this.onerror=null;this.src='/api/thumb/${v.id}'" loading="lazy" decoding="async">`;
   d.innerHTML = `<input type="checkbox" class="ck" ${checked}>
     <div class="thumb-wrap">
       ${media}
@@ -8882,7 +8966,7 @@ async function loadMusicIdCandidates(autoOpenIfNew = false) {
         }
         const hint = document.getElementById("music-id-hint");
         if (hint) hint.textContent = `已提交后台任务 #${r.task_id}（共 ${r.total} 组），识别完成后将弹出待确认列表…`;
-        poll();
+        beginPolling();
       } finally {
         batchBtn.disabled = false;
       }
@@ -8933,7 +9017,7 @@ async function _ensureMusicSimOrder(force = false) {
         if (!r.ok) { alert(r.error || "提交重算任务失败"); return; }
         const hint = document.getElementById("music-id-hint");
         if (hint) hint.textContent = `已提交后台任务 #${r.task_id}（按新版算法重算音频分组），完成后自动刷新…`;
-        poll();
+        beginPolling();
       } finally {
         reBtn.disabled = false;
       }
@@ -9140,7 +9224,7 @@ function renderGroups(type, restoreScroll) {
       pv.dataset.vid = String(rep.id);
       pv.dataset.vname = rep.name || "";
       pv.title = "点击查看详情：" + rep.name;
-      pv.innerHTML = `<img src="/api/thumb/${rep.id}" loading="lazy" decoding="async">`;
+      pv.innerHTML = `<img src="${mediaThumbUrl(rep)}" onerror="this.onerror=null;this.src='/api/thumb/${rep.id}'" loading="lazy" decoding="async">`;
       body.appendChild(pv);
     }
     const mem = document.createElement("div"); mem.className = "members";
@@ -9150,8 +9234,8 @@ function renderGroups(type, restoreScroll) {
       mm.dataset.vid = String(m.id);
       mm.dataset.vname = m.name || "";
       const mmedia = st.anim
-        ? `<video class="thumb-media" loop muted playsinline preload="none" poster="/api/thumb/${m.id}" data-src="/api/preview_video/${m.id}"></video>`
-        : `<img class="thumb-media" src="/api/thumb/${m.id}" loading="lazy" decoding="async">`;
+        ? `<video class="thumb-media" loop muted playsinline preload="none" poster="${mediaThumbUrl(m)}" data-src="${mediaPreviewUrl(m)}" data-fallback="/api/preview_video/${m.id}"></video>`
+        : `<img class="thumb-media" src="${mediaThumbUrl(m)}" onerror="this.onerror=null;this.src='/api/thumb/${m.id}'" loading="lazy" decoding="async">`;
       mm.innerHTML = `<div class="thumb-wrap">${mmedia}</div><div class="mname ${m.status==="no_pose"?"np":""}">${esc(m.name)}</div><div style="margin-top:3px">${funscriptBadge(m)}</div>`;
       observeThumb(mm.querySelector("video.thumb-media"));
       mem.appendChild(mm);
@@ -9754,7 +9838,7 @@ function _playerRenderWindow(force) {
     const dt = fmtDateTime(v.created_at, true);
     parts.push(`<div class="pl-item${active}" data-idx="${i}" data-vid="${v.id}">
       <span class="pl-idx">${i + 1}</span>
-      <img class="pl-thumb" src="/api/thumb/${v.id}" loading="lazy" decoding="async" alt="">
+      <img class="pl-thumb" src="${mediaThumbUrl(v)}" onerror="this.onerror=null;this.src='/api/thumb/${v.id}'" loading="lazy" decoding="async" alt="">
       <div class="pl-info">
         <div class="pl-name" title="${esc(v.name)}">${esc(v.name)}</div>
         <div class="pl-meta"><span>${dur}</span>${fsTag}${dt ? `<span>${esc(dt)}</span>` : ""}</div>
@@ -9825,7 +9909,7 @@ function playerLoadIndex(idx, autoplay) {
   if ($("#player-empty")) $("#player-empty").style.display = "none";
   const v = $("#player-video");
   if (v) {
-    v.src = "/api/video/" + item.id;
+    setVideoSrc(v, item);
     const spd = parseFloat($("#player-speed")?.value || "1") || 1;
     try { v.playbackRate = spd; } catch (e) {}
     if (autoplay) v.play().catch(() => {});
@@ -10576,7 +10660,7 @@ async function _pelvisSelectVideo(vid) {
   const v = $("#pelvis-video");
   if (v) {
     v.pause();
-    v.src = `/api/video/${vid}`;
+    setVideoSrc(v, vid);
     v.playbackRate = parseFloat($("#pelvis-speed")?.value || "1") || 1;
   }
   $("#pelvis-btn-writeback").disabled = true;
@@ -10970,6 +11054,42 @@ function _winSyncChrome() {
       : '<rect x="3" y="3" width="10" height="10" rx="1"/>';
   }
 }
+// WebView2 桌面模式零拷贝直读标志（仅在独立桌面窗口且虚拟域名挂载成功时启用，外部浏览器自动走 HTTP）
+window._WV2_DIRECT_OK = false;
+function _lookupVideoObj(vOrId) {
+  if (vOrId && typeof vOrId === "object") return vOrId;
+  const id = Number(vOrId);
+  return (st && st.videoMap && Number.isFinite(id)) ? st.videoMap.get(id) : null;
+}
+function mediaVideoUrl(vOrId, directOverride) {
+  const obj = _lookupVideoObj(vOrId);
+  const id = (vOrId && typeof vOrId === "object") ? vOrId.id : vOrId;
+  const direct = directOverride || (obj && obj.direct_video) || "";
+  return (window._WV2_DIRECT_OK && direct) ? direct : ("/api/video/" + id);
+}
+function mediaPreviewUrl(vOrId) {
+  const obj = _lookupVideoObj(vOrId);
+  const id = (vOrId && typeof vOrId === "object") ? vOrId.id : vOrId;
+  const direct = (vOrId && typeof vOrId === "object" && vOrId.direct_preview) || (obj && obj.direct_preview) || "";
+  return (window._WV2_DIRECT_OK && direct) ? direct : ("/api/preview_video/" + id);
+}
+function mediaThumbUrl(vOrId) {
+  const obj = _lookupVideoObj(vOrId);
+  const id = (vOrId && typeof vOrId === "object") ? vOrId.id : vOrId;
+  const direct = (vOrId && typeof vOrId === "object" && vOrId.direct_thumb) || (obj && obj.direct_thumb) || "";
+  return (window._WV2_DIRECT_OK && direct) ? direct : ("/api/thumb/" + id);
+}
+function setVideoSrc(videoEl, vOrId, directOverride) {
+  if (!videoEl) return;
+  const id = (vOrId && typeof vOrId === "object") ? vOrId.id : vOrId;
+  const fallback = "/api/video/" + id;
+  const url = mediaVideoUrl(vOrId, directOverride);
+  videoEl.onerror = (url !== fallback)
+    ? () => { videoEl.onerror = null; videoEl.src = fallback; }
+    : null;
+  videoEl.src = url;
+}
+
 async function _winInitState() {
   try {
     const r = await api("/api/window/state");
@@ -10978,10 +11098,24 @@ async function _winInitState() {
       WIN_FS.frameless = !!r.frameless;
       WIN_FS.active = !!r.fullscreen;
       WIN_FS.maximized = !!r.maximized;
+      WIN_FS.virtualHosts = !!r.virtual_hosts;
+      // 桌面模式下等待 pywebviewready（通常几毫秒内完成），确保首屏渲染前就启用零拷贝直读
+      if (r.desktop && r.virtual_hosts && !window.pywebview) {
+        await new Promise(resolve => {
+          let done = false;
+          const fin = () => { if (!done) { done = true; resolve(); } };
+          window.addEventListener("pywebviewready", fin, { once: true });
+          setTimeout(fin, 180);
+        });
+      }
+      window._WV2_DIRECT_OK = !!(window.pywebview && r.desktop && r.virtual_hosts);
       _winSyncChrome();
     }
   } catch (e) {}
 }
+window.addEventListener("pywebviewready", () => {
+  if (WIN_FS.desktop && WIN_FS.virtualHosts) window._WV2_DIRECT_OK = true;
+});
 async function toggleWindowMaximize(target) {
   try {
     const r = await post("/api/window/control", { action: "maximize", value: target === undefined ? "toggle" : target });
@@ -11415,7 +11549,7 @@ function fmRenderList() {
         <div class="fm-card ${act ? "selected" : ""}" draggable="true" data-fm-id="${it.id}">
           <div class="fm-card-img">
             <input type="checkbox" class="fm-card-chk" data-fm-chk="${it.id}" ${sel ? "checked" : ""}>
-            <img loading="lazy" src="/api/thumb/${it.id}" alt="">
+            <img loading="lazy" src="${mediaThumbUrl(it.id)}" onerror="this.onerror=null;this.src='/api/thumb/${it.id}'" alt="">
           </div>
           <div class="fm-card-body">
             <div class="fm-fname" title="${esc(it.name)}">${it.exists ? "" : '<span class="fm-tag miss">缺失</span> '}${esc(it.name)}</div>
@@ -11453,7 +11587,7 @@ function fmRenderList() {
             return `
               <tr class="fm-row ${act ? "selected" : ""} ${it.exists ? "" : "missing"}" draggable="true" data-fm-id="${it.id}">
                 <td><input type="checkbox" data-fm-chk="${it.id}" ${sel ? "checked" : ""}></td>
-                <td><img class="fm-thumb" loading="lazy" src="/api/thumb/${it.id}" alt=""></td>
+                <td><img class="fm-thumb" loading="lazy" src="${mediaThumbUrl(it.id)}" onerror="this.onerror=null;this.src='/api/thumb/${it.id}'" alt=""></td>
                 <td>
                   <div class="fm-fname" title="${esc(it.name)}">${it.exists ? "" : '<span class="fm-tag miss">源文件缺失</span> '}${esc(it.name)}</div>
                   <div class="fm-fdir" title="${esc(it.dir)}">${esc(it.dir)}</div>
@@ -11524,7 +11658,7 @@ function fmRenderInspector() {
         ${d.exists ? "" : '<span class="fm-tag miss">缺失</span>'}
       </div>
       <div style="aspect-ratio:16/9;background:#080a0f;border-radius:7px;overflow:hidden;border:1px solid var(--line)">
-        <img src="/api/thumb/${d.id}" style="width:100%;height:100%;object-fit:contain;display:block">
+        <img src="${mediaThumbUrl(d.id)}" onerror="this.onerror=null;this.src='/api/thumb/${d.id}'" style="width:100%;height:100%;object-fit:contain;display:block">
       </div>
       <div class="row" style="gap:5px;flex-wrap:wrap">
         <button type="button" class="small" id="fm-in-play">▶ 播放</button>
@@ -12213,6 +12347,7 @@ async function shrinkPollStatus() {
       clearInterval(SHRINK.pollTimer);
       SHRINK.pollTimer = null;
       markDataDirty("library", "music");
+      poll();
     }
   } catch (_) {}
 }
@@ -12492,7 +12627,7 @@ function _shrinkRenderLibModal() {
     $("#shrink-start").disabled = true;
     $("#shrink-cancel").disabled = false;
     $("#shrink-status-line").textContent = `已提交压缩任务 #${r.task_id}…`;
-    poll();
+    beginPolling();
     await shrinkPollStatus();
     if (!SHRINK.pollTimer) SHRINK.pollTimer = setInterval(shrinkPollStatus, 500);
   });
@@ -12514,7 +12649,7 @@ function _shrinkRenderLibModal() {
 })();
 
 // ---- 启动 ----
-(async function init(){ await _winInitState(); await refreshConfig(); OSR_BRIDGE.refresh(); if (st.configured) { switchView("library"); } })();
+(async function init(){ await _winInitState(); await refreshConfig(); OSR_BRIDGE.refresh(); if (st.configured) { beginPolling(); switchView("library"); } })();
 </script>
 </body>
 </html>

@@ -11,9 +11,12 @@
 from __future__ import annotations
 
 import os
+import string
 import sys
 import threading
 import time
+from pathlib import Path
+from urllib.parse import quote
 
 import webview
 
@@ -26,6 +29,18 @@ _SWP_NOACTIVATE = 0x0010
 _SWP_FRAMECHANGED = 0x0020
 _SWP_SHOWWINDOW = 0x0040
 _DRAG_SEQ = {"v": 0}
+
+# WebView2 虚拟域名零拷贝直读注册表（仅本机当前 WebView2 进程内可见，不暴露到网络）
+_VH_LOCK = threading.Lock()
+_VH_READY = False
+_VH_DRIVES: set[str] = set()
+_VH_CACHE_DIR = ""
+_VH_CACHE_NORM = ""
+_VH_BOOT_CACHE_NORM = ""
+_VH_CACHE_HOST = "dc-cache.local"
+_VH_DRIVE_PREFIX = "dc-drv-"
+_VH_DRIVE_SUFFIX = ".local"
+_BOOT_HTML = "<!doctype html><html><head><meta charset='utf-8'></head><body style='margin:0;background:#0e1116'></body></html>"
 
 
 def _setup_tray(window, quitting: dict):
@@ -102,8 +117,118 @@ def _win32_style_dwm(hwnd: int, rounded: bool) -> None:
         pass
 
 
+def setup_virtual_hosts(window, cache_dir: str = "", pre_nav: bool = False) -> bool:
+    """在 Edge WebView2 上注册本机盘符与缓存目录的虚拟 HTTPS 映射，实现零拷贝直读磁盘。
+
+    注意：WebView2 要求 SetVirtualHostNameToFolderMapping 必须在首次 Navigate 之前调用，
+    才会对随后的文档生效。因此桌面启动时会先以暗黑空白页初始化 CoreWebView2，注册完虚拟域名
+    后再跳转到 http://127.0.0.1:<port>。
+
+    - 缓存目录 -> https://dc-cache.local/...（用于 preview.mp4、thumbs/*.jpg）
+    - 已挂载本地盘符 X:\\ -> https://dc-drv-x.local/...（用于所有原视频直读播放，支持 206 Range）
+    仅对当前桌面 WebView2 窗口生效；浏览器模式自动走 /api/video/<id> 回退。
+    """
+    global _VH_READY, _VH_CACHE_DIR, _VH_CACHE_NORM, _VH_BOOT_CACHE_NORM
+    if sys.platform != "win32" or window is None:
+        return False
+    form = _win32_get_form(window)
+    if form is None:
+        return False
+
+    cdir = str(cache_dir or webui._current_cache_dir() or "").strip()
+    cdir_abs = ""
+    if cdir and os.path.isdir(cdir):
+        cdir_abs = os.path.abspath(cdir)
+
+    mounted = [d.lower() for d in string.ascii_uppercase if os.path.isdir(f"{d}:\\")]
+    ok_box = {"ok": False}
+
+    def _apply():
+        global _VH_READY, _VH_CACHE_DIR, _VH_CACHE_NORM, _VH_BOOT_CACHE_NORM
+        try:
+            from Microsoft.Web.WebView2.Core import CoreWebView2HostResourceAccessKind
+
+            browser = getattr(form, "browser", None)
+            wv = getattr(browser, "webview", None)
+            core = getattr(wv, "CoreWebView2", None)
+            if core is None:
+                return
+            allow = CoreWebView2HostResourceAccessKind.Allow
+            with _VH_LOCK:
+                for drv in mounted:
+                    if drv not in _VH_DRIVES:
+                        try:
+                            core.SetVirtualHostNameToFolderMapping(
+                                f"{_VH_DRIVE_PREFIX}{drv}{_VH_DRIVE_SUFFIX}",
+                                f"{drv.upper()}:\\",
+                                allow,
+                            )
+                            _VH_DRIVES.add(drv)
+                        except Exception:
+                            pass
+                if cdir_abs and os.path.normcase(cdir_abs) != _VH_CACHE_NORM:
+                    try:
+                        core.SetVirtualHostNameToFolderMapping(
+                            _VH_CACHE_HOST,
+                            cdir_abs,
+                            allow,
+                        )
+                        _VH_CACHE_DIR = cdir_abs
+                        _VH_CACHE_NORM = os.path.normcase(cdir_abs)
+                        if pre_nav or not _VH_BOOT_CACHE_NORM:
+                            _VH_BOOT_CACHE_NORM = _VH_CACHE_NORM
+                    except Exception:
+                        pass
+                if _VH_DRIVES or _VH_CACHE_DIR:
+                    _VH_READY = True
+                    ok_box["ok"] = True
+        except Exception:
+            pass
+
+    try:
+        _win32_invoke(form, _apply)
+    except Exception:
+        return False
+
+    if ok_box["ok"]:
+        webui._ui["virtual_hosts_ready"] = True
+    return ok_box["ok"]
+
+
+def path_to_virtual_url(path: str | Path | None) -> str:
+    """将本地绝对路径转换为 WebView2 虚拟域名零拷贝直读 URL；不可用时返回空串。"""
+    if not path or not _VH_READY:
+        return ""
+    try:
+        abs_p = os.path.abspath(str(path))
+    except Exception:
+        return ""
+    norm_p = os.path.normcase(abs_p)
+    with _VH_LOCK:
+        c_norm = _VH_BOOT_CACHE_NORM or _VH_CACHE_NORM
+        c_dir = _VH_CACHE_DIR if c_norm == _VH_CACHE_NORM else ""
+        drives = set(_VH_DRIVES)
+
+    # 1. 优先命中启动时已生效的缓存目录虚拟域（dc-cache.local）
+    if c_dir and c_norm and (norm_p == c_norm or norm_p.startswith(c_norm + os.sep)):
+        rel = abs_p[len(c_dir):].lstrip("\\/").replace("\\", "/")
+        if rel:
+            return f"https://{_VH_CACHE_HOST}/{quote(rel, safe='/')}"
+
+    # 2. 本地盘符根目录虚拟域（dc-drv-f.local，启动时已覆盖所有本地盘符）
+    if len(abs_p) >= 3 and abs_p[1:3] == ":\\":
+        drv = abs_p[0].lower()
+        if drv in drives:
+            rel = abs_p[3:].replace("\\", "/")
+            if rel:
+                return f"https://{_VH_DRIVE_PREFIX}{drv}{_VH_DRIVE_SUFFIX}/{quote(rel, safe='/')}"
+    return ""
+
+
 def get_window_state(window) -> dict:
     frameless = sys.platform == "win32"
+    if sys.platform == "win32" and not _VH_READY:
+        setup_virtual_hosts(window)
     if sys.platform == "win32":
         form = _win32_get_form(window)
         if form is not None:
@@ -112,12 +237,14 @@ def get_window_state(window) -> dict:
                 "frameless": frameless,
                 "fullscreen": bool(getattr(form, "is_fullscreen", False)),
                 "maximized": bool(getattr(form, "_dc_maximized", False)),
+                "virtual_hosts": bool(_VH_READY),
             }
     return {
         "desktop": True,
         "frameless": frameless,
         "fullscreen": bool(getattr(window, "_dc_is_fullscreen", False)),
         "maximized": bool(getattr(window, "_dc_maximized", False)),
+        "virtual_hosts": bool(_VH_READY),
     }
 
 
@@ -437,6 +564,8 @@ def _init_win32_frameless(window) -> None:
                             pass
 
                     core.ContainsFullScreenElementChanged += _on_fs_changed
+                # 同步挂载 WebView2 虚拟域名零拷贝直读映射
+                setup_virtual_hosts(window)
             except Exception:
                 pass
 
@@ -501,9 +630,12 @@ def main() -> int:
     use_frameless = sys.platform == "win32"
     webui._ui["desktop"] = True
     webui._ui["frameless"] = use_frameless
+    # Windows WebView2 必须在首次 Navigate 之前完成 SetVirtualHostNameToFolderMapping，
+    # 否则首个文档内的子资源无法命中虚拟域名。因此先以同色暗黑页初始化，再由 _boot_win32 跳转 url。
     window = webview.create_window(
         "DanceCluster · 舞蹈视频自动分组",
-        url,
+        url=None if use_frameless else url,
+        html=_BOOT_HTML if use_frameless else None,
         width=1280,
         height=840,
         min_size=(920, 640),
@@ -521,6 +653,8 @@ def main() -> int:
     webui._ui["minimize"] = lambda: minimize_window(window)
     webui._ui["start_drag"] = lambda: start_window_drag(window)
     webui._ui["start_resize"] = lambda edge: start_window_resize(window, edge)
+    webui._ui["refresh_virtual_hosts"] = lambda cdir="": setup_virtual_hosts(window, cdir)
+    webui._ui["to_virtual_url"] = path_to_virtual_url
 
     quitting = {"v": False}
     tray = None
@@ -553,9 +687,40 @@ def main() -> int:
                 return True
         return True
 
+    def _boot_win32():
+        """等待 CoreWebView2 就绪 -> 导航前预注册虚拟域名 -> 加载应用首页。"""
+        if not use_frameless:
+            return
+        ready = False
+        for _ in range(120):
+            if setup_virtual_hosts(window, pre_nav=True):
+                ready = True
+                break
+            time.sleep(0.05)
+        _init_win32_frameless(window)
+        if not ready:
+            setup_virtual_hosts(window, pre_nav=True)
+        try:
+            form = _win32_get_form(window)
+            if form is not None:
+                def _nav():
+                    core = getattr(getattr(getattr(form, "browser", None), "webview", None), "CoreWebView2", None)
+                    if core is not None:
+                        core.Navigate(url)
+                    else:
+                        window.load_url(url)
+                _win32_invoke(form, _nav)
+                return
+        except Exception:
+            pass
+        try:
+            window.load_url(url)
+        except Exception:
+            pass
+
     window.events.closing += _on_closing
     window.events.loaded += lambda: _init_win32_frameless(window)
-    webview.start()
+    webview.start(_boot_win32 if use_frameless else None)
 
     if tray is not None:
         try:
