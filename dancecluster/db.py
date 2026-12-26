@@ -544,7 +544,7 @@ class Store:
         "status", "error", "cache_dir", "present_ratio", "tempo",
         "music_group", "dance_group", "confidence", "feature_version",
         "funscript_count", "funscript_axes", "dance_grouped", "music_state",
-        "dance_state", "created_at", "updated_at",
+        "dance_state", "file_size", "created_at", "updated_at",
     )
 
     def list_videos_meta(self) -> list[dict]:

@@ -27,7 +27,7 @@ from pathlib import Path
 
 from flask import Flask, Response, jsonify, request, send_file
 
-from . import config, db, ffmpeg, flow, fs_manager, funscript, music_id, osr, pipeline, pose, scriptgen, scripts, task_manager
+from . import config, db, ffmpeg, flow, fs_manager, funscript, music_id, osr, pipeline, pose, scriptgen, scripts, shrink, task_manager
 from .config import AppConfig
 from .db import Store, _now
 
@@ -823,6 +823,261 @@ def _run_music_id_task(ctx: task_manager.TaskContext, payload: dict) -> None:
     })
 
 
+_shrink_live_lock = threading.Lock()
+_shrink_live: dict = {
+    "task_id": None,
+    "running": False,
+    "encoder_label": "",
+    "preset": "medium",
+    "total_files": 0,
+    "done_files": 0,
+    "ok_count": 0,
+    "skip_count": 0,
+    "fail_count": 0,
+    "total_src_bytes": 0,
+    "total_out_bytes": 0,
+    "items": {},  # path -> {state, percent, speed, out_bytes, out_path, ratio, seconds, error, replaced, warning}
+}
+
+
+def _shrink_live_update(path: str, **fields) -> None:
+    with _shrink_live_lock:
+        cur = _shrink_live["items"].get(path) or {}
+        cur.update(fields)
+        _shrink_live["items"][path] = cur
+
+
+def _run_shrink_task(ctx: task_manager.TaskContext, payload: dict) -> None:
+    raw_items = list(payload.get("items") or [])
+    if not raw_items:
+        ctx.log("没有待压缩的视频文件。")
+        return
+
+    preset_key = str(payload.get("preset") or "medium")
+    want_encoder = str(payload.get("encoder") or "auto")
+    container = "mkv" if str(payload.get("container") or "mp4").lower() == "mkv" else "mp4"
+    out_dir = str(payload.get("out_dir") or "").strip() or None
+    preserve_tracks = bool(payload.get("preserve_tracks", True))
+    faststart = bool(payload.get("faststart", True))
+    embed_cover = bool(payload.get("embed_cover", True))
+    cap_to_source = bool(payload.get("cap_to_source", True))
+    skip_if_small = bool(payload.get("skip_if_small", False))
+    replace_source = bool(payload.get("replace_source", False))
+
+    ctx.set_phase("scanning", "正在探测硬件编码器与视频参数…", total=len(raw_items))
+    caps = shrink.detect_encoders(force=False)
+    enc = shrink.pick_encoder(caps, want_encoder)
+    if enc is None:
+        raise RuntimeError(f"未找到可用视频编码器（请求：{want_encoder}）")
+
+    ctx.log(
+        f"编码器：{enc['label']} · 画质：{preset_key} · 容器：{container.upper()}"
+        + (f" · GPU：{caps['gpu_name']}" if caps.get("gpu_name") else "")
+        + (" · 替换原文件（旧文件移入回收站）" if replace_source else "")
+    )
+
+    # 初始化实时状态快照
+    init_items: dict[str, dict] = {}
+    for it in raw_items:
+        p = str(it.get("path") or "")
+        if p:
+            init_items[p] = {
+                "path": p,
+                "name": Path(p).name,
+                "video_id": it.get("video_id"),
+                "state": "queued",
+                "percent": 0,
+                "speed": 0.0,
+                "src_bytes": int(it.get("size_bytes") or 0),
+                "out_bytes": 0,
+                "out_path": "",
+                "ratio": 0.0,
+                "seconds": 0.0,
+                "error": "",
+                "replaced": False,
+                "warning": "",
+            }
+    with _shrink_live_lock:
+        _shrink_live.update({
+            "task_id": ctx.task_id,
+            "running": True,
+            "encoder_label": enc["label"],
+            "preset": preset_key,
+            "total_files": len(raw_items),
+            "done_files": 0,
+            "ok_count": 0,
+            "skip_count": 0,
+            "fail_count": 0,
+            "total_src_bytes": sum(int(x.get("size_bytes") or 0) for x in raw_items),
+            "total_out_bytes": 0,
+            "items": init_items,
+        })
+
+    total = len(raw_items)
+    ok_cnt = 0
+    skip_cnt = 0
+    fail_cnt = 0
+    total_src = 0
+    total_out = 0
+    detail_rows: list[dict] = []
+
+    try:
+        ctx.set_phase("extracting", f"开始压缩 0/{total}…", total=total * 100)
+        for idx, it in enumerate(raw_items):
+            ctx.check_cancel()
+            p = str(it.get("path") or "")
+            vid = it.get("video_id")
+            fname = Path(p).name
+            _shrink_live_update(p, state="running", percent=0, speed=0.0, error="")
+            ctx.log(f"[{idx + 1}/{total}] 开始处理：{fname}")
+
+            try:
+                info = shrink.probe_video(p)
+            except Exception as exc:
+                fail_cnt += 1
+                _shrink_live_update(p, state="failed", error=f"探测失败：{exc}")
+                detail_rows.append({"id": vid or 0, "name": fname, "status": f"探测失败: {exc}"})
+                ctx.log(f"  ✗ 探测失败：{exc}")
+                with _shrink_live_lock:
+                    _shrink_live["done_files"] = idx + 1
+                    _shrink_live["fail_count"] = fail_cnt
+                continue
+
+            total_src += int(info["size_bytes"])
+            _shrink_live_update(p, src_bytes=int(info["size_bytes"]))
+
+            def _on_prog(pa: dict, _idx=idx, _p=p, _fn=fname) -> None:
+                pct = int(pa.get("percent") or 0)
+                spd = float(pa.get("speed") or 0.0)
+                ob = int(pa.get("out_bytes") or 0)
+                _shrink_live_update(_p, percent=pct, speed=spd, out_bytes=ob)
+                spd_txt = f" ({spd:.1f}x)" if spd > 0 else ""
+                ctx.progress(
+                    _idx * 100 + pct,
+                    total * 100,
+                    f"[{_idx + 1}/{total}] {_fn} {pct}%{spd_txt}",
+                    "extracting",
+                )
+
+            res = shrink.shrink_one(
+                info,
+                encoder_id=enc["id"],
+                preset_key=preset_key,
+                container=container,
+                out_dir=out_dir,
+                preserve_tracks=preserve_tracks,
+                faststart=faststart,
+                embed_cover=embed_cover,
+                cap_to_source=cap_to_source,
+                skip_if_small=skip_if_small,
+                replace_source=replace_source,
+                on_progress=_on_prog,
+                cancel_event=ctx.cancel_event,
+            )
+
+            if res.get("cancelled") or ctx.cancel_event.is_set():
+                _shrink_live_update(p, state="canceled", error="已取消")
+                raise task_manager.TaskCancelled()
+
+            if res.get("skipped"):
+                skip_cnt += 1
+                total_out += int(res["out_bytes"])
+                _shrink_live_update(
+                    p, state="skipped", percent=100, out_bytes=int(res["out_bytes"]),
+                    out_path=res["out_path"], ratio=1.0, seconds=0.0, warning=res.get("reason", ""),
+                )
+                detail_rows.append({"id": vid or 0, "name": fname, "status": "已跳过（源已足够小）"})
+                ctx.log(f"  ○ 已跳过：{res.get('reason')}")
+            elif res.get("ok"):
+                ok_cnt += 1
+                ob = int(res["out_bytes"])
+                sb = int(res["src_bytes"])
+                total_out += ob
+                pct_ratio = round(ob * 100.0 / max(1, sb), 1)
+
+                # 若选择了「替换原文件」且该文件在媒体库中，同步更新库内路径/大小/指纹
+                if res.get("replaced") and _current_cache_dir():
+                    try:
+                        new_p = str(res["out_path"])
+                        fp_info = pipeline.file_fingerprint(new_p)
+                        store = _store()
+                        try:
+                            target_vid = int(vid) if vid is not None else None
+                            if target_vid is None:
+                                existing = store.get_by_path(str(res["src_path"]))
+                                if existing:
+                                    target_vid = int(existing["id"])
+                            if target_vid is not None:
+                                fsz = fp_info[0] if fp_info else ob
+                                fhash = fp_info[1] if fp_info else ""
+                                store.conn.execute(
+                                    "UPDATE videos SET path = ?, name = ?, file_size = ?, file_hash = ?, updated_at = ? WHERE id = ?",
+                                    (new_p, Path(new_p).name, int(fsz), fhash, _now(), target_vid),
+                                )
+                                store.conn.commit()
+                                _invalidate_video_cache([target_vid])
+                        finally:
+                            store.close()
+                    except Exception as db_exc:
+                        ctx.log(f"  ⚠ 更新媒体库记录提示：{db_exc}")
+
+                _shrink_live_update(
+                    p, state="done", percent=100, out_bytes=ob,
+                    out_path=res["out_path"], ratio=res.get("ratio", 0.0),
+                    seconds=res.get("seconds", 0.0), replaced=bool(res.get("replaced")),
+                    warning=res.get("warning", ""),
+                )
+                detail_rows.append({
+                    "id": vid or 0,
+                    "name": fname,
+                    "status": f"{sb / 1048576:.1f}MB → {ob / 1048576:.1f}MB ({pct_ratio}%) · {res['seconds']}s",
+                })
+                rep_tag = " [已替换原文件]" if res.get("replaced") else ""
+                ctx.log(
+                    f"  ✓ 完成：{sb / 1048576:.1f} MB → {ob / 1048576:.1f} MB ({pct_ratio}%)，"
+                    f"耗时 {res['seconds']}s{rep_tag}"
+                )
+                if res.get("warning"):
+                    ctx.log(f"  ⚠ {res['warning']}")
+            else:
+                fail_cnt += 1
+                err_msg = str(res.get("error") or "压缩失败")
+                _shrink_live_update(p, state="failed", error=err_msg, seconds=res.get("seconds", 0.0))
+                detail_rows.append({"id": vid or 0, "name": fname, "status": f"失败: {err_msg.splitlines()[0]}"})
+                ctx.log(f"  ✗ 失败：{err_msg}")
+
+            with _shrink_live_lock:
+                _shrink_live["done_files"] = idx + 1
+                _shrink_live["ok_count"] = ok_cnt
+                _shrink_live["skip_count"] = skip_cnt
+                _shrink_live["fail_count"] = fail_cnt
+                _shrink_live["total_out_bytes"] = total_out
+            ctx.progress((idx + 1) * 100, total * 100, f"已完成 {idx + 1}/{total}", "extracting")
+
+        ctx.set_phase("finalizing", "汇总压缩结果…")
+        saved_mb = max(0.0, (total_src - total_out) / 1048576.0)
+        ratio_all = (total_out * 100.0 / total_src) if total_src > 0 else 100.0
+        ctx.log(
+            f"全部完成：成功 {ok_cnt}、跳过 {skip_cnt}、失败 {fail_cnt}；"
+            f"总体积 {total_src / 1048576:.1f} MB → {total_out / 1048576:.1f} MB ({ratio_all:.1f}%)，共节省 {saved_mb:.1f} MB。"
+        )
+        ctx.set_detail({
+            "summary": {
+                "total": total,
+                "done": ok_cnt,
+                "skipped": skip_cnt,
+                "error": fail_cnt,
+                "src_mb": round(total_src / 1048576.0, 1),
+                "out_mb": round(total_out / 1048576.0, 1),
+                "saved_mb": round(saved_mb, 1),
+            },
+            "videos": detail_rows,
+        })
+    finally:
+        with _shrink_live_lock:
+            _shrink_live["running"] = False
+
+
 _task_mgr = task_manager.TaskManager(
     store_factory=_store,
     runners={
@@ -831,6 +1086,7 @@ _task_mgr = task_manager.TaskManager(
         "scriptgen": _run_scriptgen_task,
         "pelvis": _run_pelvis_task,
         "music_id": _run_music_id_task,
+        "shrink": _run_shrink_task,
     },
 )
 
@@ -963,6 +1219,7 @@ def library():
                 "duration": round(float(r["duration"] or 0), 1),
                 "width": int(r["width"] or 0),
                 "height": int(r["height"] or 0),
+                "file_size": int(r.get("file_size") or 0),
                 "status": r["status"],
                 "tempo": round(float(r["tempo"] or 0), 1),
                 "music_group": r["music_group"],
@@ -2390,6 +2647,240 @@ def clear_all():
         return jsonify({"ok": False, "error": str(exc)}), 400
     _invalidate_video_cache()
     return jsonify({"ok": True})
+
+
+# ---------- 视频压缩（集成修复版 VideoShrink） ----------
+@app.get("/api/shrink/caps")
+def shrink_caps():
+    force = request.args.get("force") in ("1", "true", "yes")
+    try:
+        caps = shrink.detect_encoders(force=force)
+        return jsonify({"ok": True, **caps})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@app.post("/api/shrink/probe")
+def shrink_probe():
+    """探测外部路径/文件夹或媒体库视频 ID，返回分辨率/码率/预估体积。"""
+    body = request.get_json(force=True, silent=True) or {}
+    raw_paths = list(body.get("paths") or [])
+    video_ids = [int(x) for x in (body.get("video_ids") or []) if str(x).isdigit()]
+    preset_key = str(body.get("preset") or "medium")
+    cap_to_source = bool(body.get("cap_to_source", True))
+    preserve_tracks = bool(body.get("preserve_tracks", True))
+
+    targets: list[tuple[str, int | None]] = []
+    seen: set[str] = set()
+
+    if video_ids and _current_cache_dir():
+        store = _store()
+        try:
+            meta = store.get_meta_by_ids(video_ids)
+            for vid in video_ids:
+                row = meta.get(vid)
+                if not row or not row.get("path"):
+                    continue
+                p = str(Path(row["path"]).resolve())
+                key = os.path.normcase(p)
+                if key not in seen and os.path.isfile(p):
+                    seen.add(key)
+                    targets.append((p, vid))
+        finally:
+            store.close()
+
+    for fp in shrink.collect_video_files(raw_paths, exclude_compressed=True):
+        key = os.path.normcase(fp)
+        if key not in seen:
+            seen.add(key)
+            targets.append((fp, None))
+
+    items: list[dict] = []
+    errors: list[dict] = []
+    for fp, vid in targets:
+        try:
+            info = shrink.probe_video(fp)
+            plan = shrink.compute_target_plan(
+                info, preset_key, cap_to_source=cap_to_source, preserve_tracks=preserve_tracks
+            )
+            info["video_id"] = vid
+            info["plan"] = plan
+            items.append(info)
+        except Exception as exc:
+            errors.append({"path": fp, "name": Path(fp).name, "error": str(exc)})
+    return jsonify({"ok": True, "items": items, "errors": errors})
+
+
+@app.post("/api/shrink/submit")
+def shrink_submit():
+    body = request.get_json(force=True, silent=True) or {}
+    items = list(body.get("items") or [])
+    if not items:
+        return jsonify({"ok": False, "error": "待压缩列表为空，请先添加视频"}), 400
+    valid_items = []
+    for it in items:
+        p = str(it.get("path") or "").strip()
+        if p and os.path.isfile(p):
+            valid_items.append({
+                "path": p,
+                "video_id": it.get("video_id"),
+                "size_bytes": int(it.get("size_bytes") or os.path.getsize(p)),
+            })
+    if not valid_items:
+        return jsonify({"ok": False, "error": "列表中没有有效的本地视频文件"}), 400
+
+    payload = {
+        "items": valid_items,
+        "preset": str(body.get("preset") or "medium"),
+        "encoder": str(body.get("encoder") or "auto"),
+        "container": "mkv" if str(body.get("container") or "mp4").lower() == "mkv" else "mp4",
+        "out_dir": str(body.get("out_dir") or "").strip(),
+        "preserve_tracks": bool(body.get("preserve_tracks", True)),
+        "faststart": bool(body.get("faststart", True)),
+        "embed_cover": bool(body.get("embed_cover", True)),
+        "cap_to_source": bool(body.get("cap_to_source", True)),
+        "skip_if_small": bool(body.get("skip_if_small", False)),
+        "replace_source": bool(body.get("replace_source", False)),
+    }
+    tid = _task_mgr.submit("shrink", payload)
+    return jsonify({"ok": True, "task_id": tid, "count": len(valid_items)})
+
+
+@app.get("/api/shrink/status")
+def shrink_status():
+    with _shrink_live_lock:
+        snap = dict(_shrink_live)
+        snap["items"] = {k: dict(v) for k, v in _shrink_live["items"].items()}
+    return jsonify({"ok": True, **snap})
+
+
+@app.get("/api/shrink/library_sizes")
+def shrink_library_sizes():
+    """实时读取媒体库全部视频的当前磁盘体积并顺带修正数据库中过期的 file_size（约几十毫秒）。"""
+    if not _current_cache_dir():
+        return jsonify({"ok": True, "sizes": {}, "updated": 0})
+    store = _store()
+    try:
+        rows = store.conn.execute("SELECT id, path, file_size FROM videos").fetchall()
+        sizes: dict[str, int] = {}
+        updates: list[tuple[int, int]] = []
+        for r in rows:
+            vid = int(r["id"])
+            p = r["path"] or ""
+            old_sz = int(r["file_size"] or 0)
+            try:
+                disk_sz = os.path.getsize(p) if p else 0
+            except OSError:
+                disk_sz = 0
+            sizes[str(vid)] = disk_sz
+            if disk_sz > 0 and disk_sz != old_sz:
+                updates.append((disk_sz, vid))
+        if updates:
+            store.conn.executemany("UPDATE videos SET file_size = ? WHERE id = ?", updates)
+            store.conn.commit()
+        return jsonify({"ok": True, "sizes": sizes, "updated": len(updates)})
+    finally:
+        store.close()
+
+
+@app.post("/api/shrink/open_file")
+def shrink_open_file():
+    """用系统默认播放器预览视频或在资源管理器中定位，便于替换前人工对比画质。"""
+    body = request.get_json(force=True, silent=True) or {}
+    raw_path = str(body.get("path") or "").strip()
+    mode = str(body.get("mode") or "play").strip().lower()
+    if not raw_path or not os.path.isfile(raw_path):
+        return jsonify({"ok": False, "error": "文件不存在"}), 404
+    p = str(Path(raw_path).resolve())
+    try:
+        if mode == "reveal":
+            import subprocess
+            subprocess.Popen(["explorer", "/select,", p])
+        else:
+            os.startfile(p)
+        return jsonify({"ok": True})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"打开失败：{exc}"}), 500
+
+
+@app.post("/api/shrink/replace")
+def shrink_replace():
+    """两段式安全替换：对已压缩文件执行 5 项自动验片 → 老文件进 Windows 回收站 → 新文件接管原名并同步媒体库。"""
+    body = request.get_json(force=True, silent=True) or {}
+    raw_items = list(body.get("items") or [])
+    if not raw_items:
+        return jsonify({"ok": False, "error": "没有待替换的文件"}), 400
+    preserve_tracks = bool(body.get("preserve_tracks", True))
+
+    results: list[dict] = []
+    replaced_cnt = 0
+    failed_cnt = 0
+    saved_total = 0
+
+    for it in raw_items:
+        src_p = str(it.get("src_path") or "").strip()
+        out_p = str(it.get("out_path") or "").strip()
+        vid = it.get("video_id")
+        try:
+            res = shrink.replace_original_with_compressed(
+                src_p, out_p, preserve_tracks=preserve_tracks, require_smaller=True
+            )
+            final_p = str(res["final_path"])
+            out_bytes = int(res["out_bytes"])
+            saved_bytes = int(res["saved_bytes"])
+
+            # 若该视频在媒体库中，同步更新路径/文件名/大小/指纹，保留分组、分类与脚本关联
+            if _current_cache_dir():
+                try:
+                    fp_info = pipeline.file_fingerprint(final_p)
+                    fsz = fp_info[0] if fp_info else out_bytes
+                    fhash = fp_info[1] if fp_info else ""
+                    store = _store()
+                    try:
+                        target_vid = int(vid) if vid is not None else None
+                        if target_vid is None:
+                            row = store.get_by_path(str(res["src_path"]))
+                            if row:
+                                target_vid = int(row["id"])
+                        # 若用户曾不小心把 .compressed 文件也扫进媒体库，删掉那条重复记录避免冲突
+                        dup_row = store.get_by_path(str(res["compressed_path"]))
+                        if dup_row and (target_vid is None or int(dup_row["id"]) != target_vid):
+                            store.delete_videos([int(dup_row["id"])])
+                        if target_vid is not None:
+                            store.conn.execute(
+                                "UPDATE videos SET path = ?, name = ?, file_size = ?, file_hash = ?, updated_at = ? WHERE id = ?",
+                                (final_p, Path(final_p).name, int(fsz), fhash, _now(), target_vid),
+                            )
+                            store.conn.commit()
+                            _invalidate_video_cache([target_vid])
+                    finally:
+                        store.close()
+                except Exception:
+                    pass
+
+            _shrink_live_update(
+                src_p,
+                replaced=True,
+                out_path=final_p,
+                out_bytes=out_bytes,
+                warning="已通过 5 项校验并替换原文件（旧文件在回收站）",
+            )
+            replaced_cnt += 1
+            saved_total += saved_bytes
+            results.append({"ok": True, "src_path": src_p, "final_path": final_p, "saved_bytes": saved_bytes})
+        except Exception as exc:
+            failed_cnt += 1
+            err_msg = str(exc)
+            _shrink_live_update(src_p, warning=f"替换未执行：{err_msg}")
+            results.append({"ok": False, "src_path": src_p, "error": err_msg})
+
+    return jsonify({
+        "ok": failed_cnt == 0 or replaced_cnt > 0,
+        "replaced_count": replaced_cnt,
+        "failed_count": failed_cnt,
+        "saved_bytes": saved_total,
+        "results": results,
+    })
 
 
 # ---------- 通用 ----------
@@ -4087,6 +4578,49 @@ INDEX_HTML = r"""<!doctype html>
   .fm-vf-checks { display:flex; flex-wrap:wrap; gap:6px; }
   .fm-vf-chip { display:inline-flex; align-items:center; gap:4px; padding:3px 8px; border-radius:999px; font-size:11px; background:#0c0f15; border:1px solid var(--line); color:var(--dim); cursor:pointer; user-select:none; }
   .fm-vf-chip.on { background:rgba(91,140,255,.2); border-color:var(--accent); color:#dbeafe; }
+
+  /* ---- 视频压缩（集成修复版 VideoShrink） ---- */
+  .shrink-head { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:12px; }
+  .shrink-chip { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; background:rgba(75,208,138,.14); color:var(--ok); border:1px solid rgba(75,208,138,.38); }
+  .shrink-chip.warn { background:rgba(240,180,41,.14); color:var(--warn); border-color:rgba(240,180,41,.4); }
+  .shrink-layout { display:grid; grid-template-columns:minmax(0, 1.55fr) minmax(320px, 0.95fr); gap:14px; align-items:start; }
+  @media (max-width: 1080px) { .shrink-layout { grid-template-columns:1fr; } }
+  .shrink-table-wrap { max-height:calc(100vh - 280px); min-height:280px; overflow:auto; border:1px solid var(--line); border-radius:10px; background:#0d1118; }
+  .shrink-table { width:100%; border-collapse:collapse; font-size:12px; }
+  .shrink-table th { position:sticky; top:0; background:#141a24; color:var(--dim); font-weight:600; text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); white-space:nowrap; z-index:2; }
+  .shrink-table td { padding:8px 10px; border-bottom:1px solid rgba(255,255,255,.04); vertical-align:middle; }
+  .shrink-table tr:hover td { background:rgba(255,255,255,.025); }
+  .shrink-fname { font-weight:500; color:var(--text); max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .shrink-fsub { font-size:11px; color:var(--dim); margin-top:2px; }
+  .shrink-tag { display:inline-block; font-size:10px; padding:1px 5px; border-radius:4px; background:rgba(91,140,255,.16); color:#9bc0ff; margin-left:4px; }
+  .shrink-tag.hdr { background:rgba(240,180,41,.18); color:var(--warn); }
+  .shrink-tag.small-warn { background:rgba(240,180,41,.14); color:var(--warn); }
+  .shrink-tag.ok { background:rgba(75,208,138,.16); color:var(--ok); }
+  .shrink-tag.bad { background:rgba(239,68,68,.16); color:var(--bad); }
+  .shrink-row-acts { display:flex; align-items:center; gap:5px; flex-wrap:wrap; margin-top:5px; }
+  .shrink-row-acts button { font-size:11px; padding:2px 7px; }
+  .shrink-row-acts .sra-rep { background:rgba(75,208,138,.18); color:var(--ok); border:1px solid rgba(75,208,138,.45); font-weight:600; }
+  .shrink-row-acts .sra-rep:hover { background:rgba(75,208,138,.3); }
+  .shrink-safe-card { padding:10px 12px; border-radius:9px; background:rgba(75,208,138,.07); border:1px solid rgba(75,208,138,.32); font-size:12px; line-height:1.55; color:#cdeee0; }
+  .shrink-safe-card b { color:var(--ok); }
+  .shrink-pbar { width:110px; height:6px; border-radius:999px; background:#1c2330; overflow:hidden; margin-top:4px; }
+  .shrink-pbar > i { display:block; height:100%; width:0%; background:linear-gradient(90deg, var(--accent), var(--ok)); transition:width .2s; }
+  .shrink-opt-group { display:flex; flex-direction:column; gap:10px; }
+  .shrink-field { display:flex; flex-direction:column; gap:4px; }
+  .shrink-field label { font-size:12px; color:var(--dim); }
+  .shrink-field select, .shrink-field input[type="text"] { background:#0c0f15; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:7px 9px; font-size:13px; }
+  .shrink-checks { display:flex; flex-direction:column; gap:7px; padding:10px 12px; border-radius:9px; background:#0d1118; border:1px solid var(--line); }
+  .shrink-checks label { display:flex; align-items:center; gap:8px; font-size:12px; color:var(--text); cursor:pointer; }
+  .shrink-checks label.danger { color:#fca5a5; }
+  .shrink-summary { display:grid; grid-template-columns:repeat(3, 1fr); gap:8px; padding:10px 12px; border-radius:10px; background:linear-gradient(180deg, rgba(91,140,255,.08), rgba(16,20,28,.9)); border:1px solid rgba(91,140,255,.32); }
+  .shrink-stat-k { font-size:11px; color:var(--dim); }
+  .shrink-stat-v { font-size:15px; font-weight:700; color:var(--text); margin-top:2px; font-variant-numeric:tabular-nums; }
+  .shrink-stat-v.ok { color:var(--ok); }
+  .shrink-lib-list { overflow:auto; flex:1; border:1px solid var(--line); border-radius:8px; background:#0c0f15; }
+  .shrink-lib-row { display:flex; align-items:center; gap:10px; padding:7px 10px; border-bottom:1px solid rgba(255,255,255,.04); cursor:pointer; font-size:12px; }
+  .shrink-lib-row:hover { background:rgba(91,140,255,.08); }
+  .shrink-lib-row .slr-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .shrink-lib-row .slr-meta { color:var(--dim); font-size:11px; white-space:nowrap; font-variant-numeric:tabular-nums; }
 </style>
 </head>
 <body>
@@ -4139,6 +4673,7 @@ INDEX_HTML = r"""<!doctype html>
       <button class="nav" data-view="tasks"><span class="n">📋</span>任务<span class="nav-badge hidden" id="tasks-nav-badge"></span></button>
       <button class="nav" data-view="funscript"><span class="n">✎</span>脚本编辑器</button>
       <button class="nav" data-view="pelvis"><span class="n">🦴</span>骨盆随动</button>
+      <button class="nav" data-view="shrink"><span class="n">🗜</span>视频压缩</button>
       <button class="nav" data-view="osr"><span class="n">🔌</span>OSR 设备<span class="osr-dot" id="osr-nav-dot"></span></button>
     </nav>
     <div class="foot">
@@ -4310,6 +4845,7 @@ INDEX_HTML = r"""<!doctype html>
           <button id="btn-preview" class="ghost small">预览</button>
           <button id="btn-scan-fs" class="ghost small">扫描脚本</button>
           <button id="btn-faststart" class="ghost small">优化原片</button>
+          <button id="btn-shrink-selected" class="ghost small" title="将勾选视频发送到「视频压缩」页面进行 GPU 自适应码率压缩">🗜 压缩</button>
           <button id="btn-dance-group" class="ghost small">提交动作分组</button>
           <button id="btn-batch-scriptgen" class="ghost small" title="对勾选的视频批量自动生成 6 轴 Funscript（自动备份原脚本）">✨ 批量生成脚本</button>
           <button id="btn-reextract" class="ghost small">重新提取</button>
@@ -4902,6 +5438,171 @@ INDEX_HTML = r"""<!doctype html>
         </div>
       </div>
     </div>
+
+    <!-- 视频压缩（GPU 自适应码率压缩，集成修复版 VideoShrink） -->
+    <div class="view" id="view-shrink">
+      <div class="shrink-head">
+        <div>
+          <h2 style="margin:0">视频压缩</h2>
+          <p class="sub" style="margin:4px 0 0">按像素率（bpp）自适应计算目标码率，优先使用 NVENC AV1 / HEVC GPU 硬件编码；支持 HDR 元数据透传、防膨胀码率上限与 MP4 封面缩略图。</p>
+        </div>
+        <div class="row" style="gap:8px">
+          <span class="shrink-chip warn" id="shrink-hw-chip">硬件检测中…</span>
+          <button type="button" class="ghost small" id="shrink-btn-reprobe" title="重新检测 GPU 与编码器">↻ 重测硬件</button>
+        </div>
+      </div>
+
+      <div class="shrink-layout">
+        <!-- 左：待压缩视频列表 -->
+        <div class="panel" style="display:flex;flex-direction:column;gap:10px">
+          <div class="row" style="gap:6px;flex-wrap:wrap">
+            <button type="button" id="shrink-add-lib" class="small">＋ 从媒体库挑选</button>
+            <button type="button" id="shrink-add-files" class="ghost small">＋ 添加外部文件</button>
+            <button type="button" id="shrink-add-folder" class="ghost small">＋ 添加文件夹</button>
+            <span style="flex:1"></span>
+            <button type="button" id="shrink-replace-all" class="small" style="display:none;background:var(--ok);color:#0b1410;border:none;font-weight:600" title="对全部已压好的视频执行 5 项自动验片，通过后将旧大文件安全移入 Windows 回收站并用新文件接管原名">🔄 全部替换原文件</button>
+            <button type="button" id="shrink-rm-sel" class="ghost small">移除选中</button>
+            <button type="button" id="shrink-clear" class="ghost small">清空列表</button>
+          </div>
+          <div class="shrink-table-wrap">
+            <table class="shrink-table">
+              <thead>
+                <tr>
+                  <th style="width:28px"><input type="checkbox" id="shrink-check-all"></th>
+                  <th>视频文件</th>
+                  <th>规格</th>
+                  <th>源体积 / 码率</th>
+                  <th>目标码率 / 预估</th>
+                  <th>状态 / 进度</th>
+                </tr>
+              </thead>
+              <tbody id="shrink-tbody">
+                <tr><td colspan="6" class="muted" style="text-align:center;padding:42px 12px">暂无待压缩视频。点击上方「从媒体库挑选」或「添加外部文件」，也可在「原文件」勾选后点「🗜 压缩」。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="row" style="justify-content:space-between;font-size:12px">
+            <span class="muted" id="shrink-list-stat">共 0 个视频</span>
+            <span class="muted" id="shrink-probe-tip"></span>
+          </div>
+        </div>
+
+        <!-- 右：压缩参数与控制 -->
+        <div class="panel shrink-opt-group">
+          <div class="shrink-summary">
+            <div>
+              <div class="shrink-stat-k">源总体积</div>
+              <div class="shrink-stat-v" id="shrink-sum-src">0 MB</div>
+            </div>
+            <div>
+              <div class="shrink-stat-k">预估 / 实际输出</div>
+              <div class="shrink-stat-v" id="shrink-sum-out">0 MB</div>
+            </div>
+            <div>
+              <div class="shrink-stat-k">预计可节省</div>
+              <div class="shrink-stat-v ok" id="shrink-sum-save">0 MB</div>
+            </div>
+          </div>
+
+          <div class="shrink-field">
+            <label for="shrink-preset">画质档位（bpp 跨分辨率一致）</label>
+            <select id="shrink-preset">
+              <option value="tiny">极小 — 0.016 bpp（VMAF ~94，4K60 约 6 Mbps）</option>
+              <option value="small">小 — 0.024 bpp（VMAF ~95，4K60 约 9 Mbps）</option>
+              <option value="medium" selected>中 · 推荐 — 0.034 bpp（VMAF ~96-97，肉眼近无损）</option>
+              <option value="high">高 — 0.046 bpp（VMAF ~97-98，留足余量）</option>
+              <option value="ultra">极高 — 0.062 bpp（VMAF ~98+，接近母版）</option>
+            </select>
+          </div>
+
+          <div class="row" style="gap:10px">
+            <div class="shrink-field" style="flex:1">
+              <label for="shrink-encoder">编码器</label>
+              <select id="shrink-encoder">
+                <option value="auto">自动选择最佳（优先 NVENC AV1）</option>
+                <option value="av1">NVENC AV1 (GPU)</option>
+                <option value="hevc">NVENC HEVC (GPU)</option>
+                <option value="h264">NVENC H.264 (GPU)</option>
+                <option value="cpu-av1">SVT-AV1 (CPU)</option>
+                <option value="cpu-hevc">x265 (CPU)</option>
+                <option value="cpu-h264">x264 (CPU)</option>
+              </select>
+            </div>
+            <div class="shrink-field" style="width:150px">
+              <label for="shrink-container">输出容器</label>
+              <select id="shrink-container">
+                <option value="mp4" selected>MP4（通用+封面）</option>
+                <option value="mkv">MKV（全字幕兼容）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="shrink-field">
+            <label style="display:flex;align-items:center;justify-content:space-between">
+              <span>输出位置</span>
+              <span style="display:inline-flex;align-items:center;gap:5px;color:var(--text);cursor:pointer"><input type="checkbox" id="shrink-same-dir" checked> 与原文件同目录（原名.compressed）</span>
+            </label>
+            <div class="row" id="shrink-outdir-row" style="gap:6px;display:none">
+              <input type="text" id="shrink-outdir" placeholder="选择自定义输出文件夹…" style="flex:1">
+              <button type="button" class="ghost small" id="shrink-pick-outdir">选择…</button>
+            </div>
+          </div>
+
+          <div class="shrink-checks">
+            <label><input type="checkbox" id="shrink-preserve" checked> 保留音轨 / 字幕 / 章节（MP4 自动转兼容 AAC 音轨）</label>
+            <label><input type="checkbox" id="shrink-faststart" checked> MP4 FastStart 秒开（moov 移至文件头）</label>
+            <label><input type="checkbox" id="shrink-cover" checked> MP4 内嵌缩略图封面（无 AV1 解码扩展也能看预览）</label>
+            <label><input type="checkbox" id="shrink-cap-src" checked> 防膨胀上限（目标码率不超过源视频 85%）</label>
+            <label><input type="checkbox" id="shrink-skip-small"> 自动跳过码率已低于目标档位的视频</label>
+          </div>
+
+          <div class="shrink-safe-card">
+            <b>🛡 两段式安全替换流程</b><br>
+            1. 压缩默认先生成 <code>原名.compressed</code> 副本，原文件一动不动；<br>
+            2. 压完后可点「▶ 预览」对比画质，确认满意再点「🔄 替换原文件」；<br>
+            3. 替换前自动通过 <b>5 项验片</b>（分辨率 / 时长 / 音轨 / 片尾实解 / 体积更小），旧大文件移入 <b>Windows 回收站</b>，新文件自动接管原名并保留媒体库分组与脚本关联。
+          </div>
+
+          <div class="row" style="gap:8px;margin-top:4px">
+            <button type="button" id="shrink-start" style="flex:1;padding:10px 14px;font-weight:600">▶ 开始压缩</button>
+            <button type="button" id="shrink-cancel" class="ghost" disabled>■ 取消</button>
+            <button type="button" id="shrink-open-tasks" class="ghost small" title="查看详细任务日志">📋 日志</button>
+          </div>
+          <div class="bar" style="margin:2px 0"><i id="shrink-overall-bar"></i></div>
+          <div class="muted" id="shrink-status-line" style="font-size:12px">就绪</div>
+        </div>
+      </div>
+
+      <!-- 从媒体库挑选视频弹窗 -->
+      <div class="modal" id="shrink-lib-modal" style="display:none;z-index:250">
+        <div class="modal-box" style="width:min(820px,88vw);height:min(78vh,680px);display:flex;flex-direction:column;gap:10px">
+          <div class="modal-head">
+            <b>从媒体库挑选待压缩视频</b>
+            <button type="button" class="ghost small" id="shrink-lib-close">✕ 关闭</button>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <input type="text" id="shrink-lib-search" placeholder="搜索文件名或音乐组…" style="flex:1;min-width:180px">
+            <select id="shrink-lib-sort" style="background:#1c222d;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 8px;font-size:12px">
+              <option value="size_desc" selected>按体积（大 → 小，优先压大文件）</option>
+              <option value="res_desc">按分辨率（4K 优先）</option>
+              <option value="dur_desc">按时长（长 → 短）</option>
+              <option value="name_asc">按文件名</option>
+            </select>
+            <label class="muted" style="font-size:12px;cursor:pointer"><input type="checkbox" id="shrink-lib-4k"> 仅看 ≥ 2K/4K</label>
+            <button type="button" class="ghost small" id="shrink-lib-top20">勾选前 20 个</button>
+            <button type="button" class="ghost small" id="shrink-lib-clear">清空勾选</button>
+          </div>
+          <div class="shrink-lib-list" id="shrink-lib-list"></div>
+          <div class="row" style="justify-content:space-between">
+            <span class="muted" id="shrink-lib-sel-info" style="font-size:12px">已选 0 个</span>
+            <div class="row" style="gap:8px">
+              <button type="button" class="ghost small" id="shrink-lib-cancel">取消</button>
+              <button type="button" class="small" id="shrink-lib-confirm">＋ 加入压缩列表</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
   </main>
 
   <!-- 右下角任务加载指示器（点击直达任务中心） -->
@@ -5423,6 +6124,7 @@ async function switchView(name, opts) {
       if (!st.videos.length || st.dirty.library) await refreshLibrary();
       await pelvisEnterView();
     }
+    if (name==="shrink") await shrinkEnterView();
     if (name==="funscript" && !(opts && opts.skipLoad)) {
       const f = document.getElementById("funscript-tool-frame");
       if (f && (!f.getAttribute("src") || f.getAttribute("src") === "about:blank")) {
@@ -11246,6 +11948,525 @@ async function fmDoDelete(ids, mode) {
   });
   $("#fm-batch-rmlib")?.addEventListener("click", () => fmDoDelete([...FM.selectedIds], "library_only"));
   $("#fm-batch-recycle")?.addEventListener("click", () => fmDoDelete([...FM.selectedIds], "recycle"));
+})();
+
+// ---- 视频压缩（GPU 自适应码率压缩，集成修复版 VideoShrink） ----
+const SHRINK = {
+  caps: null,
+  items: [],        // probed video objects
+  selected: new Set(),
+  live: null,
+  pollTimer: null,
+  libPicked: new Set(),
+  presetsMap: {
+    tiny:   { bpp: 0.016, label: "极小" },
+    small:  { bpp: 0.024, label: "小" },
+    medium: { bpp: 0.034, label: "中" },
+    high:   { bpp: 0.046, label: "高" },
+    ultra:  { bpp: 0.062, label: "极高" },
+  },
+};
+
+function _shFmtBytes(b) {
+  const n = Number(b) || 0;
+  if (n >= 1073741824) return (n / 1073741824).toFixed(2) + " GB";
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
+  if (n >= 1024) return (n / 1024).toFixed(0) + " KB";
+  return n + " B";
+}
+
+function _shComputePlan(it) {
+  const pk = $("#shrink-preset")?.value || "medium";
+  const bpp = (SHRINK.presetsMap[pk] || SHRINK.presetsMap.medium).bpp;
+  const capSrc = !!$("#shrink-cap-src")?.checked;
+  const preserve = !!$("#shrink-preserve")?.checked;
+  const w = Math.max(1, Number(it.width) || 0);
+  const h = Math.max(1, Number(it.height) || 0);
+  const fps = Number(it.fps) || 30;
+  const dur = Number(it.duration) || 0;
+  const srcV = Number(it.src_video_kbps) || 0;
+  const aKbps = preserve ? (Number(it.audio_bitrate_kbps) || 0) : 0;
+  const bppKbps = Math.max(400, Math.round(w * h * fps * bpp / 1000));
+  const alreadySmall = srcV > 0 && srcV <= Math.round(bppKbps * 1.05);
+  const targetKbps = (capSrc && srcV > 0) ? Math.min(bppKbps, Math.max(400, Math.round(srcV * 0.85))) : bppKbps;
+  const estBytes = dur > 0 ? Math.round(((targetKbps + aKbps) * 1000 / 8) * dur * 1.02) : (Number(it.size_bytes) || 0);
+  const ratio = it.size_bytes > 0 ? (estBytes / it.size_bytes) : 1;
+  return { bppKbps, targetKbps, estBytes, ratio, alreadySmall, capped: targetKbps < bppKbps };
+}
+
+async function shrinkLoadCaps(force) {
+  const chip = $("#shrink-hw-chip");
+  if (chip) { chip.textContent = "正在探测硬件编码器…"; chip.className = "shrink-chip warn"; }
+  try {
+    const r = await api("/api/shrink/caps" + (force ? "?force=1" : ""));
+    if (!r || !r.ok) {
+      if (chip) { chip.textContent = "探测失败：" + ((r && r.error) || "未知错误"); chip.className = "shrink-chip warn"; }
+      return;
+    }
+    SHRINK.caps = r;
+    const gpuPart = r.gpu_name ? `${r.gpu_name} · ` : "";
+    if (chip) {
+      chip.textContent = `${gpuPart}${r.best_label || "未检测到编码器"}`;
+      chip.className = "shrink-chip" + (r.best_encoder ? "" : " warn");
+      chip.title = `ffmpeg: ${r.ffmpeg || ""}`;
+    }
+    const sel = $("#shrink-encoder");
+    if (sel && Array.isArray(r.encoders)) {
+      const availMap = new Map(r.encoders.map(e => [e.id, e]));
+      [...sel.options].forEach(opt => {
+        if (opt.value === "auto") {
+          opt.textContent = `自动选择最佳（当前：${r.best_label || "无"}）`;
+          return;
+        }
+        const info = availMap.get(opt.value);
+        if (info) {
+          opt.disabled = !info.available;
+          opt.textContent = info.label + (info.available ? "" : " [不可用]");
+        }
+      });
+    }
+  } catch (err) {
+    if (chip) { chip.textContent = "硬件探测异常"; chip.className = "shrink-chip warn"; }
+  }
+}
+
+function shrinkRenderTable() {
+  const tb = $("#shrink-tbody");
+  if (!tb) return;
+  const liveItems = (SHRINK.live && SHRINK.live.items) || {};
+  const skipSmall = !!$("#shrink-skip-small")?.checked;
+
+  let sumSrc = 0, sumEst = 0, sumActual = 0, hasActual = false;
+  if (!SHRINK.items.length) {
+    tb.innerHTML = '<tr><td colspan="6" class="muted" style="text-align:center;padding:42px 12px">暂无待压缩视频。点击上方「从媒体库挑选」或「添加外部文件」，也可在「原文件」勾选后点「🗜 压缩」。</td></tr>';
+  } else {
+    tb.innerHTML = SHRINK.items.map(it => {
+      const plan = _shComputePlan(it);
+      const lv = liveItems[it.path];
+      sumSrc += Number(it.size_bytes) || 0;
+      if (lv && lv.state === "done" && lv.out_bytes > 0) {
+        sumActual += lv.out_bytes;
+        sumEst += lv.out_bytes;
+        hasActual = true;
+      } else if (lv && lv.state === "skipped") {
+        sumActual += Number(it.size_bytes) || 0;
+        sumEst += Number(it.size_bytes) || 0;
+      } else {
+        sumEst += (skipSmall && plan.alreadySmall) ? (Number(it.size_bytes) || 0) : plan.estBytes;
+      }
+
+      const checked = SHRINK.selected.has(it.path) ? "checked" : "";
+      const hdrTag = it.is_hdr ? '<span class="shrink-tag hdr">HDR</span>' : "";
+      const smallTag = plan.alreadySmall ? '<span class="shrink-tag small-warn" title="源视频码率已低于目标档位">码率已低</span>' : "";
+      const spec = `${it.width}×${it.height} · ${Math.round(it.fps || 30)}fps · ${(it.video_codec || "?").toUpperCase()}`;
+      const durTxt = it.duration ? `${Math.floor(it.duration / 60)}:${String(Math.floor(it.duration % 60)).padStart(2, "0")}` : "-";
+      const srcMbps = it.src_video_kbps ? `${(it.src_video_kbps / 1000).toFixed(1)} Mbps` : "-";
+      const tgtMbps = `${(plan.targetKbps / 1000).toFixed(1)} Mbps`;
+      const pctEst = Math.round(plan.ratio * 100);
+
+      let stHtml = '<span class="muted">待开始</span>';
+      if (lv) {
+        if (lv.state === "running") {
+          const sp = lv.speed > 0 ? ` · ${lv.speed.toFixed(1)}x` : "";
+          stHtml = `<span style="color:var(--accent)">压缩中 ${lv.percent || 0}%${sp}</span><div class="shrink-pbar"><i style="width:${lv.percent || 0}%"></i></div>`;
+        } else if (lv.state === "done") {
+          const rPct = it.size_bytes > 0 ? Math.round(lv.out_bytes * 100 / it.size_bytes) : 0;
+          if (lv.replaced) {
+            stHtml = `<span class="shrink-tag ok">已安全替换</span> ${_shFmtBytes(lv.out_bytes)} (${rPct}%) · ${lv.seconds || 0}s`
+              + `<div class="shrink-fsub">旧文件已入回收站 · 媒体库已同步</div>`;
+          } else {
+            const warnLine = lv.warning ? `<div class="shrink-fsub" style="color:var(--warn)" title="${esc(lv.warning)}">${esc(lv.warning)}</div>` : "";
+            stHtml = `<span class="shrink-tag ok">已完成</span> ${_shFmtBytes(lv.out_bytes)} (${rPct}%) · ${lv.seconds || 0}s`
+              + `<div class="shrink-row-acts">`
+              + `<button type="button" class="ghost sra-play" data-path="${esc(lv.out_path || "")}" title="打开压缩后的视频检查画质">▶ 预览新片</button>`
+              + `<button type="button" class="ghost sra-play-src" data-path="${esc(it.path)}" title="打开原视频对比画质">原片</button>`
+              + `<button type="button" class="ghost sra-reveal" data-path="${esc(lv.out_path || "")}" title="在资源管理器中定位压缩文件">📂</button>`
+              + `<button type="button" class="sra-rep" data-src="${esc(it.path)}" data-out="${esc(lv.out_path || "")}" title="5 项验片通过后将原文件移入回收站，新文件接管原名并同步媒体库">🔄 替换原文件</button>`
+              + `</div>${warnLine}`;
+          }
+        } else if (lv.state === "skipped") {
+          stHtml = `<span class="shrink-tag small-warn">已跳过</span> <span class="muted">${esc(lv.warning || "源已足够小")}</span>`;
+        } else if (lv.state === "failed") {
+          stHtml = `<span class="shrink-tag bad" title="${esc(lv.error || "")}">失败</span> <span class="muted" title="${esc(lv.error || "")}">${esc((lv.error || "").split("\n")[0].slice(0, 32))}</span>`;
+        } else if (lv.state === "canceled") {
+          stHtml = `<span class="muted">已取消</span>`;
+        } else if (lv.state === "queued") {
+          stHtml = `<span class="muted">排队中</span>`;
+        }
+      } else if (skipSmall && plan.alreadySmall) {
+        stHtml = '<span class="muted">将跳过</span>';
+      }
+
+      return `<tr data-spath="${esc(it.path)}">
+        <td><input type="checkbox" class="shrink-ck" ${checked}></td>
+        <td>
+          <div class="shrink-fname" title="${esc(it.path)}">${esc(it.name)}${hdrTag}${smallTag}</div>
+          <div class="shrink-fsub">${durTxt}${it.audio_codec ? " · 音频 " + esc(it.audio_codec.toUpperCase()) : " · 无音轨"}</div>
+        </td>
+        <td style="white-space:nowrap">${esc(spec)}</td>
+        <td style="white-space:nowrap">${_shFmtBytes(it.size_bytes)}<div class="shrink-fsub">${srcMbps}</div></td>
+        <td style="white-space:nowrap">${tgtMbps}${plan.capped ? ' <span class="shrink-tag" title="已自动限制不超过源码率 85%">防膨胀</span>' : ""}<div class="shrink-fsub">约 ${_shFmtBytes(plan.estBytes)} (${pctEst}%)</div></td>
+        <td>${stHtml}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  const saved = Math.max(0, sumSrc - sumEst);
+  const savePct = sumSrc > 0 ? Math.round(saved * 100 / sumSrc) : 0;
+  $("#shrink-sum-src").textContent = _shFmtBytes(sumSrc);
+  $("#shrink-sum-out").textContent = (hasActual ? "" : "≈ ") + _shFmtBytes(sumEst);
+  $("#shrink-sum-save").textContent = `${_shFmtBytes(saved)} (${savePct}%)`;
+  $("#shrink-list-stat").textContent = `共 ${SHRINK.items.length} 个视频` + (SHRINK.selected.size ? ` · 已勾选 ${SHRINK.selected.size} 个` : "");
+  const ckAll = $("#shrink-check-all");
+  if (ckAll) ckAll.checked = SHRINK.items.length > 0 && SHRINK.selected.size === SHRINK.items.length;
+  // 控制顶部「🔄 全部替换原文件」按钮显隐
+  const readyReplace = SHRINK.items.filter(it => {
+    const lv = liveItems[it.path];
+    return lv && lv.state === "done" && !lv.replaced && lv.out_path;
+  });
+  const repAllBtn = $("#shrink-replace-all");
+  if (repAllBtn) {
+    if (readyReplace.length > 0 && !(SHRINK.live && SHRINK.live.running)) {
+      repAllBtn.style.display = "";
+      repAllBtn.textContent = `🔄 全部替换原文件 (${readyReplace.length})`;
+    } else {
+      repAllBtn.style.display = "none";
+      repAllBtn.textContent = "🔄 全部替换原文件";
+    }
+  }
+}
+
+async function shrinkAddTargets({ paths = [], videoIds = [] }) {
+  const tip = $("#shrink-probe-tip");
+  if (tip) tip.textContent = "正在探测视频规格与码率…";
+  try {
+    const r = await post("/api/shrink/probe", {
+      paths,
+      video_ids: videoIds,
+      preset: $("#shrink-preset")?.value || "medium",
+      cap_to_source: !!$("#shrink-cap-src")?.checked,
+      preserve_tracks: !!$("#shrink-preserve")?.checked,
+    });
+    if (!r || !r.ok) { alert((r && r.error) || "探测视频失败"); return; }
+    const existing = new Set(SHRINK.items.map(x => x.path.toLowerCase()));
+    let added = 0;
+    (r.items || []).forEach(it => {
+      const k = (it.path || "").toLowerCase();
+      if (!existing.has(k)) {
+        existing.add(k);
+        SHRINK.items.push(it);
+        added++;
+      }
+    });
+    shrinkRenderTable();
+    if (tip) {
+      const errCnt = (r.errors || []).length;
+      tip.textContent = `新增 ${added} 个视频` + (errCnt ? `（${errCnt} 个无法解析）` : "");
+    }
+  } finally {
+    setTimeout(() => { const t = $("#shrink-probe-tip"); if (t && t.textContent.startsWith("正在")) t.textContent = ""; }, 4000);
+  }
+}
+
+async function shrinkPollStatus() {
+  try {
+    const r = await api("/api/shrink/status");
+    if (!r || !r.ok) return;
+    SHRINK.live = r;
+    const running = !!r.running;
+    $("#shrink-start").disabled = running;
+    $("#shrink-cancel").disabled = !running;
+    const total = Number(r.total_files) || 0;
+    let avgPct = 0;
+    if (total > 0) {
+      const vals = Object.values(r.items || {});
+      const sumPct = vals.reduce((s, x) => s + (x.state === "done" || x.state === "skipped" ? 100 : (Number(x.percent) || 0)), 0);
+      avgPct = Math.round(sumPct / total);
+    }
+    const bar = $("#shrink-overall-bar");
+    if (bar) bar.style.width = (running ? avgPct : (total > 0 && r.done_files >= total ? 100 : 0)) + "%";
+    const line = $("#shrink-status-line");
+    if (line) {
+      if (running) {
+        line.textContent = `压缩中（${r.encoder_label || ""}）：已完成 ${r.done_files}/${total} · 成功 ${r.ok_count} · 失败 ${r.fail_count}`;
+      } else if (total > 0 && r.done_files > 0) {
+        const ratio = r.total_src_bytes > 0 ? Math.round(r.total_out_bytes * 100 / r.total_src_bytes) : 100;
+        line.textContent = `上次任务完成：成功 ${r.ok_count}、跳过 ${r.skip_count}、失败 ${r.fail_count} · ${_shFmtBytes(r.total_src_bytes)} → ${_shFmtBytes(r.total_out_bytes)} (${ratio}%)`;
+      } else {
+        line.textContent = "就绪";
+      }
+    }
+    shrinkRenderTable();
+    if (running) {
+      if (!SHRINK.pollTimer) SHRINK.pollTimer = setInterval(shrinkPollStatus, 500);
+    } else if (SHRINK.pollTimer) {
+      clearInterval(SHRINK.pollTimer);
+      SHRINK.pollTimer = null;
+      markDataDirty("library", "music");
+    }
+  } catch (_) {}
+}
+
+async function shrinkEnterView() {
+  if (!SHRINK.caps) shrinkLoadCaps(false);
+  shrinkRenderTable();
+  await shrinkPollStatus();
+}
+
+function _shrinkRenderLibModal() {
+  const box = $("#shrink-lib-list");
+  if (!box) return;
+  const q = ($("#shrink-lib-search")?.value || "").trim().toLowerCase();
+  const sortMode = $("#shrink-lib-sort")?.value || "size_desc";
+  const onlyHiRes = !!$("#shrink-lib-4k")?.checked;
+
+  let list = (st.videos || []).filter(v => {
+    if (onlyHiRes && Math.max(Number(v.width) || 0, Number(v.height) || 0) < 2000) return false;
+    if (q) {
+      const nm = (v.name || "").toLowerCase();
+      const mn = (v.music_name || "").toLowerCase();
+      if (!nm.includes(q) && !mn.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (sortMode === "size_desc") list.sort((a, b) => (Number(b.file_size) || 0) - (Number(a.file_size) || 0));
+  else if (sortMode === "res_desc") list.sort((a, b) => ((Number(b.width)||0)*(Number(b.height)||0)) - ((Number(a.width)||0)*(Number(a.height)||0)));
+  else if (sortMode === "dur_desc") list.sort((a, b) => (Number(b.duration) || 0) - (Number(a.duration) || 0));
+  else list.sort((a, b) => (a.name || "").localeCompare(b.name || "", "zh-CN"));
+
+  SHRINK._libFiltered = list;
+  if (!list.length) {
+    box.innerHTML = '<div class="muted" style="text-align:center;padding:30px">没有匹配的媒体库视频</div>';
+  } else {
+    box.innerHTML = list.slice(0, 400).map(v => {
+      const ck = SHRINK.libPicked.has(v.id) ? "checked" : "";
+      const sz = v.file_size ? _shFmtBytes(v.file_size) : "-";
+      const res = (v.width && v.height) ? `${v.width}×${v.height}` : "-";
+      return `<label class="shrink-lib-row" data-vid="${v.id}">
+        <input type="checkbox" class="slr-ck" ${ck}>
+        <span class="slr-name" title="${esc(v.path || v.name)}">${esc(v.name)}</span>
+        <span class="slr-meta">${res} · ${Math.round(v.duration || 0)}s · <b>${sz}</b></span>
+      </label>`;
+    }).join("");
+  }
+  const info = $("#shrink-lib-sel-info");
+  if (info) info.textContent = `已选 ${SHRINK.libPicked.size} 个（当前筛选共 ${list.length} 个）`;
+}
+
+(function initShrinkUI() {
+  $("#shrink-btn-reprobe")?.addEventListener("click", () => shrinkLoadCaps(true));
+  ["#shrink-preset", "#shrink-cap-src", "#shrink-preserve", "#shrink-skip-small"].forEach(sel => {
+    $(sel)?.addEventListener("change", shrinkRenderTable);
+  });
+  $("#shrink-container")?.addEventListener("change", () => {
+    const isMp4 = $("#shrink-container").value === "mp4";
+    $("#shrink-faststart").disabled = !isMp4;
+    $("#shrink-cover").disabled = !isMp4;
+  });
+  $("#shrink-same-dir")?.addEventListener("change", () => {
+    const same = !!$("#shrink-same-dir").checked;
+    $("#shrink-outdir-row").style.display = same ? "none" : "flex";
+  });
+  async function _doShrinkReplace(targets) {
+    if (!targets.length) return;
+    const totalSaved = targets.reduce((s, x) => s + Math.max(0, (x.src_bytes || 0) - (x.out_bytes || 0)), 0);
+    const msg = targets.length === 1
+      ? `确定用压缩后的新视频替换原文件吗？\n\n· 替换前自动执行 5 项验片（分辨率/时长/音轨/片尾实解/体积更小）\n· 原文件将安全移入 Windows 回收站（可随时还原）\n· 预计释放空间：${_shFmtBytes(totalSaved)}`
+      : `确定将全部 ${targets.length} 个已压缩视频依次替换原文件吗？\n\n· 每个文件都会自动执行 5 项验片，任意不通过将跳过并保留原文件\n· 原文件全部安全移入 Windows 回收站（可随时还原）\n· 预计共释放空间：${_shFmtBytes(totalSaved)}`;
+    if (!confirm(msg)) return;
+    const line = $("#shrink-status-line");
+    if (line) line.textContent = `正在执行 5 项验片并安全替换 ${targets.length} 个文件…`;
+    const r = await post("/api/shrink/replace", {
+      items: targets.map(x => ({ src_path: x.src_path, out_path: x.out_path, video_id: x.video_id ?? null })),
+      preserve_tracks: !!$("#shrink-preserve")?.checked,
+    });
+    await shrinkPollStatus();
+    if (!r) { alert("替换请求失败"); return; }
+    if (r.replaced_count > 0) markDataDirty("library", "music");
+    const fails = (r.results || []).filter(x => !x.ok);
+    if (fails.length) {
+      const detail = fails.slice(0, 5).map(f => `· ${f.src_path.split(/[\\/]/).pop()}：${f.error}`).join("\n");
+      alert(`已成功替换 ${r.replaced_count} 个（释放 ${_shFmtBytes(r.saved_bytes)}），另有 ${fails.length} 个未替换：\n\n${detail}`);
+    } else {
+      if (line) line.textContent = `已安全替换 ${r.replaced_count} 个原文件（旧文件已移入回收站，共释放 ${_shFmtBytes(r.saved_bytes)}）`;
+    }
+  }
+  $("#shrink-replace-all")?.addEventListener("click", async () => {
+    const liveItems = (SHRINK.live && SHRINK.live.items) || {};
+    const targets = [];
+    SHRINK.items.forEach(it => {
+      const lv = liveItems[it.path];
+      if (lv && lv.state === "done" && !lv.replaced && lv.out_path) {
+        targets.push({ src_path: it.path, out_path: lv.out_path, video_id: it.video_id ?? null, src_bytes: it.size_bytes, out_bytes: lv.out_bytes });
+      }
+    });
+    await _doShrinkReplace(targets);
+  });
+  $("#shrink-tbody")?.addEventListener("click", async e => {
+    const playBtn = e.target.closest(".sra-play, .sra-play-src");
+    if (playBtn) {
+      const p = playBtn.dataset.path;
+      if (p) {
+        const r = await post("/api/shrink/open_file", { path: p, mode: "play" });
+        if (r && !r.ok) alert(r.error || "打开播放失败");
+      }
+      return;
+    }
+    const revBtn = e.target.closest(".sra-reveal");
+    if (revBtn) {
+      const p = revBtn.dataset.path;
+      if (p) await post("/api/shrink/open_file", { path: p, mode: "reveal" });
+      return;
+    }
+    const repBtn = e.target.closest(".sra-rep");
+    if (repBtn) {
+      if (repBtn.disabled) return;
+      const srcP = repBtn.dataset.src;
+      const outP = repBtn.dataset.out;
+      const it = SHRINK.items.find(x => x.path === srcP);
+      const lv = SHRINK.live && SHRINK.live.items && SHRINK.live.items[srcP];
+      repBtn.disabled = true;
+      try {
+        await _doShrinkReplace([{
+          src_path: srcP,
+          out_path: outP,
+          video_id: it ? (it.video_id ?? null) : null,
+          src_bytes: it ? it.size_bytes : 0,
+          out_bytes: lv ? lv.out_bytes : 0,
+        }]);
+      } finally {
+        repBtn.disabled = false;
+      }
+    }
+  });
+  $("#shrink-pick-outdir")?.addEventListener("click", async () => {
+    const r = await post("/api/pick_folder", {});
+    if (r && r.ok && r.path) $("#shrink-outdir").value = r.path;
+  });
+  $("#shrink-add-files")?.addEventListener("click", async () => {
+    const r = await post("/api/pick_files", {});
+    if (r && r.ok && r.paths && r.paths.length) await shrinkAddTargets({ paths: r.paths });
+  });
+  $("#shrink-add-folder")?.addEventListener("click", async () => {
+    const r = await post("/api/pick_folder", {});
+    if (r && r.ok && r.path) await shrinkAddTargets({ paths: [r.path] });
+  });
+  $("#shrink-add-lib")?.addEventListener("click", async () => {
+    if (!st.videos.length || st.dirty.library) await refreshLibrary();
+    // 实时同步磁盘真实文件大小（防止外部压缩/替换后数据库残留旧体积）
+    try {
+      const sr = await api("/api/shrink/library_sizes");
+      if (sr && sr.ok && sr.sizes) {
+        (st.videos || []).forEach(v => {
+          const realSz = sr.sizes[String(v.id)];
+          if (realSz != null) v.file_size = Number(realSz);
+        });
+      }
+    } catch (_) {}
+    SHRINK.libPicked.clear();
+    $("#shrink-lib-modal").style.display = "flex";
+    _shrinkRenderLibModal();
+  });
+  ["#shrink-lib-close", "#shrink-lib-cancel"].forEach(s => {
+    $(s)?.addEventListener("click", () => { $("#shrink-lib-modal").style.display = "none"; });
+  });
+  $("#shrink-lib-search")?.addEventListener("input", _shrinkRenderLibModal);
+  $("#shrink-lib-sort")?.addEventListener("change", _shrinkRenderLibModal);
+  $("#shrink-lib-4k")?.addEventListener("change", _shrinkRenderLibModal);
+  $("#shrink-lib-list")?.addEventListener("change", e => {
+    const ck = e.target.closest(".slr-ck");
+    if (!ck) return;
+    const row = ck.closest(".shrink-lib-row");
+    const vid = parseInt(row.dataset.vid, 10);
+    if (ck.checked) SHRINK.libPicked.add(vid); else SHRINK.libPicked.delete(vid);
+    const info = $("#shrink-lib-sel-info");
+    if (info) info.textContent = `已选 ${SHRINK.libPicked.size} 个（当前筛选共 ${(SHRINK._libFiltered || []).length} 个）`;
+  });
+  $("#shrink-lib-top20")?.addEventListener("click", () => {
+    (SHRINK._libFiltered || []).slice(0, 20).forEach(v => SHRINK.libPicked.add(v.id));
+    _shrinkRenderLibModal();
+  });
+  $("#shrink-lib-clear")?.addEventListener("click", () => {
+    SHRINK.libPicked.clear();
+    _shrinkRenderLibModal();
+  });
+  $("#shrink-lib-confirm")?.addEventListener("click", async () => {
+    const ids = [...SHRINK.libPicked];
+    $("#shrink-lib-modal").style.display = "none";
+    if (ids.length) await shrinkAddTargets({ videoIds: ids });
+  });
+
+  $("#shrink-check-all")?.addEventListener("change", e => {
+    SHRINK.selected.clear();
+    if (e.target.checked) SHRINK.items.forEach(it => SHRINK.selected.add(it.path));
+    shrinkRenderTable();
+  });
+  $("#shrink-tbody")?.addEventListener("change", e => {
+    const ck = e.target.closest(".shrink-ck");
+    if (!ck) return;
+    const tr = ck.closest("tr[data-spath]");
+    if (!tr) return;
+    const p = tr.dataset.spath;
+    if (ck.checked) SHRINK.selected.add(p); else SHRINK.selected.delete(p);
+    shrinkRenderTable();
+  });
+  $("#shrink-rm-sel")?.addEventListener("click", () => {
+    if (!SHRINK.selected.size) return;
+    SHRINK.items = SHRINK.items.filter(it => !SHRINK.selected.has(it.path));
+    SHRINK.selected.clear();
+    shrinkRenderTable();
+  });
+  $("#shrink-clear")?.addEventListener("click", () => {
+    if (SHRINK.live && SHRINK.live.running) { alert("正在压缩中，请先取消后再清空"); return; }
+    SHRINK.items = [];
+    SHRINK.selected.clear();
+    SHRINK.live = null;
+    shrinkRenderTable();
+    $("#shrink-status-line").textContent = "就绪";
+    $("#shrink-overall-bar").style.width = "0%";
+  });
+
+  $("#shrink-start")?.addEventListener("click", async () => {
+    if (!SHRINK.items.length) { alert("请先添加待压缩的视频"); return; }
+    const sameDir = !!$("#shrink-same-dir")?.checked;
+    const outDir = sameDir ? "" : ($("#shrink-outdir")?.value || "").trim();
+    const r = await post("/api/shrink/submit", {
+      items: SHRINK.items.map(it => ({ path: it.path, video_id: it.video_id ?? null, size_bytes: it.size_bytes })),
+      preset: $("#shrink-preset").value,
+      encoder: $("#shrink-encoder").value,
+      container: $("#shrink-container").value,
+      out_dir: outDir,
+      preserve_tracks: !!$("#shrink-preserve").checked,
+      faststart: !!$("#shrink-faststart").checked,
+      embed_cover: !!$("#shrink-cover").checked,
+      cap_to_source: !!$("#shrink-cap-src").checked,
+      skip_if_small: !!$("#shrink-skip-small").checked,
+      replace_source: false,
+    });
+    if (!r || !r.ok) { alert((r && r.error) || "提交压缩任务失败"); return; }
+    $("#shrink-start").disabled = true;
+    $("#shrink-cancel").disabled = false;
+    $("#shrink-status-line").textContent = `已提交压缩任务 #${r.task_id}…`;
+    poll();
+    await shrinkPollStatus();
+    if (!SHRINK.pollTimer) SHRINK.pollTimer = setInterval(shrinkPollStatus, 500);
+  });
+
+  $("#shrink-cancel")?.addEventListener("click", async () => {
+    const tid = SHRINK.live && SHRINK.live.task_id;
+    await post("/api/tasks/cancel", tid ? { task_id: tid } : {});
+    $("#shrink-status-line").textContent = "正在取消压缩并清理临时文件…";
+  });
+  $("#shrink-open-tasks")?.addEventListener("click", () => switchView("tasks"));
+
+  // 原文件页一键「🗜 压缩」快捷入口
+  $("#btn-shrink-selected")?.addEventListener("click", async () => {
+    const ids = [...st.sel];
+    if (!ids.length) { alert("请先在列表中勾选要压缩的视频"); return; }
+    await switchView("shrink");
+    await shrinkAddTargets({ videoIds: ids });
+  });
 })();
 
 // ---- 启动 ----

@@ -24,6 +24,7 @@ KIND_LABELS: dict[str, str] = {
     "scriptgen": "生成多轴脚本",
     "pelvis": "骨盆随动提取",
     "music_id": "联网识曲",
+    "shrink": "视频压缩",
 }
 
 STAGE_LABELS: dict[str, str] = {
@@ -63,6 +64,11 @@ PHASE_TEMPLATES: dict[str, list[tuple[str, str]]] = {
     "music_id": [
         ("extracting", "联网识曲"),
         ("finalizing", "汇总结果"),
+    ],
+    "shrink": [
+        ("scanning", "探测视频信息"),
+        ("extracting", "GPU/CPU 压缩编码"),
+        ("finalizing", "校验与汇总"),
     ],
 }
 
@@ -114,6 +120,15 @@ def build_task_title(kind: str, payload: dict) -> str:
         if gkeys:
             return f"批量联网识曲（{len(gkeys)} 个音频分组）"
         return "批量联网识曲"
+    if kind == "shrink":
+        items = payload.get("items") or []
+        preset = str(payload.get("preset") or "medium")
+        if len(items) == 1:
+            nm = Path(str(items[0].get("path") or "")).name
+            return f"视频压缩：{nm} ({preset})"
+        if items:
+            return f"批量视频压缩（{len(items)} 个 · {preset}）"
+        return "视频压缩"
     return KIND_LABELS.get(kind, kind)
 
 

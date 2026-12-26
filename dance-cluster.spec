@@ -112,6 +112,7 @@ hiddenimports = [
     "scipy.ndimage",
     "scipy.signal",
     "dancecluster.music_id",
+    "dancecluster.shrink",
     "requests",
     "shazamio",
     "shazamio_core",
