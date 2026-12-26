@@ -1219,6 +1219,7 @@ def library():
                 "duration": round(float(r["duration"] or 0), 1),
                 "width": int(r["width"] or 0),
                 "height": int(r["height"] or 0),
+                "fps": round(float(r.get("fps") or 0), 2),
                 "file_size": int(r.get("file_size") or 0),
                 "status": r["status"],
                 "tempo": round(float(r["tempo"] or 0), 1),
@@ -2842,10 +2843,16 @@ def shrink_replace():
                             row = store.get_by_path(str(res["src_path"]))
                             if row:
                                 target_vid = int(row["id"])
-                        # 若用户曾不小心把 .compressed 文件也扫进媒体库，删掉那条重复记录避免冲突
-                        dup_row = store.get_by_path(str(res["compressed_path"]))
-                        if dup_row and (target_vid is None or int(dup_row["id"]) != target_vid):
-                            store.delete_videos([int(dup_row["id"])])
+                        # 若用户曾不小心把 .compressed 文件或目标扩展名文件（如 .mkv→.mp4 时已有同名 .mp4）扫进媒体库，
+                        # 清理冲突的重复记录，避免 UPDATE path 时触发 UNIQUE 约束导致旧 .mkv 幽灵记录残留
+                        dup_ids: list[int] = []
+                        for check_p in (str(res["compressed_path"]), final_p):
+                            dup_row = store.get_by_path(check_p)
+                            if dup_row and (target_vid is None or int(dup_row["id"]) != target_vid):
+                                dup_ids.append(int(dup_row["id"]))
+                        if dup_ids:
+                            store.delete_videos(dup_ids)
+                            _invalidate_video_cache(dup_ids)
                         if target_vid is not None:
                             store.conn.execute(
                                 "UPDATE videos SET path = ?, name = ?, file_size = ?, file_hash = ?, updated_at = ? WHERE id = ?",
@@ -5583,11 +5590,14 @@ INDEX_HTML = r"""<!doctype html>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <input type="text" id="shrink-lib-search" placeholder="搜索文件名或音乐组…" style="flex:1;min-width:180px">
             <select id="shrink-lib-sort" style="background:#1c222d;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 8px;font-size:12px">
-              <option value="size_desc" selected>按体积（大 → 小，优先压大文件）</option>
+              <option value="save_desc" selected>按预计可省空间（大 → 小，最值得压）</option>
+              <option value="size_desc">按原文件体积（大 → 小）</option>
+              <option value="mbps_desc">按当前码率（Mbps 高 → 低）</option>
               <option value="res_desc">按分辨率（4K 优先）</option>
               <option value="dur_desc">按时长（长 → 短）</option>
               <option value="name_asc">按文件名</option>
             </select>
+            <label class="muted" style="font-size:12px;cursor:pointer" title="根据当前画质档位 bpp 与视频分辨率/帧率/时长计算，自动隐藏码率已达标或已压过的视频"><input type="checkbox" id="shrink-lib-worth" checked> 仅看值得压缩</label>
             <label class="muted" style="font-size:12px;cursor:pointer"><input type="checkbox" id="shrink-lib-4k"> 仅看 ≥ 2K/4K</label>
             <button type="button" class="ghost small" id="shrink-lib-top20">勾选前 20 个</button>
             <button type="button" class="ghost small" id="shrink-lib-clear">清空勾选</button>
@@ -12213,40 +12223,73 @@ async function shrinkEnterView() {
   await shrinkPollStatus();
 }
 
+function _shrinkLibEst(v) {
+  const pk = $("#shrink-preset")?.value || "medium";
+  const bpp = (SHRINK.presetsMap[pk] || SHRINK.presetsMap.medium).bpp;
+  const sz = Number(v.file_size) || 0;
+  const dur = Number(v.duration) || 0;
+  const w = Number(v.width) || 0;
+  const h = Number(v.height) || 0;
+  const fps = (Number(v.fps) > 1 && Number(v.fps) <= 240) ? Number(v.fps) : 60;
+  const mbps = (sz > 0 && dur > 0) ? (sz * 8 / dur / 1e6) : 0;
+  if (w <= 0 || h <= 0 || dur <= 0 || sz <= 0) {
+    return { mbps, saveBytes: 0, alreadySmall: false };
+  }
+  const targetKbps = Math.max(400, Math.round(w * h * fps * bpp / 1000));
+  // 留 192kbps 音轨 + 2% 封装余量
+  const estBytes = Math.round(((targetKbps + 192) * 1000 / 8) * dur * 1.02);
+  const saveBytes = Math.max(0, sz - estBytes);
+  // 实际体积 <= 目标估算的 1.12 倍（或可省空间 < 15 MB 且压缩比 > 88%）即认为已达标/已压缩
+  const alreadySmall = (sz <= estBytes * 1.12) || (saveBytes < 15 * 1048576 && (estBytes / sz) > 0.88);
+  return { mbps, saveBytes, alreadySmall };
+}
+
 function _shrinkRenderLibModal() {
   const box = $("#shrink-lib-list");
   if (!box) return;
   const q = ($("#shrink-lib-search")?.value || "").trim().toLowerCase();
-  const sortMode = $("#shrink-lib-sort")?.value || "size_desc";
+  const sortMode = $("#shrink-lib-sort")?.value || "save_desc";
   const onlyHiRes = !!$("#shrink-lib-4k")?.checked;
+  const onlyWorth = !!$("#shrink-lib-worth")?.checked;
 
-  let list = (st.videos || []).filter(v => {
-    if (onlyHiRes && Math.max(Number(v.width) || 0, Number(v.height) || 0) < 2000) return false;
+  let list = [];
+  (st.videos || []).forEach(v => {
+    // 跳过磁盘上已不存在的文件（file_size===0）
+    if ((Number(v.file_size) || 0) <= 0) return;
+    if (onlyHiRes && Math.max(Number(v.width) || 0, Number(v.height) || 0) < 2000) return;
     if (q) {
       const nm = (v.name || "").toLowerCase();
       const mn = (v.music_name || "").toLowerCase();
-      if (!nm.includes(q) && !mn.includes(q)) return false;
+      if (!nm.includes(q) && !mn.includes(q)) return;
     }
-    return true;
+    const est = _shrinkLibEst(v);
+    if (onlyWorth && est.alreadySmall) return;
+    list.push({ v, est });
   });
 
-  if (sortMode === "size_desc") list.sort((a, b) => (Number(b.file_size) || 0) - (Number(a.file_size) || 0));
-  else if (sortMode === "res_desc") list.sort((a, b) => ((Number(b.width)||0)*(Number(b.height)||0)) - ((Number(a.width)||0)*(Number(a.height)||0)));
-  else if (sortMode === "dur_desc") list.sort((a, b) => (Number(b.duration) || 0) - (Number(a.duration) || 0));
-  else list.sort((a, b) => (a.name || "").localeCompare(b.name || "", "zh-CN"));
+  if (sortMode === "save_desc") list.sort((a, b) => (b.est.saveBytes - a.est.saveBytes) || ((Number(b.v.file_size)||0) - (Number(a.v.file_size)||0)));
+  else if (sortMode === "size_desc") list.sort((a, b) => (Number(b.v.file_size) || 0) - (Number(a.v.file_size) || 0));
+  else if (sortMode === "mbps_desc") list.sort((a, b) => b.est.mbps - a.est.mbps);
+  else if (sortMode === "res_desc") list.sort((a, b) => ((Number(b.v.width)||0)*(Number(b.v.height)||0)) - ((Number(a.v.width)||0)*(Number(a.v.height)||0)));
+  else if (sortMode === "dur_desc") list.sort((a, b) => (Number(b.v.duration) || 0) - (Number(a.v.duration) || 0));
+  else list.sort((a, b) => (a.v.name || "").localeCompare(b.v.name || "", "zh-CN"));
 
-  SHRINK._libFiltered = list;
+  SHRINK._libFiltered = list.map(x => x.v);
   if (!list.length) {
-    box.innerHTML = '<div class="muted" style="text-align:center;padding:30px">没有匹配的媒体库视频</div>';
+    box.innerHTML = '<div class="muted" style="text-align:center;padding:30px">没有匹配的待压缩视频（可取消勾选「仅看值得压缩」查看已达标视频）</div>';
   } else {
-    box.innerHTML = list.slice(0, 400).map(v => {
+    box.innerHTML = list.slice(0, 400).map(({ v, est }) => {
       const ck = SHRINK.libPicked.has(v.id) ? "checked" : "";
       const sz = v.file_size ? _shFmtBytes(v.file_size) : "-";
       const res = (v.width && v.height) ? `${v.width}×${v.height}` : "-";
+      const mbpsTxt = est.mbps > 0 ? `${est.mbps.toFixed(1)}Mbps` : "-";
+      const saveTag = est.alreadySmall
+        ? '<span class="shrink-tag small-warn">已达标</span>'
+        : `<span class="shrink-tag ok" title="按当前画质档位预计可节省空间">省 ${_shFmtBytes(est.saveBytes)}</span>`;
       return `<label class="shrink-lib-row" data-vid="${v.id}">
         <input type="checkbox" class="slr-ck" ${ck}>
         <span class="slr-name" title="${esc(v.path || v.name)}">${esc(v.name)}</span>
-        <span class="slr-meta">${res} · ${Math.round(v.duration || 0)}s · <b>${sz}</b></span>
+        <span class="slr-meta">${res} · ${Math.round(v.duration || 0)}s · ${mbpsTxt} · <b>${sz}</b> ${saveTag}</span>
       </label>`;
     }).join("");
   }
@@ -12354,9 +12397,9 @@ function _shrinkRenderLibModal() {
   });
   $("#shrink-add-lib")?.addEventListener("click", async () => {
     if (!st.videos.length || st.dirty.library) await refreshLibrary();
-    // 实时同步磁盘真实文件大小（防止外部压缩/替换后数据库残留旧体积）
+    // 实时同步磁盘真实文件大小（防 WebView 缓存并防止替换后残留旧体积）
     try {
-      const sr = await api("/api/shrink/library_sizes");
+      const sr = await api("/api/shrink/library_sizes?_t=" + Date.now());
       if (sr && sr.ok && sr.sizes) {
         (st.videos || []).forEach(v => {
           const realSz = sr.sizes[String(v.id)];
@@ -12374,6 +12417,7 @@ function _shrinkRenderLibModal() {
   $("#shrink-lib-search")?.addEventListener("input", _shrinkRenderLibModal);
   $("#shrink-lib-sort")?.addEventListener("change", _shrinkRenderLibModal);
   $("#shrink-lib-4k")?.addEventListener("change", _shrinkRenderLibModal);
+  $("#shrink-lib-worth")?.addEventListener("change", _shrinkRenderLibModal);
   $("#shrink-lib-list")?.addEventListener("change", e => {
     const ck = e.target.closest(".slr-ck");
     if (!ck) return;
