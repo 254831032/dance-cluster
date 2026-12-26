@@ -113,6 +113,7 @@ hiddenimports = [
     "scipy.signal",
     "dancecluster.music_id",
     "dancecluster.shrink",
+    "dancecluster.trim",
     "requests",
     "shazamio",
     "shazamio_core",

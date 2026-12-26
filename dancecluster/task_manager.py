@@ -25,6 +25,7 @@ KIND_LABELS: dict[str, str] = {
     "pelvis": "骨盆随动提取",
     "music_id": "联网识曲",
     "shrink": "视频压缩",
+    "trim": "视频裁剪",
 }
 
 STAGE_LABELS: dict[str, str] = {
@@ -69,6 +70,11 @@ PHASE_TEMPLATES: dict[str, list[tuple[str, str]]] = {
         ("scanning", "探测视频信息"),
         ("extracting", "GPU/CPU 压缩编码"),
         ("finalizing", "校验与汇总"),
+    ],
+    "trim": [
+        ("scanning", "探测关键帧与时长"),
+        ("extracting", "裁剪与输出校验"),
+        ("finalizing", "同步脚本与汇总"),
     ],
 }
 

@@ -114,9 +114,50 @@ def index_video(
     landmarker=None,
     ts_offset_ms: float = 0.0,
     with_pose: bool = True,
+    row_id: int | None = None,
 ) -> Record:
     cdir = _cache_dir(cfg, path)
-    info = ffmpeg.probe(path)
+    # 先校验文件存在性与 probe，单文件缺失/损坏仅标记该条为 error，绝不抛异常拖死整个 worker 批次
+    if not path.is_file():
+        err_msg = f"文件不存在（可能已删除或移动）：{path}"
+        vid = row_id
+        if vid is None:
+            existing = store.get_by_path(str(path))
+            if existing:
+                vid = int(existing["id"])
+        if vid is not None:
+            try:
+                store.set_music_state(vid, 0)
+            except Exception:
+                pass
+            store.set_status(vid, "error", err_msg, feature_version=FEATURE_VERSION)
+        return Record(
+            id=int(vid or 0), path=str(path), name=path.name, duration=0.0,
+            width=0, height=0, fps=0.0, has_audio=False, cache=str(cdir),
+            status="error", error=err_msg,
+        )
+
+    try:
+        info = ffmpeg.probe(path)
+    except Exception as exc:
+        err_msg = f"视频探测失败（{type(exc).__name__}）：{exc}"
+        vid = row_id
+        if vid is None:
+            existing = store.get_by_path(str(path))
+            if existing:
+                vid = int(existing["id"])
+        if vid is not None:
+            try:
+                store.set_music_state(vid, 0)
+            except Exception:
+                pass
+            store.set_status(vid, "error", err_msg, feature_version=FEATURE_VERSION)
+        return Record(
+            id=int(vid or 0), path=str(path), name=path.name, duration=0.0,
+            width=0, height=0, fps=0.0, has_audio=False, cache=str(cdir),
+            status="error", error=err_msg,
+        )
+
     vid = store.upsert_video(
         path=str(path), name=path.name, duration=info["duration"],
         width=info["width"], height=info["height"], fps=info["fps"],
@@ -486,9 +527,9 @@ def _probe_and_register(
 
 def _filter_and_register(all_paths: list[Path], cfg: AppConfig, store: Store, progress=None) -> dict:
     """统一扫描判重与登记：
-    1) 同路径已存在 → 直接跳过（Windows 大小写不敏感）；
-    2) 跨目录文件内容指纹完全一致（且库里原文件仍在磁盘上）→ 直接跳过；
-    3) 其余新视频并行 probe 并登记为 pending（同时写入 file_size/file_hash）。
+    1) 同文件夹同名（同路径，Windows 大小写不敏感）已存在 → 跳过；
+    2) 允许不同路径或不同文件名的同内容视频重复导入，保留各自独立脚本与元数据；
+    3) 其余新视频并行计算指纹 + probe 并登记为 pending。
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -520,55 +561,17 @@ def _filter_and_register(all_paths: list[Path], cfg: AppConfig, store: Store, pr
     if not candidates:
         return stats
 
-    # 仅当存在新路径候选时，才对老库补算缺失的文件指纹（一次性）
-    _backfill_missing_hashes(existing, store, progress=progress)
-    hash_to_paths: dict[str, list[str]] = {}
-    for r in existing:
-        fh = r.get("file_hash")
-        if fh:
-            hash_to_paths.setdefault(fh, []).append(r["path"])
-
     if progress:
-        progress(0, len(candidates), f"校验文件指纹（{len(candidates)} 个新候选）…", "scanning")
+        progress(0, len(candidates), f"读取新视频指纹（{len(candidates)} 个）…", "scanning")
 
     def _fp_item(p: Path):
         return p, file_fingerprint(p)
 
     to_register: list[tuple[Path, int | None, str | None]] = []
-    batch_seen_hashes: dict[str, str] = {}
-    exists_cache: dict[str, bool] = {}
-
-    def _path_exists(path_str: str) -> bool:
-        v = exists_cache.get(path_str)
-        if v is None:
-            v = Path(path_str).exists()
-            exists_cache[path_str] = v
-        return v
-
     n_jobs = min(8, max(1, len(candidates)))
     with ThreadPoolExecutor(max_workers=n_jobs) as ex:
         for p, fp in ex.map(_fp_item, candidates):
             sz, fh = (fp if fp is not None else (None, None))
-            matched_existing: str | None = None
-            if fh:
-                if fh in batch_seen_hashes:
-                    matched_existing = batch_seen_hashes[fh]
-                elif fh in hash_to_paths:
-                    for ep in hash_to_paths[fh]:
-                        if _path_exists(ep):
-                            matched_existing = ep
-                            break
-            if matched_existing is not None:
-                stats["duplicate"] += 1
-                if len(stats["duplicate_items"]) < 30:
-                    stats["duplicate_items"].append({
-                        "name": p.name,
-                        "path": str(p),
-                        "existing": matched_existing,
-                    })
-                continue
-            if fh:
-                batch_seen_hashes[fh] = str(p)
             to_register.append((p, sz, fh))
 
     added_ids = _probe_and_register(to_register, cfg, store, progress, len(to_register))
@@ -581,7 +584,7 @@ def _discover(folders: list, cfg: AppConfig, store: Store, progress=None) -> dic
     """把文件夹里的视频登记为 pending（只登记，不提取）。返回统计。
 
     progress(i, total, name, stage) 可选：大文件夹扫描时上报进度，避免界面卡死无反馈。
-    同路径或跨目录内容完全一致的重复文件会自动跳过。
+    仅跳过同文件夹同名的已存在文件；允许跨目录或不同文件名的同内容视频重复导入。
     """
     if progress:
         progress(0, 0, "正在遍历文件夹…", "scanning")
@@ -684,7 +687,21 @@ def process_pending(cfg: AppConfig, progress=None, only_ids: list | None = None,
                 if stop.is_set():
                     break
                 video = Path(row["path"])
-                rec = index_video(video, cfg, s, landmarker=lm, ts_offset_ms=ts, with_pose=with_pose)
+                row_id = int(row["id"])
+                try:
+                    rec = index_video(video, cfg, s, landmarker=lm, ts_offset_ms=ts, with_pose=with_pose, row_id=row_id)
+                except Exception as exc:
+                    err_msg = f"{type(exc).__name__}: {exc}"
+                    try:
+                        s.set_music_state(row_id, 0)
+                        s.set_status(row_id, "error", err_msg, feature_version=FEATURE_VERSION)
+                    except Exception:
+                        pass
+                    rec = Record(
+                        id=row_id, path=str(video), name=video.name, duration=0.0,
+                        width=0, height=0, fps=0.0, has_audio=False, cache=str(_cache_dir(cfg, video)),
+                        status="error", error=err_msg,
+                    )
                 ts += (rec.duration + 1.0) * 1000.0
                 with lock:
                     records.append(rec)
@@ -697,7 +714,7 @@ def process_pending(cfg: AppConfig, progress=None, only_ids: list | None = None,
                     stop.set()
                     break
         except Exception:
-            pass  # 单个 worker 失败不影响整批；剩余视频保持 pending，下次重试
+            pass
         finally:
             if lm is not None:
                 _close_async(lm)

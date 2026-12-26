@@ -27,7 +27,7 @@ from pathlib import Path
 
 from flask import Flask, Response, jsonify, request, send_file
 
-from . import config, db, ffmpeg, flow, fs_manager, funscript, music_id, osr, pipeline, pose, scriptgen, scripts, shrink, task_manager
+from . import config, db, ffmpeg, flow, fs_manager, funscript, music_id, osr, pipeline, pose, scriptgen, scripts, shrink, task_manager, trim
 from .config import AppConfig
 from .db import Store, _now
 
@@ -1103,6 +1103,244 @@ def _run_shrink_task(ctx: task_manager.TaskContext, payload: dict) -> None:
             _shrink_live["running"] = False
 
 
+_trim_live_lock = threading.Lock()
+_trim_live: dict = {
+    "task_id": None,
+    "running": False,
+    "total_files": 0,
+    "done_files": 0,
+    "ok_count": 0,
+    "fail_count": 0,
+    "items": {},
+}
+
+
+def _trim_live_update(path: str, **fields) -> None:
+    with _trim_live_lock:
+        cur = _trim_live["items"].get(path) or {}
+        cur.update(fields)
+        _trim_live["items"][path] = cur
+
+
+def _sync_trimmed_video_db(video_path: str, video_id: int | None, new_duration: float | None, new_size_bytes: int | None) -> int | None:
+    """视频裁剪或 .bak 还原后，同步更新媒体库时长/大小/指纹，并清理过期缩略图与动图缓存。"""
+    if not _current_cache_dir():
+        return None
+    try:
+        fp_info = pipeline.file_fingerprint(video_path)
+    except Exception:
+        fp_info = None
+    store = _store()
+    target_vid: int | None = None
+    try:
+        row = None
+        if video_id is not None:
+            row = store.get_video(int(video_id))
+        if row is None:
+            row = store.get_by_path(str(video_path))
+        if row is None:
+            return None
+        target_vid = int(row["id"])
+        fsz = int(fp_info[0]) if fp_info else int(new_size_bytes or 0)
+        fhash = fp_info[1] if fp_info else str(row.get("file_hash") or "")
+        dur_val = float(new_duration) if (new_duration is not None and new_duration > 0) else float(row.get("duration") or 0.0)
+        store.conn.execute(
+            "UPDATE videos SET duration = ?, file_size = ?, file_hash = ?, updated_at = ? WHERE id = ?",
+            (round(dur_val, 3), fsz, fhash, _now(), target_vid),
+        )
+        store.conn.commit()
+        # 删除过期的缩略图与动图预览，下次查看自动按裁剪后新片重新生成
+        try:
+            th = _thumb_dir() / f"{target_vid}.jpg"
+            if th.is_file():
+                th.unlink()
+        except OSError:
+            pass
+        try:
+            cdir = _current_cache_dir()
+            if cdir:
+                vdir = pipeline.video_cache_dir(Path(cdir), Path(video_path))
+                pv = vdir / "preview.mp4"
+                if pv.is_file():
+                    pv.unlink()
+        except OSError:
+            pass
+        _invalidate_video_cache([target_vid])
+    finally:
+        store.close()
+    return target_vid
+
+
+def _run_trim_task(ctx: task_manager.TaskContext, payload: dict) -> None:
+    """后台视频裁剪任务（支持批量切片头 N 秒、单视频头尾可视化选点裁剪、关联 Funscript 同步平移）。"""
+    raw_items = list(payload.get("items") or [])
+    if not raw_items:
+        raise RuntimeError("没有待裁剪的视频文件")
+
+    mode = str(payload.get("mode") or "smart").lower()
+    if mode not in trim.TRIM_MODES:
+        mode = "smart"
+    preset_key = str(payload.get("preset") or "balanced").lower()
+    if preset_key not in trim.TRIM_PRESETS:
+        preset_key = "balanced"
+    keep_bak = bool(payload.get("keep_bak", True))
+    sync_scripts = bool(payload.get("sync_scripts", True))
+    output_mode = "overwrite" if str(payload.get("output_mode") or "clip").lower() == "overwrite" else "clip"
+    out_dir = str(payload.get("out_dir") or "").strip() or None
+    global_start = max(0.0, float(payload.get("trim_start") or 0.0))
+    global_end = max(0.0, float(payload.get("trim_end") or 0.0))
+
+    mode_lbl = {"smart": "智能（关键帧流拷贝/精准重编码）", "reencode": "精准帧级重编码", "copy": "强制无损流拷贝"}.get(mode, mode)
+    out_lbl = "导出独立片段（不改动原片）" if output_mode == "clip" else ("覆盖原片" + ("（保留 .bak）" if keep_bak else "（不留 .bak）"))
+    ctx.set_phase("scanning", f"准备裁剪 {len(raw_items)} 个视频…", total=len(raw_items) * 100)
+    ctx.log(
+        f"输出：{out_lbl} · 引擎：{mode_lbl} · 档位：{trim.TRIM_PRESETS[preset_key]['label']} · "
+        f"同步 Funscript：{'是' if sync_scripts else '否'}"
+    )
+
+    init_items: dict[str, dict] = {}
+    for it in raw_items:
+        p = str(it.get("path") or "")
+        if p:
+            init_items[p] = {
+                "path": p,
+                "name": Path(p).name,
+                "video_id": it.get("video_id"),
+                "state": "pending",
+                "percent": 0,
+                "speed": 0.0,
+                "method": "",
+                "encoder_label": "",
+                "src_duration": 0.0,
+                "out_duration": 0.0,
+                "actual_start": 0.0,
+                "out_bytes": 0,
+                "has_bak": trim.bak_path_for(p).is_file(),
+                "scripts_shifted": 0,
+                "seconds": 0.0,
+                "error": "",
+                "warning": "",
+            }
+    with _trim_live_lock:
+        _trim_live.update({
+            "task_id": ctx.task_id,
+            "running": True,
+            "total_files": len(raw_items),
+            "done_files": 0,
+            "ok_count": 0,
+            "fail_count": 0,
+            "items": init_items,
+        })
+
+    total = len(raw_items)
+    ok_cnt = 0
+    fail_cnt = 0
+    detail_rows: list[dict] = []
+
+    try:
+        ctx.set_phase("extracting", f"开始裁剪 0/{total}…", total=total * 100)
+        for idx, it in enumerate(raw_items):
+            ctx.check_cancel()
+            p = str(it.get("path") or "")
+            vid = it.get("video_id")
+            fname = Path(p).name
+            ts = max(0.0, float(it["trim_start"])) if it.get("trim_start") is not None else global_start
+            te = max(0.0, float(it["trim_end"])) if it.get("trim_end") is not None else global_end
+
+            _trim_live_update(p, state="running", percent=0, speed=0.0, error="", warning="")
+            ctx.log(f"[{idx + 1}/{total}] 开始裁剪：{fname}（切头 {ts:.2f}s" + (f" / 切尾 {te:.2f}s" if te > 0 else "") + "）")
+
+            def _on_prog(pa: dict, _idx=idx, _p=p, _fn=fname) -> None:
+                pct = int(pa.get("percent") or 0)
+                spd = float(pa.get("speed") or 0.0)
+                _trim_live_update(_p, percent=pct, speed=spd)
+                spd_txt = f" ({spd:.1f}x)" if spd > 0 else ""
+                ctx.progress(
+                    _idx * 100 + pct,
+                    total * 100,
+                    f"[{_idx + 1}/{total}] {_fn} {pct}%{spd_txt}",
+                    "extracting",
+                )
+
+            res = trim.trim_one(
+                p,
+                trim_start=ts,
+                trim_end=te,
+                mode=mode,
+                preset_key=preset_key,
+                output_mode=output_mode,
+                out_dir=out_dir,
+                keep_bak=keep_bak,
+                sync_scripts=sync_scripts,
+                on_progress=_on_prog,
+                cancel_event=ctx.cancel_event,
+            )
+
+            if res.get("cancelled") or ctx.cancel_event.is_set():
+                _trim_live_update(p, state="canceled", error="已取消")
+                raise task_manager.TaskCancelled()
+
+            if res.get("ok"):
+                ok_cnt += 1
+                if output_mode == "overwrite":
+                    _sync_trimmed_video_db(p, vid, res.get("out_duration"), res.get("out_bytes"))
+                out_p = str(res.get("out_path") or p)
+                _trim_live_update(
+                    p,
+                    state="done",
+                    percent=100,
+                    output_mode=output_mode,
+                    out_path=out_p,
+                    out_name=Path(out_p).name,
+                    method=res.get("method", ""),
+                    encoder_label=res.get("encoder_label", ""),
+                    src_duration=res.get("src_duration", 0.0),
+                    out_duration=res.get("out_duration", 0.0),
+                    actual_start=res.get("actual_start", ts),
+                    out_bytes=int(res.get("out_bytes") or 0),
+                    has_bak=bool(res.get("bak_kept")) if output_mode == "overwrite" else trim.bak_path_for(p).is_file(),
+                    scripts_shifted=int(res.get("scripts_shifted") or 0),
+                    seconds=float(res.get("seconds") or 0.0),
+                    warning=str(res.get("warning") or ""),
+                )
+                sc_tag = f" · 同步 {res['scripts_shifted']} 个脚本" if res.get("scripts_shifted") else ""
+                bak_tag = " [独立片段]" if output_mode == "clip" else (" [基于 .bak]" if res.get("used_bak") else "")
+                detail_rows.append({
+                    "id": vid or 0,
+                    "name": Path(out_p).name if output_mode == "clip" else fname,
+                    "status": f"{res['src_duration']:.1f}s → {res['out_duration']:.1f}s · {res['encoder_label']}{sc_tag} · {res['seconds']}s",
+                })
+                ctx.log(
+                    f"  ✓ 完成：{res['src_duration']:.2f}s → {res['out_duration']:.2f}s"
+                    f"（{res['encoder_label']}，实际切头 {res['actual_start']:.2f}s，耗时 {res['seconds']}s{sc_tag}{bak_tag}）"
+                    + (f" → {Path(out_p).name}" if output_mode == "clip" else "")
+                )
+                if res.get("warning"):
+                    ctx.log(f"  ⚠ {res['warning']}")
+            else:
+                fail_cnt += 1
+                err_msg = str(res.get("error") or "裁剪失败")
+                _trim_live_update(p, state="failed", error=err_msg, has_bak=trim.bak_path_for(p).is_file())
+                detail_rows.append({"id": vid or 0, "name": fname, "status": f"失败: {err_msg.splitlines()[0]}"})
+                ctx.log(f"  ✗ 失败：{err_msg}")
+
+            with _trim_live_lock:
+                _trim_live["done_files"] = idx + 1
+                _trim_live["ok_count"] = ok_cnt
+                _trim_live["fail_count"] = fail_cnt
+            ctx.progress((idx + 1) * 100, total * 100, f"已完成 {idx + 1}/{total}", "extracting")
+
+        ctx.set_phase("finalizing", "汇总裁剪结果…")
+        ctx.log(f"全部完成：成功 {ok_cnt}、失败 {fail_cnt}。")
+        ctx.set_detail({
+            "summary": {"total": total, "done": ok_cnt, "error": fail_cnt},
+            "videos": detail_rows,
+        })
+    finally:
+        with _trim_live_lock:
+            _trim_live["running"] = False
+
+
 _task_mgr = task_manager.TaskManager(
     store_factory=_store,
     runners={
@@ -1112,6 +1350,7 @@ _task_mgr = task_manager.TaskManager(
         "pelvis": _run_pelvis_task,
         "music_id": _run_music_id_task,
         "shrink": _run_shrink_task,
+        "trim": _run_trim_task,
     },
 )
 
@@ -2968,6 +3207,211 @@ def shrink_replace():
     })
 
 
+# ---------- 原生视频裁剪（替代升级 E:\VideoDiff\VideoTrim.ps1） ----------
+@app.post("/api/trim/probe")
+def trim_probe():
+    """探测待裁剪视频（支持媒体库 video_ids 与任意磁盘 paths），返回直读预览地址、.bak 备份与脚本信息。"""
+    body = request.get_json(force=True, silent=True) or {}
+    video_ids = [int(x) for x in (body.get("video_ids") or []) if str(x).isdigit()]
+    raw_paths = [str(x).strip() for x in (body.get("paths") or []) if str(x).strip()]
+
+    targets: list[tuple[str, int | None]] = []
+    seen: set[str] = set()
+    if video_ids and _current_cache_dir():
+        store = _store()
+        try:
+            for vid in video_ids:
+                row = store.get_video(vid)
+                if row and row.get("path"):
+                    p = str(row["path"])
+                    norm = os.path.normcase(os.path.abspath(p))
+                    if norm not in seen:
+                        seen.add(norm)
+                        targets.append((p, vid))
+        finally:
+            store.close()
+    for p in raw_paths:
+        if os.path.isfile(p):
+            norm = os.path.normcase(os.path.abspath(p))
+            if norm not in seen:
+                seen.add(norm)
+                targets.append((p, None))
+
+    # 若磁盘文件恰好也在媒体库中，关联其 video_id 方便同步 DB 与刷新缩略图
+    if _current_cache_dir() and any(vid is None for _, vid in targets):
+        store = _store()
+        try:
+            resolved: list[tuple[str, int | None]] = []
+            for p, vid in targets:
+                if vid is None:
+                    row = store.get_by_path(p)
+                    if row:
+                        vid = int(row["id"])
+                resolved.append((p, vid))
+            targets = resolved
+        finally:
+            store.close()
+
+    items: list[dict] = []
+    errors: list[dict] = []
+    for p, vid in targets:
+        try:
+            info = trim.probe_trim_target(p)
+            info["video_id"] = vid
+            dv = _direct_url(p)
+            if dv:
+                info["direct_video"] = dv
+            items.append(info)
+        except Exception as exc:
+            errors.append({"path": p, "error": str(exc)})
+    return jsonify({"ok": True, "items": items, "errors": errors})
+
+
+@app.post("/api/trim/submit")
+def trim_submit():
+    body = request.get_json(force=True, silent=True) or {}
+    items = list(body.get("items") or [])
+    if not items:
+        return jsonify({"ok": False, "error": "请先添加至少一个待裁剪的视频"}), 400
+
+    valid_items: list[dict] = []
+    for it in items:
+        p = str(it.get("path") or "").strip()
+        if p and os.path.isfile(p):
+            entry = {
+                "path": p,
+                "video_id": it.get("video_id"),
+            }
+            if it.get("trim_start") is not None:
+                entry["trim_start"] = max(0.0, float(it["trim_start"]))
+            if it.get("trim_end") is not None:
+                entry["trim_end"] = max(0.0, float(it["trim_end"]))
+            valid_items.append(entry)
+    if not valid_items:
+        return jsonify({"ok": False, "error": "列表中的视频文件均不存在"}), 400
+
+    trim_start = max(0.0, float(body.get("trim_start") or 0.0))
+    trim_end = max(0.0, float(body.get("trim_end") or 0.0))
+    # 校验至少有一个裁剪秒数 > 0
+    has_any_cut = (trim_start > 0 or trim_end > 0) or any(
+        (x.get("trim_start") or 0) > 0 or (x.get("trim_end") or 0) > 0 for x in valid_items
+    )
+    if not has_any_cut:
+        return jsonify({"ok": False, "error": "请设置大于 0 的片头或片尾裁剪秒数"}), 400
+
+    mode = str(body.get("mode") or "smart").lower()
+    preset = str(body.get("preset") or "balanced").lower()
+    output_mode = "overwrite" if str(body.get("output_mode") or "clip").lower() == "overwrite" else "clip"
+    out_dir = str(body.get("out_dir") or "").strip()
+    payload = {
+        "items": valid_items,
+        "trim_start": trim_start,
+        "trim_end": trim_end,
+        "mode": mode,
+        "preset": preset,
+        "output_mode": output_mode,
+        "out_dir": out_dir,
+        "keep_bak": bool(body.get("keep_bak", True)),
+        "sync_scripts": bool(body.get("sync_scripts", True)),
+    }
+    mode_tag = "导出片段" if output_mode == "clip" else "覆盖裁剪"
+    title = f"视频裁剪·{mode_tag}（{len(valid_items)} 个）"
+    tid = _task_mgr.submit("trim", payload, title=title)
+    return jsonify({"ok": True, "task_id": tid, "total": len(valid_items)})
+
+
+@app.get("/api/trim/status")
+def trim_status():
+    with _trim_live_lock:
+        snap = dict(_trim_live)
+        snap["items"] = {k: dict(v) for k, v in _trim_live["items"].items()}
+    return jsonify({"ok": True, **snap})
+
+
+@app.post("/api/trim/restore")
+def trim_restore():
+    """用 <原名>.bak<后缀> 一键还原原片，并可选同步还原关联 Funscript 与媒体库记录。"""
+    body = request.get_json(force=True, silent=True) or {}
+    items = list(body.get("items") or [])
+    if not items:
+        return jsonify({"ok": False, "error": "没有指定需要还原的视频"}), 400
+    restore_scripts = bool(body.get("restore_scripts", True))
+    with _trim_live_lock:
+        if _trim_live.get("running"):
+            return jsonify({"ok": False, "error": "裁剪任务正在运行，请等待完成或取消后再还原"}), 409
+
+    ok_cnt = 0
+    fail_cnt = 0
+    results: list[dict] = []
+    for it in items:
+        p = str(it.get("path") or "").strip()
+        vid = it.get("video_id")
+        if not p:
+            continue
+        r = trim.restore_from_bak(p, restore_scripts=restore_scripts)
+        if r.get("ok"):
+            ok_cnt += 1
+            _sync_trimmed_video_db(p, vid, r.get("duration"), r.get("size_bytes"))
+            _trim_live_update(
+                p,
+                state="restored",
+                percent=0,
+                has_bak=False,
+                out_duration=r.get("duration") or 0.0,
+                out_bytes=int(r.get("size_bytes") or 0),
+                error="",
+                warning=f"已用 .bak 还原原片" + (f"（并恢复 {r['scripts_restored']} 个脚本）" if r.get("scripts_restored") else ""),
+            )
+            results.append(r)
+        else:
+            fail_cnt += 1
+            results.append({"ok": False, "path": p, "error": r.get("error", "还原失败")})
+
+    return jsonify({
+        "ok": ok_cnt > 0 or fail_cnt == 0,
+        "restored_count": ok_cnt,
+        "failed_count": fail_cnt,
+        "results": results,
+    })
+
+
+@app.get("/api/trim/stream")
+def trim_stream():
+    """裁剪页预览兜底流（浏览器模式或非库内磁盘文件回退；桌面模式优先走 WebView2 虚拟域名零拷贝直读）。"""
+    p = str(request.args.get("path") or "").strip()
+    if not p or not os.path.isfile(p):
+        return ("文件不存在", 404)
+    if Path(p).suffix.lower() not in shrink.VIDEO_EXTS:
+        return ("不支持的视频格式", 403)
+    return send_file(p, conditional=True)
+
+
+@app.get("/api/trim/filmstrip")
+def trim_filmstrip():
+    """生成视频时间轴水平缩略图拼图（16 帧并发关键帧快抽，~0.5s，带服务端缓存）。"""
+    p = str(request.args.get("path") or "").strip()
+    if not p or not os.path.isfile(p):
+        return ("文件不存在", 404)
+    if Path(p).suffix.lower() not in shrink.VIDEO_EXTS:
+        return ("不支持的视频格式", 403)
+    count = max(8, min(28, int(request.args.get("count") or 16)))
+    try:
+        data = trim.generate_filmstrip(p, count=count)
+    except Exception as exc:
+        return (f"生成缩略图条失败：{exc}", 500)
+    return Response(data, mimetype="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
+
+
+@app.get("/api/trim/keyframes")
+def trim_keyframes():
+    """快速读取视频关键帧时间点（用于时间轴无损切点刻度与吸附）。"""
+    p = str(request.args.get("path") or "").strip()
+    if not p or not os.path.isfile(p):
+        return jsonify({"ok": False, "keyframes": []}), 404
+    kfs = trim.list_keyframes(p)
+    return jsonify({"ok": True, "keyframes": kfs})
+
+
 # ---------- 通用 ----------
 @app.post("/api/pick_folder")
 def pick_folder():
@@ -4706,6 +5150,45 @@ INDEX_HTML = r"""<!doctype html>
   .shrink-lib-row:hover { background:rgba(91,140,255,.08); }
   .shrink-lib-row .slr-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .shrink-lib-row .slr-meta { color:var(--dim); font-size:11px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  /* 视频裁剪页面（全宽可视化缩略图时间轴 + 可拖拽选区框） */
+  .trim-stage { display:flex; flex-direction:column; gap:10px; }
+  .trim-player-box { background:#070a0f; border:1px solid var(--line); border-radius:10px; overflow:hidden; position:relative; }
+  .trim-player-box video { width:100%; max-height:360px; display:block; background:#000; object-fit:contain; }
+  .trim-player-empty { height:210px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; color:var(--dim); font-size:13px; padding:16px; text-align:center; }
+  .trim-tl-outer { background:#0c0f15; border:1px solid var(--line); border-radius:10px; padding:8px 10px 10px; user-select:none; -webkit-user-select:none; }
+  .trim-tl-scroll { overflow-x:auto; overflow-y:hidden; position:relative; padding-bottom:4px; }
+  .trim-tl-inner { position:relative; min-width:100%; }
+  .trim-tl-ruler { position:relative; height:22px; font-size:10px; color:var(--dim); font-variant-numeric:tabular-nums; border-bottom:1px solid rgba(255,255,255,.06); cursor:pointer; }
+  .trim-tl-tick { position:absolute; top:0; bottom:0; border-left:1px solid rgba(255,255,255,.14); padding-left:4px; line-height:20px; pointer-events:none; white-space:nowrap; }
+  .trim-tl-track { position:relative; height:72px; margin-top:4px; border-radius:6px; overflow:hidden; background:#111622; cursor:pointer; }
+  .trim-tl-strip { position:absolute; inset:0; width:100%; height:100%; object-fit:fill; display:block; pointer-events:none; opacity:.92; }
+  .trim-tl-kfs { position:absolute; left:0; right:0; bottom:0; height:10px; pointer-events:none; z-index:2; }
+  .trim-tl-kf { position:absolute; bottom:0; width:2px; height:8px; background:rgba(255,196,77,.78); transform:translateX(-1px); border-radius:1px 1px 0 0; }
+  .trim-tl-mask { position:absolute; top:0; bottom:0; background:rgba(6,9,15,.74); pointer-events:none; z-index:3; }
+  .trim-tl-box { position:absolute; top:0; bottom:0; z-index:4; border-top:3px solid #5b8cff; border-bottom:3px solid #5b8cff; box-shadow:inset 0 0 0 1px rgba(138,180,255,.35), 0 0 14px rgba(91,140,255,.32); background:rgba(91,140,255,.10); cursor:grab; }
+  .trim-tl-box:active { cursor:grabbing; }
+  .trim-tl-handle { position:absolute; top:-3px; bottom:-3px; width:14px; background:#5b8cff; color:#fff; display:flex; align-items:center; justify-content:center; cursor:ew-resize; z-index:6; font-size:11px; font-weight:700; box-shadow:0 0 8px rgba(0,0,0,.55); transition:background .12s; }
+  .trim-tl-handle:hover, .trim-tl-handle.dragging { background:#7aa4ff; }
+  .trim-tl-handle.left { left:0; border-radius:5px 0 0 5px; }
+  .trim-tl-handle.right { right:0; border-radius:0 5px 5px 0; }
+  .trim-tl-handle::after { content:"⋮"; letter-spacing:-2px; opacity:.95; }
+  .trim-tl-tip { position:absolute; top:4px; transform:translateX(-50%); background:rgba(11,14,20,.94); color:#fff; border:1px solid #5b8cff; border-radius:5px; padding:1px 6px; font-size:11px; font-variant-numeric:tabular-nums; pointer-events:none; z-index:9; white-space:nowrap; display:none; }
+  .trim-tl-head { position:absolute; top:0; bottom:0; width:2px; background:#ff6b6b; z-index:7; pointer-events:none; box-shadow:0 0 6px rgba(255,107,107,.8); }
+  .trim-tl-head::before { content:""; position:absolute; top:-2px; left:-5px; width:0; height:0; border-left:6px solid transparent; border-right:6px solid transparent; border-top:7px solid #ff6b6b; }
+  .trim-transport { display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:12px; font-variant-numeric:tabular-nums; }
+  .trim-range-pill { display:inline-flex; align-items:center; gap:8px; padding:4px 10px; border-radius:8px; background:rgba(91,140,255,.13); border:1px solid rgba(91,140,255,.35); color:#dce8ff; font-size:12px; font-variant-numeric:tabular-nums; }
+  .trim-bottom-layout { display:grid; grid-template-columns:1.25fr 1fr; gap:14px; align-items:start; }
+  @media (max-width:1180px) { .trim-bottom-layout { grid-template-columns:1fr; } }
+  .trim-num-row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .trim-num-row input[type=number] { background:#0c0f15; border:1px solid var(--line); color:var(--text); border-radius:8px; padding:7px 10px; font-size:13px; width:100%; font-variant-numeric:tabular-nums; }
+  .trim-num-row input[type=number]:focus { outline:1px solid var(--accent); }
+  .trim-outmode { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .trim-outmode label { display:flex; flex-direction:column; gap:2px; padding:8px 10px; border-radius:8px; border:1px solid var(--line); background:#0c0f15; cursor:pointer; font-size:12px; transition:border-color .15s, background .15s; }
+  .trim-outmode label.on { border-color:var(--accent); background:rgba(91,140,255,.14); }
+  .trim-outmode input { display:none; }
+  .trim-row-active { background:rgba(91,140,255,.12) !important; }
+  .trim-bak-badge { display:inline-block; font-size:10px; padding:1px 6px; border-radius:999px; background:rgba(255,180,84,.15); color:var(--warn); border:1px solid rgba(255,180,84,.35); margin-left:4px; }
+  .trim-fs-badge { display:inline-block; font-size:10px; padding:1px 6px; border-radius:999px; background:rgba(91,140,255,.15); color:#8ab4ff; border:1px solid rgba(91,140,255,.35); margin-left:4px; }
 </style>
 </head>
 <body>
@@ -4759,6 +5242,7 @@ INDEX_HTML = r"""<!doctype html>
       <button class="nav" data-view="funscript"><span class="n">✎</span>脚本编辑器</button>
       <button class="nav" data-view="pelvis"><span class="n">🦴</span>骨盆随动</button>
       <button class="nav" data-view="shrink"><span class="n">🗜</span>视频压缩</button>
+      <button class="nav" data-view="trim"><span class="n">✂</span>视频裁剪</button>
       <button class="nav" data-view="osr"><span class="n">🔌</span>OSR 设备<span class="osr-dot" id="osr-nav-dot"></span></button>
     </nav>
     <div class="foot">
@@ -4924,6 +5408,7 @@ INDEX_HTML = r"""<!doctype html>
         <div class="row actions">
           <label class="muted" style="cursor:pointer"><input type="checkbox" id="check-all"> 全选</label>
           <span class="muted" id="sel-info">未选择</span>
+          <button type="button" id="btn-clear-sel" class="ghost small" style="display:none;padding:2px 7px;font-size:11px" title="清空所有已勾选项">✕ 清空</button>
           <span style="flex:1"></span>
           <select id="assign-cat" style="background:#1c222d;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 8px"></select>
           <button id="btn-assign" class="ghost small">归入分类</button>
@@ -4931,6 +5416,7 @@ INDEX_HTML = r"""<!doctype html>
           <button id="btn-scan-fs" class="ghost small">扫描脚本</button>
           <button id="btn-faststart" class="ghost small">优化原片</button>
           <button id="btn-shrink-selected" class="ghost small" title="将勾选视频发送到「视频压缩」页面进行 GPU 自适应码率压缩">🗜 压缩</button>
+          <button id="btn-trim-selected" class="ghost small" title="将勾选视频发送到「视频裁剪」页面进行片头/片尾裁剪">✂ 裁剪</button>
           <button id="btn-dance-group" class="ghost small">提交动作分组</button>
           <button id="btn-batch-scriptgen" class="ghost small" title="对勾选的视频批量自动生成 6 轴 Funscript（自动备份原脚本）">✨ 批量生成脚本</button>
           <button id="btn-reextract" class="ghost small">重新提取</button>
@@ -5691,6 +6177,196 @@ INDEX_HTML = r"""<!doctype html>
         </div>
       </div>
     </div>
+
+    <!-- 视频裁剪（可视化缩略图时间框精准剪辑 + 独立片段导出 / 原片覆盖 + Funscript 联动） -->
+    <div class="view" id="view-trim">
+      <div class="shrink-head">
+        <div>
+          <h2 style="margin:0">视频裁剪</h2>
+          <p class="sub" style="margin:4px 0 0">直接在下方缩略图时间轴上拖动蓝色选框的左右手柄（或整体平移选框）即可直观选出要剪辑的开头与结束片段；支持导出独立片段（不改动原片）或覆盖原片（自动留 <code>.bak</code> 备份），支持键盘 <code>Space</code> 播放、<code>←/→</code> 逐帧微调、<code>I/O</code> 设开头/结束。</p>
+        </div>
+        <div class="row" style="gap:8px">
+          <button type="button" class="ghost small" id="trim-restore-all" style="display:none" title="将列表中所有带 .bak 备份的视频一键还原为原片">↩ 批量用 .bak 还原</button>
+          <button type="button" class="ghost small" id="trim-open-tasks" title="查看详细裁剪任务日志">📋 任务日志</button>
+        </div>
+      </div>
+
+      <!-- 上：全宽视频预览 + 可拖拽缩略图时间框 -->
+      <div class="panel trim-stage">
+        <div class="trim-player-box">
+          <div class="trim-player-empty" id="trim-player-empty">
+            <div>先添加视频（点击下方「从媒体库挑选」或「添加外部文件」，或在「原文件」勾选后点「✂ 裁剪」）</div>
+            <div style="font-size:11px;opacity:.75">选中任意视频后，此处会加载 0ms 零拷贝画面预览与可拖拽缩略图时间轴</div>
+          </div>
+          <video id="trim-video" preload="metadata" style="display:none"></video>
+        </div>
+
+        <!-- 可视化缩略图时间轴 + 选区框 -->
+        <div class="trim-tl-outer" id="trim-tl-outer" style="display:none">
+          <div class="row" style="justify-content:space-between;margin-bottom:6px;gap:8px;flex-wrap:wrap">
+            <div class="row" style="gap:8px;min-width:0">
+              <b id="trim-pv-name" style="font-size:13px;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></b>
+              <span class="muted" id="trim-pv-clock" style="font-size:12px;font-variant-numeric:tabular-nums">00:00.00 / 00:00.00</span>
+            </div>
+            <div class="trim-range-pill" id="trim-range-pill">保留选区：00:00.00 → 00:00.00 ｜ 片长 0.00s</div>
+          </div>
+
+          <div class="trim-tl-scroll" id="trim-tl-scroll">
+            <div class="trim-tl-inner" id="trim-tl-inner">
+              <div class="trim-tl-ruler" id="trim-tl-ruler" title="点击或拖动跳转播放位置"></div>
+              <div class="trim-tl-track" id="trim-tl-track">
+                <img class="trim-tl-strip" id="trim-tl-strip" alt="">
+                <div class="trim-tl-kfs" id="trim-tl-kfs"></div>
+                <div class="trim-tl-mask" id="trim-tl-mask-l" style="left:0;width:0%"></div>
+                <div class="trim-tl-mask" id="trim-tl-mask-r" style="right:0;width:0%"></div>
+                <div class="trim-tl-box" id="trim-tl-box" style="left:0%;width:100%" title="拖动左右蓝色手柄调整开头/结束，拖动中间整体移动选区">
+                  <div class="trim-tl-handle left" id="trim-h-in" title="拖动调整片段开头"></div>
+                  <div class="trim-tl-handle right" id="trim-h-out" title="拖动调整片段结束"></div>
+                </div>
+                <div class="trim-tl-head" id="trim-tl-head" style="left:0%"></div>
+                <div class="trim-tl-tip" id="trim-tl-tip">00:00.00</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="trim-transport" style="margin-top:8px">
+            <button type="button" class="small" id="trim-btn-play" title="播放 / 暂停 (Space)">▶ 播放</button>
+            <button type="button" class="ghost small" id="trim-btn-loop" title="仅在当前选定的时间框内循环试看，确认剪辑效果">🔁 试看选区</button>
+            <span style="width:1px;height:18px;background:var(--line);margin:0 2px"></span>
+            <button type="button" class="ghost small" id="trim-step-m1s" title="后退 1 秒 (Shift+←)">-1s</button>
+            <button type="button" class="ghost small" id="trim-step-m1f" title="后退 1 帧 (←)">-1帧</button>
+            <button type="button" class="ghost small" id="trim-step-p1f" title="前进 1 帧 (→)">+1帧</button>
+            <button type="button" class="ghost small" id="trim-step-p1s" title="前进 1 秒 (Shift+→)">+1s</button>
+            <span style="width:1px;height:18px;background:var(--line);margin:0 2px"></span>
+            <button type="button" class="ghost small" id="trim-mark-start" title="把当前画面位置设为片段开头 (快捷键 I)">⏮ 设为开头</button>
+            <button type="button" class="ghost small" id="trim-mark-end" title="把当前画面位置设为片段结束 (快捷键 O)">⏭ 设为结束</button>
+            <button type="button" class="ghost small" id="trim-mark-reset" title="恢复选中整段视频">↺ 全选</button>
+            <span style="flex:1"></span>
+            <label class="muted" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:11px" title="拖动选框手柄靠近金色关键帧刻度时自动吸附，更容易命中无损秒切">
+              <input type="checkbox" id="trim-snap-kf"> 🧲 吸附关键帧
+            </label>
+            <label class="muted" style="display:inline-flex;align-items:center;gap:5px;font-size:11px">
+              缩放 <input type="range" id="trim-tl-zoom" min="1" max="10" step="0.5" value="1" style="width:82px;accent-color:var(--accent)"> <span id="trim-tl-zoom-v">1×</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- 下：左待裁剪列表 + 右参数与导出 -->
+      <div class="trim-bottom-layout">
+        <div class="panel" style="display:flex;flex-direction:column;gap:10px">
+          <div class="row" style="gap:6px;flex-wrap:wrap">
+            <button type="button" id="trim-add-lib" class="small">＋ 从媒体库挑选</button>
+            <button type="button" id="trim-add-files" class="ghost small">＋ 添加外部文件</button>
+            <span style="flex:1"></span>
+            <button type="button" id="trim-rm-sel" class="ghost small">移除选中</button>
+            <button type="button" id="trim-clear" class="ghost small">清空列表</button>
+          </div>
+          <div class="shrink-table-wrap" style="max-height:360px">
+            <table class="shrink-table">
+              <thead>
+                <tr>
+                  <th style="width:28px"><input type="checkbox" id="trim-check-all"></th>
+                  <th>视频文件（点击行载入上方时间轴）</th>
+                  <th>时长 / 规格</th>
+                  <th>保留选区</th>
+                  <th>状态 / 操作</th>
+                </tr>
+              </thead>
+              <tbody id="trim-tbody">
+                <tr><td colspan="5" class="muted" style="text-align:center;padding:34px 12px">暂无待裁剪视频。点击上方「从媒体库挑选」或「添加外部文件」，也可在「原文件」勾选后点「✂ 裁剪」。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="row" style="justify-content:space-between;font-size:12px">
+            <span class="muted" id="trim-list-stat">共 0 个视频</span>
+            <span class="muted" id="trim-probe-tip"></span>
+          </div>
+        </div>
+
+        <div class="panel shrink-opt-group">
+          <div class="shrink-field">
+            <label>输出方式</label>
+            <div class="trim-outmode" id="trim-outmode-group">
+              <label class="on" data-mode="clip">
+                <input type="radio" name="trim-outmode" value="clip" checked>
+                <b>✂ 导出为独立片段（推荐）</b>
+                <span class="muted" style="font-size:11px">生成 <code>原名_clip_起-止.mp4</code>，不动原片，可连续切多段</span>
+              </label>
+              <label data-mode="overwrite">
+                <input type="radio" name="trim-outmode" value="overwrite">
+                <b>♻ 覆盖裁剪原片（留 .bak）</b>
+                <span class="muted" style="font-size:11px">适合去片头批量清理，自动保留 <code>.bak</code> 可一键还原</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="trim-num-row">
+            <div class="shrink-field">
+              <label for="trim-in-sec">片段开头（秒，等同切掉片头）</label>
+              <input type="number" id="trim-in-sec" value="0" min="0" step="0.1">
+            </div>
+            <div class="shrink-field">
+              <label for="trim-out-sec">片段结束（秒，0 = 到片尾）</label>
+              <input type="number" id="trim-out-sec" value="0" min="0" step="0.1">
+            </div>
+          </div>
+
+          <div class="row" style="gap:10px">
+            <div class="shrink-field" style="flex:1">
+              <label for="trim-mode">裁剪引擎</label>
+              <select id="trim-mode">
+                <option value="smart" selected>智能：关键帧对齐→无损秒切，否则 GPU 精准重编码</option>
+                <option value="reencode">精准帧级重编码（GPU 优先，任意小数帧级准确）</option>
+                <option value="copy">强制无损流拷贝（按最近关键帧秒切，最快）</option>
+              </select>
+            </div>
+            <div class="shrink-field" style="width:155px">
+              <label for="trim-preset">重编码档位</label>
+              <select id="trim-preset">
+                <option value="balanced" selected>均衡 · 推荐 (p4)</option>
+                <option value="fast">最快 (p1)</option>
+                <option value="quality">最高画质 (p6)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="shrink-checks">
+            <label id="trim-keep-bak-row" style="display:none"><input type="checkbox" id="trim-keep-bak" checked> 覆盖模式保留 <code>.bak</code> 原片备份（重复微调基于原片不二次损画质）</label>
+            <label><input type="checkbox" id="trim-sync-scripts" checked> 同步裁剪关联 Funscript（独立片段自动生成配套脚本，覆盖模式自动留备份）</label>
+          </div>
+
+          <div class="row" style="gap:8px;margin-top:4px">
+            <button type="button" id="trim-start-btn" style="flex:1;padding:10px 14px;font-weight:600">✂ 导出所选片段</button>
+            <button type="button" id="trim-cancel-btn" class="ghost" disabled>■ 取消</button>
+          </div>
+          <div class="bar" style="margin:2px 0"><i id="trim-overall-bar"></i></div>
+          <div class="muted" id="trim-status-line" style="font-size:12px">就绪</div>
+        </div>
+      </div>
+
+      <!-- 从媒体库挑选待裁剪视频弹窗 -->
+      <div class="modal" id="trim-lib-modal" style="display:none;z-index:250">
+        <div class="modal-box" style="width:min(780px,88vw);height:min(76vh,640px);display:flex;flex-direction:column;gap:10px">
+          <div class="modal-head">
+            <b>从媒体库挑选待裁剪视频</b>
+            <button type="button" class="ghost small" id="trim-lib-close">✕ 关闭</button>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <input type="text" id="trim-lib-search" placeholder="搜索文件名或音乐组…" style="flex:1;min-width:180px">
+            <button type="button" class="ghost small" id="trim-lib-clear">清空勾选</button>
+          </div>
+          <div class="shrink-lib-list" id="trim-lib-list"></div>
+          <div class="row" style="justify-content:space-between">
+            <span class="muted" id="trim-lib-sel-info" style="font-size:12px">已选 0 个</span>
+            <div class="row" style="gap:8px">
+              <button type="button" class="ghost small" id="trim-lib-cancel">取消</button>
+              <button type="button" class="small" id="trim-lib-confirm">＋ 加入裁剪列表</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
   </main>
 
   <!-- 右下角任务加载指示器（点击直达任务中心） -->
@@ -6098,7 +6774,7 @@ function funscriptBadge(v) {
 }
 
 // ---- 导航与页面滚动位置记忆 ----
-const _VIEW_LABELS = { library:"原文件", files:"文件管理", player:"播放", music:"音频分组", dance:"动作分组", tasks:"任务", pelvis:"骨盆随动", osr:"OSR 设备", settings:"设置" };
+const _VIEW_LABELS = { library:"原文件", files:"文件管理", player:"播放", music:"音频分组", dance:"动作分组", tasks:"任务", pelvis:"骨盆随动", shrink:"视频压缩", trim:"视频裁剪", osr:"OSR 设备", settings:"设置" };
 
 // 动作分组侧边栏菜单显隐（默认隐藏，在设置页手动开启）
 const _DANCE_NAV_KEY = "dc_show_dance_nav";
@@ -6218,6 +6894,7 @@ async function switchView(name, opts) {
       await pelvisEnterView();
     }
     if (name==="shrink") await shrinkEnterView();
+    if (name==="trim") await trimEnterView();
     if (name==="funscript" && !(opts && opts.skipLoad)) {
       const f = document.getElementById("funscript-tool-frame");
       if (f && (!f.getAttribute("src") || f.getAttribute("src") === "about:blank")) {
@@ -6646,7 +7323,7 @@ function applyStatus(s) {
   const spin = $("#task-spinner");
   if (s.running || qCnt > 0) {
     spin.classList.remove("hidden");
-    const kindFallback = s.kind === "dance" ? "动作分组" : s.kind === "scriptgen" ? "生成多轴脚本" : s.kind === "pelvis" ? "骨盆随动提取" : s.kind === "shrink" ? "视频压缩" : s.kind === "music_id" ? "联网识曲" : "音乐分组";
+    const kindFallback = s.kind === "dance" ? "动作分组" : s.kind === "scriptgen" ? "生成多轴脚本" : s.kind === "pelvis" ? "骨盆随动提取" : s.kind === "shrink" ? "视频压缩" : s.kind === "trim" ? "视频裁剪" : s.kind === "music_id" ? "联网识曲" : "音乐分组";
     $("#task-hover-title").textContent = (act && act.title) || (kindFallback + "处理中");
     $("#task-hover-stage").textContent = `${stLbl}${s.name ? " · " + s.name : ""}`;
     $("#task-hover-fill").style.width = pct + "%";
@@ -7330,7 +8007,20 @@ document.getElementById("preview-modal").addEventListener("click", e => {
 document.getElementById("check-all").addEventListener("change", e => {
   _saveCurrentScroll();
   const list = filteredVideos();
-  if (e.target.checked) list.forEach(v=>st.sel.add(v.id)); else list.forEach(v=>st.sel.delete(v.id));
+  if (e.target.checked) {
+    list.forEach(v => st.sel.add(v.id));
+  } else {
+    const hadVis = list.some(v => st.sel.has(v.id));
+    if (hadVis) list.forEach(v => st.sel.delete(v.id));
+    else st.sel.clear();
+  }
+  st._restoringScroll = true;
+  renderVideos();
+  _restoreViewScroll("library");
+});
+document.getElementById("btn-clear-sel")?.addEventListener("click", () => {
+  _saveCurrentScroll();
+  st.sel.clear();
   st._restoringScroll = true;
   renderVideos();
   _restoreViewScroll("library");
@@ -7772,6 +8462,8 @@ async function refreshLibrary() {
   st.configured = true; st.videos = d.videos; st.cats = d.categories;
   st.videos.forEach(v => { v._nameLower = (v.name || "").toLowerCase(); });
   st.videoMap = new Map(st.videos.map(v => [v.id, v]));
+  // 清理已从库中删除或失效的残留选中 ID，防止列表无勾选却仍显示「已选 N 个」
+  for (const id of [...st.sel]) { if (!st.videoMap.has(id)) st.sel.delete(id); }
   st.dirty.library = false; st.loaded.library = true;
   const keep = st.activeView === "library";
   if (keep) st._restoringScroll = true;
@@ -8169,9 +8861,30 @@ function renderVideos() {
   updateSelUI(list);
 }
 function updateSelUI(cachedList) {
+  if (st.videoMap && st.videoMap.size > 0) {
+    for (const id of [...st.sel]) { if (!st.videoMap.has(id)) st.sel.delete(id); }
+  } else if (st.loaded.library && !st.videos.length) {
+    st.sel.clear();
+  }
   const list = cachedList || filteredVideos();
-  $("#check-all").checked = list.length>0 && list.every(v=>st.sel.has(v.id));
-  $("#sel-info").textContent = st.sel.size ? `已选 ${st.sel.size} 个` : "未选择";
+  const visSel = list.reduce((n, v) => n + (st.sel.has(v.id) ? 1 : 0), 0);
+  const ckAll = $("#check-all");
+  if (ckAll) {
+    ckAll.checked = list.length > 0 && visSel === list.length;
+    ckAll.indeterminate = visSel > 0 && visSel < list.length;
+  }
+  const info = $("#sel-info");
+  if (info) {
+    if (!st.sel.size) {
+      info.textContent = "未选择";
+    } else if (visSel < st.sel.size) {
+      info.textContent = `已选 ${st.sel.size} 个（当前筛选 ${visSel} 个）`;
+    } else {
+      info.textContent = `已选 ${st.sel.size} 个`;
+    }
+  }
+  const clrBtn = $("#btn-clear-sel");
+  if (clrBtn) clrBtn.style.display = st.sel.size > 0 ? "" : "none";
 }
 function toggleSel(id) {
   st.sel.has(id) ? st.sel.delete(id) : st.sel.add(id);
@@ -12180,8 +12893,12 @@ function shrinkRenderTable() {
   const liveItems = (SHRINK.live && SHRINK.live.items) || {};
   const skipSmall = !!$("#shrink-skip-small")?.checked;
 
+  // 清理已移除路径的残留勾选
+  const shPathSet = new Set(SHRINK.items.map(x => x.path));
+  for (const p of [...SHRINK.selected]) { if (!shPathSet.has(p)) SHRINK.selected.delete(p); }
   let sumSrc = 0, sumEst = 0, sumActual = 0, hasActual = false;
   if (!SHRINK.items.length) {
+    SHRINK.selected.clear();
     tb.innerHTML = '<tr><td colspan="6" class="muted" style="text-align:center;padding:42px 12px">暂无待压缩视频。点击上方「从媒体库挑选」或「添加外部文件」，也可在「原文件」勾选后点「🗜 压缩」。</td></tr>';
   } else {
     tb.innerHTML = SHRINK.items.map(it => {
@@ -12639,13 +13356,877 @@ function _shrinkRenderLibModal() {
   });
   $("#shrink-open-tasks")?.addEventListener("click", () => switchView("tasks"));
 
-  // 原文件页一键「🗜 压缩」快捷入口
+  // 原文件页一键「🗜 压缩」「✂ 裁剪」快捷入口
   $("#btn-shrink-selected")?.addEventListener("click", async () => {
     const ids = [...st.sel];
     if (!ids.length) { alert("请先在列表中勾选要压缩的视频"); return; }
     await switchView("shrink");
     await shrinkAddTargets({ videoIds: ids });
   });
+  $("#btn-trim-selected")?.addEventListener("click", async () => {
+    const ids = [...st.sel];
+    if (!ids.length) { alert("请先在列表中勾选要裁剪的视频"); return; }
+    await switchView("trim");
+    await trimAddTargets({ videoIds: ids });
+  });
+})();
+
+// =========================================================================
+// 视频裁剪（可视化缩略图时间框精准剪辑 + 独立片段导出 / 原片覆盖 + Funscript 联动）
+// =========================================================================
+const TRIM = {
+  items: [],         // [{path, name, video_id, direct_video, size_bytes, duration, width, height, fps, video_codec, has_audio, is_hdr, has_bak, bak_duration, script_count, in_sec, out_sec}]
+  selected: new Set(),
+  activePath: null,
+  activeDur: 0,
+  keyframes: [],
+  zoom: 1,
+  loopRange: false,
+  outputMode: "clip", // "clip" | "overwrite"
+  live: null,
+  pollTimer: null,
+  libPicked: new Set(),
+};
+
+function _trimFmtClock(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  const remStr = rem.toFixed(2).padStart(5, "0");
+  if (h > 0) return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${remStr}`;
+  return `${String(m).padStart(2, "0")}:${remStr}`;
+}
+
+function _trimActiveItem() {
+  return TRIM.items.find(x => x.path === TRIM.activePath) || null;
+}
+
+function _trimGetItemRange(it) {
+  const dur = Math.max(0.1, Number(it.duration) || 0);
+  const inS = Math.max(0, Math.min(dur - 0.1, it.in_sec != null ? Number(it.in_sec) : 0));
+  const outS = Math.max(inS + 0.1, Math.min(dur, it.out_sec != null && it.out_sec > 0 ? Number(it.out_sec) : dur));
+  return { dur, inS, outS };
+}
+
+function _trimReleaseVideo() {
+  const v = $("#trim-video");
+  if (!v) return;
+  TRIM.loopRange = false;
+  const lb = $("#trim-btn-loop");
+  if (lb) lb.classList.remove("on");
+  try {
+    v.pause();
+    v.onerror = null;
+    v.removeAttribute("src");
+    v.load();
+  } catch (_) {}
+}
+
+function _trimRenderRuler(dur) {
+  const ruler = $("#trim-tl-ruler");
+  if (!ruler) return;
+  if (dur <= 0) { ruler.innerHTML = ""; return; }
+  const w = ruler.clientWidth || 800;
+  const approxTicks = Math.max(4, Math.min(28, Math.floor(w / 90)));
+  const rawStep = dur / approxTicks;
+  const niceSteps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+  const step = niceSteps.find(x => x >= rawStep) || Math.ceil(rawStep / 60) * 60;
+  let html = "";
+  for (let t = 0; t <= dur + 0.001; t += step) {
+    const pct = Math.min(100, (t / dur) * 100);
+    const lbl = t >= 3600
+      ? `${Math.floor(t / 3600)}:${String(Math.floor((t % 3600) / 60)).padStart(2, "0")}:${String(Math.floor(t % 60)).padStart(2, "0")}`
+      : `${String(Math.floor(t / 60)).padStart(2, "0")}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
+    html += `<span class="trim-tl-tick" style="left:${pct.toFixed(3)}%">${lbl}</span>`;
+  }
+  ruler.innerHTML = html;
+}
+
+function _trimRenderKeyframes(dur) {
+  const host = $("#trim-tl-kfs");
+  if (!host) return;
+  if (!dur || !TRIM.keyframes.length) { host.innerHTML = ""; return; }
+  host.innerHTML = TRIM.keyframes
+    .filter(t => t >= 0 && t <= dur)
+    .map(t => `<i class="trim-tl-kf" style="left:${((t / dur) * 100).toFixed(3)}%"></i>`)
+    .join("");
+}
+
+function _trimSyncTimelineUI(syncInputs = true) {
+  const it = _trimActiveItem();
+  if (!it) return;
+  const { dur, inS, outS } = _trimGetItemRange(it);
+  TRIM.activeDur = dur;
+  const pIn = Math.max(0, Math.min(100, (inS / dur) * 100));
+  const pOut = Math.max(pIn, Math.min(100, (outS / dur) * 100));
+  const box = $("#trim-tl-box");
+  const ml = $("#trim-tl-mask-l");
+  const mr = $("#trim-tl-mask-r");
+  if (box) { box.style.left = pIn.toFixed(4) + "%"; box.style.width = Math.max(0.2, pOut - pIn).toFixed(4) + "%"; }
+  if (ml) { ml.style.left = "0%"; ml.style.width = pIn.toFixed(4) + "%"; }
+  if (mr) { mr.style.right = "0%"; mr.style.width = Math.max(0, 100 - pOut).toFixed(4) + "%"; }
+
+  const clipLen = Math.max(0, outS - inS);
+  const pill = $("#trim-range-pill");
+  if (pill) {
+    pill.textContent = `保留选区：${_trimFmtClock(inS)} → ${_trimFmtClock(outS)} ｜ 导出片长 ${clipLen.toFixed(2)}s`;
+  }
+  if (syncInputs) {
+    const inpIn = $("#trim-in-sec");
+    const inpOut = $("#trim-out-sec");
+    if (inpIn && document.activeElement !== inpIn) inpIn.value = String(Math.round(inS * 100) / 100);
+    if (inpOut && document.activeElement !== inpOut) inpOut.value = String(Math.round(outS * 100) / 100);
+  }
+}
+
+function _trimSyncPlayhead() {
+  const v = $("#trim-video");
+  const head = $("#trim-tl-head");
+  const cl = $("#trim-pv-clock");
+  const it = _trimActiveItem();
+  if (!v || !it) return;
+  const dur = (Number(v.duration) > 0 ? Number(v.duration) : it.duration) || 0;
+  const cur = Number(v.currentTime) || 0;
+  if (head && dur > 0) head.style.left = Math.max(0, Math.min(100, (cur / dur) * 100)).toFixed(4) + "%";
+  if (cl) cl.textContent = `${_trimFmtClock(cur)} / ${_trimFmtClock(dur)}`;
+  if (TRIM.loopRange && !v.paused) {
+    const { inS, outS } = _trimGetItemRange(it);
+    if (cur >= outS - 0.03) {
+      v.currentTime = inS;
+    }
+  }
+}
+
+function _trimLoadPreview(item, cacheBust = false) {
+  const v = $("#trim-video");
+  const empty = $("#trim-player-empty");
+  const tl = $("#trim-tl-outer");
+  if (!item) {
+    TRIM.activePath = null;
+    TRIM.activeDur = 0;
+    TRIM.keyframes = [];
+    _trimReleaseVideo();
+    if (v) v.style.display = "none";
+    if (tl) tl.style.display = "none";
+    if (empty) empty.style.display = "";
+    return;
+  }
+  TRIM.activePath = item.path;
+  TRIM.activeDur = Number(item.duration) || 0;
+  TRIM.keyframes = [];
+  TRIM.loopRange = false;
+  $("#trim-btn-loop")?.classList.remove("on");
+  if (empty) empty.style.display = "none";
+  if (v) v.style.display = "";
+  if (tl) tl.style.display = "";
+  $("#trim-pv-name").textContent = item.name;
+  $("#trim-pv-name").title = item.path;
+
+  // 默认选区：整段视频 [0, duration]（若之前用户调过则保留）
+  if (item.in_sec == null) item.in_sec = 0;
+  if (item.out_sec == null || item.out_sec <= 0) item.out_sec = Number(item.duration) || 0;
+
+  const fallback = item.video_id
+    ? (`/api/video/${item.video_id}` + (cacheBust ? `?_t=${Date.now()}` : ""))
+    : (`/api/trim/stream?path=${encodeURIComponent(item.path)}` + (cacheBust ? `&_t=${Date.now()}` : ""));
+  const direct = (window._WV2_DIRECT_OK && item.direct_video)
+    ? (item.direct_video + (cacheBust ? `?_t=${Date.now()}` : ""))
+    : "";
+  const url = direct || fallback;
+  v.onerror = (url !== fallback) ? () => { v.onerror = null; v.src = fallback; } : null;
+  v.src = url;
+
+  // 异步加载水平缩略图条与关键帧刻度
+  const strip = $("#trim-tl-strip");
+  if (strip) {
+    strip.style.opacity = "0.25";
+    strip.onload = () => { strip.style.opacity = "0.92"; };
+    strip.src = `/api/trim/filmstrip?path=${encodeURIComponent(item.path)}&count=18` + (cacheBust ? `&_t=${Date.now()}` : "");
+  }
+  const reqPath = item.path;
+  api(`/api/trim/keyframes?path=${encodeURIComponent(item.path)}`).then(r => {
+    if (TRIM.activePath !== reqPath) return;
+    TRIM.keyframes = (r && r.ok && Array.isArray(r.keyframes)) ? r.keyframes : [];
+    _trimRenderKeyframes(TRIM.activeDur);
+  }).catch(() => {});
+
+  _trimApplyZoom(TRIM.zoom);
+  _trimRenderRuler(TRIM.activeDur);
+  _trimRenderKeyframes(TRIM.activeDur);
+  _trimSyncTimelineUI(true);
+  _trimSyncPlayhead();
+  trimRenderTable();
+}
+
+function _trimApplyZoom(z) {
+  TRIM.zoom = Math.max(1, Math.min(10, Number(z) || 1));
+  const inner = $("#trim-tl-inner");
+  const zv = $("#trim-tl-zoom-v");
+  if (inner) inner.style.width = (TRIM.zoom * 100).toFixed(0) + "%";
+  if (zv) zv.textContent = `${TRIM.zoom % 1 === 0 ? TRIM.zoom.toFixed(0) : TRIM.zoom.toFixed(1)}×`;
+  _trimRenderRuler(TRIM.activeDur);
+}
+
+function _trimSnapToKeyframe(sec, dur, trackWidth) {
+  if (!$("#trim-snap-kf")?.checked || !TRIM.keyframes.length || dur <= 0 || trackWidth <= 0) return sec;
+  const pxPerSec = trackWidth / dur;
+  const maxDeltaSec = 10 / Math.max(0.001, pxPerSec);
+  let best = sec;
+  let bestDist = maxDeltaSec;
+  for (const kf of TRIM.keyframes) {
+    const d = Math.abs(kf - sec);
+    if (d <= bestDist) { bestDist = d; best = kf; }
+  }
+  return best;
+}
+
+function trimRenderTable() {
+  const tb = $("#trim-tbody");
+  if (!tb) return;
+  const liveItems = (TRIM.live && TRIM.live.items) || {};
+
+  const trimPathSet = new Set(TRIM.items.map(x => x.path));
+  for (const p of [...TRIM.selected]) { if (!trimPathSet.has(p)) TRIM.selected.delete(p); }
+  if (!TRIM.items.length) {
+    TRIM.selected.clear();
+    tb.innerHTML = '<tr><td colspan="5" class="muted" style="text-align:center;padding:34px 12px">暂无待裁剪视频。点击上方「从媒体库挑选」或「添加外部文件」，也可在「原文件」勾选后点「✂ 裁剪」。</td></tr>';
+    $("#trim-list-stat").textContent = "共 0 个视频";
+    const ra = $("#trim-restore-all");
+    if (ra) ra.style.display = "none";
+    const allCk = $("#trim-check-all");
+    if (allCk) { allCk.checked = false; allCk.indeterminate = false; }
+    return;
+  }
+
+  let bakCount = 0;
+  let scriptTotal = 0;
+  tb.innerHTML = TRIM.items.map((it) => {
+    const lv = liveItems[it.path] || null;
+    const hasBak = (lv && lv.has_bak !== undefined) ? !!lv.has_bak : !!it.has_bak;
+    if (hasBak) bakCount++;
+    if (it.script_count > 0) scriptTotal++;
+
+    const { dur, inS, outS } = _trimGetItemRange(it);
+    const clipLen = Math.max(0, outS - inS);
+    const isTrimmedRange = inS > 0.01 || (dur - outS) > 0.01;
+    const rangeHtml = isTrimmedRange
+      ? `<div style="color:#8ab4ff;font-weight:600">${_trimFmtClock(inS)} → ${_trimFmtClock(outS)}</div><div class="muted" style="font-size:11px">片长 ${clipLen.toFixed(2)}s</div>`
+      : `<div class="muted">全片（请拖动上方选框）</div><div class="muted" style="font-size:11px">${dur.toFixed(1)}s</div>`;
+
+    let stateHtml = '<span class="muted">待剪辑</span>';
+    if (lv) {
+      if (lv.state === "running") {
+        const spd = lv.speed > 0 ? ` · ${lv.speed.toFixed(1)}x` : "";
+        stateHtml = `<div style="color:var(--accent);font-weight:600">${lv.percent || 0}%${spd}</div><div class="shrink-mini-bar"><i style="width:${lv.percent || 0}%"></i></div>`;
+      } else if (lv.state === "done") {
+        const scTxt = lv.scripts_shifted ? ` · 同步${lv.scripts_shifted}脚本` : "";
+        const isClipDone = lv.output_mode === "clip" && lv.out_name;
+        stateHtml = `<div style="color:var(--ok);font-weight:600">✓ ${isClipDone ? "已导出片段" : `${lv.src_duration}s → ${lv.out_duration}s`} (${lv.out_duration}s)</div>`
+          + `<div class="muted" style="font-size:11px">${esc(lv.encoder_label || "")} · ${lv.seconds}s${scTxt}</div>`
+          + (isClipDone ? `<div class="muted" style="font-size:11px;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(lv.out_path || "")}">📄 ${esc(lv.out_name)}</div>` : "")
+          + (lv.warning ? `<div style="color:var(--warn);font-size:11px">⚠ ${esc(lv.warning)}</div>` : "");
+      } else if (lv.state === "restored") {
+        stateHtml = `<div style="color:var(--ok)">↩ ${esc(lv.warning || "已还原原片")}</div>`;
+      } else if (lv.state === "failed") {
+        stateHtml = `<div style="color:var(--bad)" title="${esc(lv.error || "")}">✗ ${esc((lv.error || "失败").split("\n")[0].slice(0, 48))}</div>`;
+      } else if (lv.state === "canceled") {
+        stateHtml = `<div style="color:var(--warn)">已取消</div>`;
+      } else if (lv.state === "pending") {
+        stateHtml = `<span class="muted">排队中…</span>`;
+      }
+    }
+    const openOutBtn = (lv && lv.state === "done" && lv.out_path)
+      ? `<button type="button" class="ghost small trim-row-open" data-out="${esc(lv.out_path)}" style="padding:2px 7px;font-size:11px">📂 定位</button>`
+      : "";
+    const actionsHtml = `<div class="row" style="gap:4px;margin-top:4px">`
+      + `<button type="button" class="ghost small trim-row-pv" data-path="${esc(it.path)}" style="padding:2px 7px;font-size:11px">▶ 载入</button>`
+      + openOutBtn
+      + (hasBak ? `<button type="button" class="ghost small trim-row-restore" data-path="${esc(it.path)}" style="padding:2px 7px;font-size:11px;color:var(--warn);border-color:rgba(255,180,84,.4)" title="用 .bak 还原原片并恢复关联脚本">↩ 还原</button>` : "")
+      + `</div>`;
+
+    const checked = TRIM.selected.has(it.path) ? " checked" : "";
+    const activeCls = TRIM.activePath === it.path ? ' class="trim-row-active"' : '';
+    const bakBadge = hasBak ? `<span class="trim-bak-badge" title="存在 .bak 原片备份">.bak</span>` : "";
+    const fsBadge = it.script_count > 0 ? `<span class="trim-fs-badge" title="关联 ${it.script_count} 个 Funscript 文件">脚本×${it.script_count}</span>` : "";
+    const hdrBadge = it.is_hdr ? '<span class="shrink-chip warn" style="padding:0 5px;font-size:10px;margin-left:4px">HDR</span>' : "";
+    const audioTag = it.has_audio ? "" : ' · <span style="color:var(--warn)">无音轨</span>';
+    return `<tr data-path="${esc(it.path)}"${activeCls}>
+      <td><input type="checkbox" class="trim-ck" data-path="${esc(it.path)}"${checked}></td>
+      <td>
+        <div class="shrink-name" title="${esc(it.path)}">${esc(it.name)}${bakBadge}${fsBadge}${hdrBadge}</div>
+        <div class="muted" style="font-size:11px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.path)}</div>
+      </td>
+      <td style="white-space:nowrap;font-variant-numeric:tabular-nums">
+        <div><b>${dur.toFixed(1)}s</b> · ${_shFmtBytes(it.size_bytes)}</div>
+        <div class="muted" style="font-size:11px">${it.width}×${it.height} · ${esc((it.video_codec || "").toUpperCase())}${audioTag}</div>
+      </td>
+      <td style="white-space:nowrap;font-variant-numeric:tabular-nums">${rangeHtml}</td>
+      <td>${stateHtml}${actionsHtml}</td>
+    </tr>`;
+  }).join("");
+
+  $("#trim-list-stat").textContent = `共 ${TRIM.items.length} 个视频`
+    + (bakCount ? ` · 含 .bak 备份 ${bakCount} 个` : "")
+    + (scriptTotal ? ` · 关联脚本 ${scriptTotal} 个` : "");
+  const ra = $("#trim-restore-all");
+  if (ra) {
+    if (bakCount > 0 && !(TRIM.live && TRIM.live.running)) {
+      ra.style.display = "";
+      ra.textContent = `↩ 批量用 .bak 还原 (${bakCount})`;
+    } else {
+      ra.style.display = "none";
+    }
+  }
+  const allCk = $("#trim-check-all");
+  if (allCk) allCk.checked = TRIM.items.length > 0 && TRIM.items.every(x => TRIM.selected.has(x.path));
+}
+
+async function trimAddTargets({ videoIds = [], paths = [] }) {
+  const tip = $("#trim-probe-tip");
+  if (tip) tip.textContent = "正在探测视频规格与 .bak 备份…";
+  try {
+    const r = await post("/api/trim/probe", { video_ids: videoIds, paths });
+    if (!r || !r.ok) { alert((r && r.error) || "探测视频失败"); return; }
+    const existing = new Set(TRIM.items.map(x => x.path.toLowerCase()));
+    let added = 0;
+    let firstAdded = null;
+    for (const it of (r.items || [])) {
+      const k = it.path.toLowerCase();
+      if (!existing.has(k)) {
+        existing.add(k);
+        it.in_sec = 0;
+        it.out_sec = Number(it.duration) || 0;
+        TRIM.items.push(it);
+        if (!firstAdded) firstAdded = it;
+        added++;
+      }
+    }
+    if (r.errors && r.errors.length) {
+      alert(`部分文件探测失败（${r.errors.length} 个）：\n` + r.errors.slice(0, 5).map(e => `${e.path}: ${e.error}`).join("\n"));
+    }
+    if (tip) tip.textContent = added > 0 ? `已添加 ${added} 个视频` : "所选视频已在列表中";
+    trimRenderTable();
+    if (firstAdded) _trimLoadPreview(firstAdded, false);
+  } finally {
+    setTimeout(() => { const t = $("#trim-probe-tip"); if (t && t.textContent.startsWith("正在")) t.textContent = ""; }, 4000);
+  }
+}
+
+async function trimPollStatus() {
+  try {
+    const r = await api("/api/trim/status");
+    if (!r || !r.ok) return;
+    TRIM.live = r;
+    const running = !!r.running;
+    $("#trim-start-btn").disabled = running;
+    $("#trim-cancel-btn").disabled = !running;
+    const total = Number(r.total_files) || 0;
+    let avgPct = 0;
+    if (total > 0) {
+      const vals = Object.values(r.items || {});
+      const sumPct = vals.reduce((s, x) => s + (x.state === "done" ? 100 : (Number(x.percent) || 0)), 0);
+      avgPct = Math.round(sumPct / total);
+    }
+    const bar = $("#trim-overall-bar");
+    if (bar) bar.style.width = (running ? avgPct : (total > 0 && r.done_files >= total ? 100 : 0)) + "%";
+    const line = $("#trim-status-line");
+    if (line) {
+      if (running) {
+        line.textContent = `裁剪中：已完成 ${r.done_files}/${total} · 成功 ${r.ok_count} · 失败 ${r.fail_count}`;
+      } else if (total > 0 && r.done_files > 0) {
+        line.textContent = `上次裁剪完成：成功 ${r.ok_count}、失败 ${r.fail_count}`;
+      } else {
+        line.textContent = "就绪";
+      }
+    }
+    for (const it of TRIM.items) {
+      const lv = r.items && r.items[it.path];
+      if (lv && lv.state === "done" && lv.output_mode === "overwrite") {
+        if (lv.out_duration > 0) {
+          it.duration = lv.out_duration;
+          it.in_sec = 0;
+          it.out_sec = lv.out_duration;
+        }
+        if (lv.out_bytes > 0) it.size_bytes = lv.out_bytes;
+        if (lv.has_bak !== undefined) it.has_bak = !!lv.has_bak;
+      }
+    }
+    trimRenderTable();
+    if (running) {
+      if (!TRIM.pollTimer) TRIM.pollTimer = setInterval(trimPollStatus, 500);
+    } else if (TRIM.pollTimer) {
+      clearInterval(TRIM.pollTimer);
+      TRIM.pollTimer = null;
+      markDataDirty("library", "music");
+      poll();
+    }
+  } catch (_) {}
+}
+
+async function trimEnterView() {
+  trimRenderTable();
+  await trimPollStatus();
+}
+
+function trimRenderLibModal() {
+  const host = $("#trim-lib-list");
+  if (!host) return;
+  const q = ($("#trim-lib-search")?.value || "").trim().toLowerCase();
+  const list = (st.videos || []).filter(v => {
+    if (!q) return true;
+    return (v.name || "").toLowerCase().includes(q) || (v.music_group_name || "").toLowerCase().includes(q);
+  });
+  if (!list.length) {
+    host.innerHTML = '<div class="muted" style="text-align:center;padding:30px">没有匹配的视频</div>';
+    return;
+  }
+  host.innerHTML = list.map(v => {
+    const ck = TRIM.libPicked.has(v.id) ? " checked" : "";
+    const meta = `${(Number(v.duration) || 0).toFixed(1)}s · ${_shFmtBytes(v.file_size)}`
+      + (v.funscript_count ? ` · 脚本×${v.funscript_count}` : "");
+    return `<label class="shrink-lib-row" data-vid="${v.id}">
+      <input type="checkbox" class="trim-lib-ck" data-vid="${v.id}"${ck}>
+      <span class="slr-name" title="${esc(v.name)}">${esc(v.name)}</span>
+      <span class="slr-meta">${meta}</span>
+    </label>`;
+  }).join("");
+  $("#trim-lib-sel-info").textContent = `已选 ${TRIM.libPicked.size} 个（共 ${list.length} 个匹配）`;
+}
+
+async function _trimRestorePaths(paths) {
+  if (!paths.length) return;
+  if (!confirm(`确定用 .bak 备份还原这 ${paths.length} 个视频为原片吗？（若裁剪时同步过 Funscript，也会一并恢复）`)) return;
+  _trimReleaseVideo();
+  const payloadItems = paths.map(p => {
+    const it = TRIM.items.find(x => x.path === p);
+    return { path: p, video_id: it ? (it.video_id ?? null) : null };
+  });
+  const r = await post("/api/trim/restore", { items: payloadItems, restore_scripts: true });
+  if (!r || !r.ok) {
+    alert((r && r.error) || "还原失败");
+    return;
+  }
+  for (const res of (r.results || [])) {
+    if (res.ok) {
+      const it = TRIM.items.find(x => x.path === res.path);
+      if (it) {
+        it.has_bak = false;
+        if (res.duration) { it.duration = res.duration; it.in_sec = 0; it.out_sec = res.duration; }
+        if (res.size_bytes) it.size_bytes = res.size_bytes;
+      }
+    }
+  }
+  markDataDirty("library", "music");
+  await trimPollStatus();
+  const act = _trimActiveItem();
+  if (act) _trimLoadPreview(act, true);
+  const failMsgs = (r.results || []).filter(x => !x.ok).map(x => `${x.path}: ${x.error}`);
+  let msg = `已还原 ${r.restored_count || 0} 个视频为原片。`;
+  if (failMsgs.length) msg += `\n失败 ${failMsgs.length} 个：\n` + failMsgs.join("\n");
+  alert(msg);
+}
+
+(function initTrimUI() {
+  const tv = $("#trim-video");
+  const playBtn = $("#trim-btn-play");
+  const syncPlayBtn = () => {
+    if (!playBtn || !tv) return;
+    playBtn.textContent = tv.paused ? "▶ 播放" : "⏸ 暂停";
+  };
+  tv?.addEventListener("timeupdate", _trimSyncPlayhead);
+  tv?.addEventListener("seeked", _trimSyncPlayhead);
+  tv?.addEventListener("play", syncPlayBtn);
+  tv?.addEventListener("pause", syncPlayBtn);
+  tv?.addEventListener("loadedmetadata", () => {
+    const it = _trimActiveItem();
+    if (it && Number(tv.duration) > 0) {
+      const realDur = Number(tv.duration);
+      const wasFull = !it.out_sec || Math.abs(it.out_sec - it.duration) < 0.25;
+      it.duration = realDur;
+      if (wasFull || it.out_sec > realDur) it.out_sec = realDur;
+      TRIM.activeDur = realDur;
+      _trimRenderRuler(realDur);
+      _trimRenderKeyframes(realDur);
+      _trimSyncTimelineUI(true);
+    }
+    _trimSyncPlayhead();
+  });
+  tv?.addEventListener("click", () => { if (tv.paused) tv.play().catch(() => {}); else tv.pause(); });
+
+  playBtn?.addEventListener("click", () => {
+    if (!tv || !TRIM.activePath) return;
+    if (tv.paused) tv.play().catch(() => {});
+    else tv.pause();
+  });
+  $("#trim-btn-loop")?.addEventListener("click", () => {
+    const it = _trimActiveItem();
+    if (!tv || !it) return;
+    TRIM.loopRange = !TRIM.loopRange;
+    $("#trim-btn-loop").classList.toggle("on", TRIM.loopRange);
+    if (TRIM.loopRange) {
+      const { inS, outS } = _trimGetItemRange(it);
+      if (tv.currentTime < inS || tv.currentTime >= outS - 0.05) tv.currentTime = inS;
+      tv.play().catch(() => {});
+    }
+  });
+
+  const stepBy = (delta) => {
+    const it = _trimActiveItem();
+    if (!tv || !it) return;
+    tv.pause();
+    const dur = (Number(tv.duration) > 0 ? Number(tv.duration) : it.duration) || 0;
+    tv.currentTime = Math.max(0, Math.min(dur, (Number(tv.currentTime) || 0) + delta));
+    _trimSyncPlayhead();
+  };
+  const frameStep = () => {
+    const it = _trimActiveItem();
+    const fps = (it && it.fps > 1 && it.fps <= 240) ? it.fps : 30;
+    return 1.0 / fps;
+  };
+  $("#trim-step-m1s")?.addEventListener("click", () => stepBy(-1));
+  $("#trim-step-p1s")?.addEventListener("click", () => stepBy(1));
+  $("#trim-step-m1f")?.addEventListener("click", () => stepBy(-frameStep()));
+  $("#trim-step-p1f")?.addEventListener("click", () => stepBy(frameStep()));
+
+  // 时间轴拖拽交互（左柄调开头 / 右柄调结束 / 选框中间整体平移 / 标尺与空白处跳转播放头）
+  const track = $("#trim-tl-track");
+  const ruler = $("#trim-tl-ruler");
+  const tip = $("#trim-tl-tip");
+  let drag = null; // { kind: 'in'|'out'|'move'|'seek', startX, initIn, initOut }
+
+  const secFromClientX = (clientX) => {
+    const rect = track.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    return ratio * TRIM.activeDur;
+  };
+  const showTip = (sec) => {
+    if (!tip || !TRIM.activeDur) return;
+    const pct = Math.max(4, Math.min(96, (sec / TRIM.activeDur) * 100));
+    tip.style.left = pct.toFixed(2) + "%";
+    tip.textContent = _trimFmtClock(sec);
+    tip.style.display = "block";
+  };
+  const hideTip = () => { if (tip) tip.style.display = "none"; };
+
+  const startDrag = (kind, e) => {
+    const it = _trimActiveItem();
+    if (!it || !TRIM.activeDur) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const { inS, outS } = _trimGetItemRange(it);
+    drag = { kind, startX: e.clientX, initIn: inS, initOut: outS };
+    if (kind === "in") $("#trim-h-in")?.classList.add("dragging");
+    if (kind === "out") $("#trim-h-out")?.classList.add("dragging");
+    if (kind === "seek" && tv) {
+      const t = secFromClientX(e.clientX);
+      tv.currentTime = t;
+      showTip(t);
+      _trimSyncPlayhead();
+    }
+  };
+  $("#trim-h-in")?.addEventListener("pointerdown", (e) => startDrag("in", e));
+  $("#trim-h-out")?.addEventListener("pointerdown", (e) => startDrag("out", e));
+  $("#trim-tl-box")?.addEventListener("pointerdown", (e) => {
+    if (e.target.closest(".trim-tl-handle")) return;
+    startDrag("move", e);
+  });
+  track?.addEventListener("pointerdown", (e) => {
+    if (e.target.closest("#trim-tl-box")) return;
+    startDrag("seek", e);
+  });
+  ruler?.addEventListener("pointerdown", (e) => startDrag("seek", e));
+
+  window.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    const it = _trimActiveItem();
+    if (!it || !TRIM.activeDur || !track) return;
+    const rect = track.getBoundingClientRect();
+    const dur = TRIM.activeDur;
+    if (drag.kind === "seek") {
+      const t = secFromClientX(e.clientX);
+      if (tv) tv.currentTime = t;
+      showTip(t);
+      _trimSyncPlayhead();
+      return;
+    }
+    if (drag.kind === "in") {
+      let t = secFromClientX(e.clientX);
+      t = _trimSnapToKeyframe(t, dur, rect.width);
+      t = Math.max(0, Math.min(drag.initOut - 0.3, t));
+      it.in_sec = Math.round(t * 100) / 100;
+      if (tv) { tv.pause(); tv.currentTime = it.in_sec; }
+      showTip(it.in_sec);
+      _trimSyncTimelineUI(true);
+      _trimSyncPlayhead();
+      trimRenderTable();
+      return;
+    }
+    if (drag.kind === "out") {
+      let t = secFromClientX(e.clientX);
+      t = _trimSnapToKeyframe(t, dur, rect.width);
+      t = Math.max(drag.initIn + 0.3, Math.min(dur, t));
+      it.out_sec = Math.round(t * 100) / 100;
+      if (tv) { tv.pause(); tv.currentTime = it.out_sec; }
+      showTip(it.out_sec);
+      _trimSyncTimelineUI(true);
+      _trimSyncPlayhead();
+      trimRenderTable();
+      return;
+    }
+    if (drag.kind === "move") {
+      const span = drag.initOut - drag.initIn;
+      const dt = ((e.clientX - drag.startX) / Math.max(1, rect.width)) * dur;
+      let nIn = Math.max(0, Math.min(dur - span, drag.initIn + dt));
+      nIn = _trimSnapToKeyframe(nIn, dur, rect.width);
+      nIn = Math.max(0, Math.min(dur - span, nIn));
+      it.in_sec = Math.round(nIn * 100) / 100;
+      it.out_sec = Math.round((nIn + span) * 100) / 100;
+      if (tv) { tv.pause(); tv.currentTime = it.in_sec; }
+      showTip(it.in_sec);
+      _trimSyncTimelineUI(true);
+      _trimSyncPlayhead();
+      trimRenderTable();
+    }
+  });
+  window.addEventListener("pointerup", () => {
+    if (!drag) return;
+    $("#trim-h-in")?.classList.remove("dragging");
+    $("#trim-h-out")?.classList.remove("dragging");
+    hideTip();
+    drag = null;
+  });
+
+  // 键盘快捷键（仅在裁剪页且未聚焦输入框时生效）
+  window.addEventListener("keydown", (e) => {
+    if (st.activeView !== "trim" || !TRIM.activePath) return;
+    if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+    if (e.code === "Space") { e.preventDefault(); playBtn?.click(); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); stepBy(e.shiftKey ? -1 : -frameStep()); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); stepBy(e.shiftKey ? 1 : frameStep()); }
+    else if (e.key === "i" || e.key === "I") { e.preventDefault(); $("#trim-mark-start")?.click(); }
+    else if (e.key === "o" || e.key === "O") { e.preventDefault(); $("#trim-mark-end")?.click(); }
+  });
+
+  $("#trim-tl-zoom")?.addEventListener("input", (e) => _trimApplyZoom(e.target.value));
+  $("#trim-tl-scroll")?.addEventListener("wheel", (e) => {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    const nz = Math.max(1, Math.min(10, TRIM.zoom + (e.deltaY < 0 ? 0.5 : -0.5)));
+    $("#trim-tl-zoom").value = String(nz);
+    _trimApplyZoom(nz);
+  }, { passive: false });
+
+  $("#trim-mark-start")?.addEventListener("click", () => {
+    const it = _trimActiveItem();
+    if (!tv || !it) return;
+    const { outS } = _trimGetItemRange(it);
+    const cur = Math.max(0, Math.min(outS - 0.3, Math.round((Number(tv.currentTime) || 0) * 100) / 100));
+    it.in_sec = cur;
+    _trimSyncTimelineUI(true);
+    trimRenderTable();
+  });
+  $("#trim-mark-end")?.addEventListener("click", () => {
+    const it = _trimActiveItem();
+    if (!tv || !it) return;
+    const { dur, inS } = _trimGetItemRange(it);
+    const cur = Math.max(inS + 0.3, Math.min(dur, Math.round((Number(tv.currentTime) || 0) * 100) / 100));
+    it.out_sec = cur;
+    _trimSyncTimelineUI(true);
+    trimRenderTable();
+  });
+  $("#trim-mark-reset")?.addEventListener("click", () => {
+    const it = _trimActiveItem();
+    if (!it) return;
+    it.in_sec = 0;
+    it.out_sec = Number(it.duration) || 0;
+    _trimSyncTimelineUI(true);
+    trimRenderTable();
+  });
+
+  $("#trim-in-sec")?.addEventListener("input", () => {
+    const it = _trimActiveItem();
+    if (!it) return;
+    const { outS } = _trimGetItemRange(it);
+    const v = Math.max(0, Math.min(outS - 0.3, parseFloat($("#trim-in-sec").value || "0") || 0));
+    it.in_sec = Math.round(v * 100) / 100;
+    if (tv) { tv.pause(); tv.currentTime = it.in_sec; }
+    _trimSyncTimelineUI(false);
+    _trimSyncPlayhead();
+    trimRenderTable();
+  });
+  $("#trim-out-sec")?.addEventListener("input", () => {
+    const it = _trimActiveItem();
+    if (!it) return;
+    const { dur, inS } = _trimGetItemRange(it);
+    const raw = parseFloat($("#trim-out-sec").value || "0") || 0;
+    const v = raw <= 0 ? dur : Math.max(inS + 0.3, Math.min(dur, raw));
+    it.out_sec = Math.round(v * 100) / 100;
+    if (tv) { tv.pause(); tv.currentTime = it.out_sec; }
+    _trimSyncTimelineUI(false);
+    _trimSyncPlayhead();
+    trimRenderTable();
+  });
+
+  // 输出模式切换（导出独立片段 vs 覆盖原片）
+  $("#trim-outmode-group")?.addEventListener("click", (e) => {
+    const lbl = e.target.closest("label[data-mode]");
+    if (!lbl) return;
+    TRIM.outputMode = lbl.dataset.mode === "overwrite" ? "overwrite" : "clip";
+    document.querySelectorAll("#trim-outmode-group label").forEach(el => {
+      const on = el.dataset.mode === TRIM.outputMode;
+      el.classList.toggle("on", on);
+      const radio = el.querySelector("input[type=radio]");
+      if (radio) radio.checked = on;
+    });
+    const bakRow = $("#trim-keep-bak-row");
+    if (bakRow) bakRow.style.display = TRIM.outputMode === "overwrite" ? "" : "none";
+    const startBtn = $("#trim-start-btn");
+    if (startBtn) startBtn.textContent = TRIM.outputMode === "clip" ? "✂ 导出所选片段" : "✂ 覆盖裁剪原片";
+  });
+
+  $("#trim-check-all")?.addEventListener("change", (e) => {
+    if (e.target.checked) TRIM.items.forEach(x => TRIM.selected.add(x.path));
+    else TRIM.selected.clear();
+    trimRenderTable();
+  });
+  $("#trim-tbody")?.addEventListener("change", (e) => {
+    const ck = e.target.closest(".trim-ck");
+    if (!ck) return;
+    const p = ck.dataset.path;
+    if (ck.checked) TRIM.selected.add(p); else TRIM.selected.delete(p);
+    trimRenderTable();
+  });
+  $("#trim-tbody")?.addEventListener("click", async (e) => {
+    const ob = e.target.closest(".trim-row-open");
+    if (ob) {
+      e.stopPropagation();
+      await post("/api/shrink/open_file", { path: ob.dataset.out });
+      return;
+    }
+    const rb = e.target.closest(".trim-row-restore");
+    if (rb) {
+      e.stopPropagation();
+      await _trimRestorePaths([rb.dataset.path]);
+      return;
+    }
+    const pb = e.target.closest(".trim-row-pv");
+    if (pb) {
+      e.stopPropagation();
+      const it = TRIM.items.find(x => x.path === pb.dataset.path);
+      if (it) _trimLoadPreview(it, true);
+      return;
+    }
+    if (e.target.closest("input,button")) return;
+    const tr = e.target.closest("tr[data-path]");
+    if (tr) {
+      const it = TRIM.items.find(x => x.path === tr.dataset.path);
+      if (it) _trimLoadPreview(it, false);
+    }
+  });
+
+  $("#trim-add-lib")?.addEventListener("click", async () => {
+    if (!st.videos.length || st.dirty.library) await refreshLibrary();
+    TRIM.libPicked.clear();
+    $("#trim-lib-modal").style.display = "flex";
+    trimRenderLibModal();
+  });
+  const closeLib = () => { $("#trim-lib-modal").style.display = "none"; };
+  $("#trim-lib-close")?.addEventListener("click", closeLib);
+  $("#trim-lib-cancel")?.addEventListener("click", closeLib);
+  $("#trim-lib-search")?.addEventListener("input", trimRenderLibModal);
+  $("#trim-lib-clear")?.addEventListener("click", () => { TRIM.libPicked.clear(); trimRenderLibModal(); });
+  $("#trim-lib-list")?.addEventListener("change", (e) => {
+    const ck = e.target.closest(".trim-lib-ck");
+    if (!ck) return;
+    const vid = parseInt(ck.dataset.vid, 10);
+    if (ck.checked) TRIM.libPicked.add(vid); else TRIM.libPicked.delete(vid);
+    $("#trim-lib-sel-info").textContent = `已选 ${TRIM.libPicked.size} 个`;
+  });
+  $("#trim-lib-confirm")?.addEventListener("click", async () => {
+    const ids = [...TRIM.libPicked];
+    closeLib();
+    if (ids.length) await trimAddTargets({ videoIds: ids });
+  });
+
+  $("#trim-add-files")?.addEventListener("click", async () => {
+    const r = await post("/api/pick_files", {});
+    if (r && r.ok && r.paths && r.paths.length) await trimAddTargets({ paths: r.paths });
+  });
+
+  $("#trim-rm-sel")?.addEventListener("click", () => {
+    if (!TRIM.selected.size) return;
+    const removingActive = TRIM.activePath && TRIM.selected.has(TRIM.activePath);
+    TRIM.items = TRIM.items.filter(x => !TRIM.selected.has(x.path));
+    TRIM.selected.clear();
+    if (removingActive) _trimLoadPreview(TRIM.items[0] || null, false);
+    trimRenderTable();
+  });
+  $("#trim-clear")?.addEventListener("click", () => {
+    if (TRIM.live && TRIM.live.running) { alert("正在裁剪中，请先取消后再清空"); return; }
+    TRIM.items = [];
+    TRIM.selected.clear();
+    TRIM.live = null;
+    _trimLoadPreview(null);
+    trimRenderTable();
+    $("#trim-status-line").textContent = "就绪";
+    $("#trim-overall-bar").style.width = "0%";
+  });
+
+  $("#trim-restore-all")?.addEventListener("click", async () => {
+    const liveItems = (TRIM.live && TRIM.live.items) || {};
+    const paths = TRIM.items
+      .filter(it => {
+        const lv = liveItems[it.path];
+        return (lv && lv.has_bak !== undefined) ? !!lv.has_bak : !!it.has_bak;
+      })
+      .map(it => it.path);
+    await _trimRestorePaths(paths);
+  });
+
+  $("#trim-start-btn")?.addEventListener("click", async () => {
+    if (!TRIM.items.length) { alert("请先添加待裁剪的视频"); return; }
+    // 计算每个视频的 trim_start / trim_end（只提交已拖动过选框的视频，若仅 1 个视频未拖动则提示）
+    const payloadItems = TRIM.items.map(it => {
+      const { dur, inS, outS } = _trimGetItemRange(it);
+      const tStart = Math.max(0, Math.round(inS * 100) / 100);
+      const tEnd = Math.max(0, Math.round((dur - outS) * 100) / 100);
+      return { path: it.path, video_id: it.video_id ?? null, trim_start: tStart, trim_end: tEnd };
+    }).filter(x => x.trim_start > 0.01 || x.trim_end > 0.01);
+
+    if (!payloadItems.length) {
+      alert("请先拖动上方时间轴蓝色选框的左右手柄（或填写开头/结束秒数）选定要剪辑的区间");
+      return;
+    }
+    if (TRIM.outputMode === "overwrite") {
+      // 覆盖模式必须先释放预览句柄，避免 Windows 文件锁
+      _trimReleaseVideo();
+    }
+    const r = await post("/api/trim/submit", {
+      items: payloadItems,
+      trim_start: 0,
+      trim_end: 0,
+      output_mode: TRIM.outputMode,
+      mode: $("#trim-mode").value,
+      preset: $("#trim-preset").value,
+      keep_bak: !!$("#trim-keep-bak").checked,
+      sync_scripts: !!$("#trim-sync-scripts").checked,
+    });
+    if (!r || !r.ok) { alert((r && r.error) || "提交裁剪任务失败"); return; }
+    $("#trim-start-btn").disabled = true;
+    $("#trim-cancel-btn").disabled = false;
+    $("#trim-status-line").textContent = `已提交裁剪任务 #${r.task_id}…`;
+    beginPolling();
+    await trimPollStatus();
+    if (!TRIM.pollTimer) TRIM.pollTimer = setInterval(trimPollStatus, 500);
+  });
+
+  $("#trim-cancel-btn")?.addEventListener("click", async () => {
+    const tid = TRIM.live && TRIM.live.task_id;
+    await post("/api/tasks/cancel", tid ? { task_id: tid } : {});
+    $("#trim-status-line").textContent = "正在取消裁剪并清理临时文件…";
+  });
+  $("#trim-open-tasks")?.addEventListener("click", () => switchView("tasks"));
 })();
 
 // ---- 启动 ----
