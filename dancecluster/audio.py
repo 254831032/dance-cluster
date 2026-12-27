@@ -177,7 +177,7 @@ def fingerprint(path: str) -> np.ndarray | None:
         return None
     try:
         out = subprocess.run(
-            [exe, "-raw", str(path)], capture_output=True, text=True, timeout=180,
+            [exe, "-raw", str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
             creationflags=_NO_WINDOW,
         ).stdout
     except Exception:

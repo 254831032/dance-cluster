@@ -175,7 +175,7 @@ def _probe_gpu_name() -> str:
     try:
         proc = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=4, creationflags=_NO_WINDOW,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=4, creationflags=_NO_WINDOW,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip().splitlines()[0].strip()

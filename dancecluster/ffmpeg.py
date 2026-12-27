@@ -38,7 +38,7 @@ def _nvenc_available() -> bool:
     try:
         proc = subprocess.run(
             [ffmpeg(), "-hide_banner", "-encoders"],
-            capture_output=True, text=True, timeout=20, creationflags=_NO_WINDOW,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, creationflags=_NO_WINDOW,
         )
         _nvenc_cache = "h264_nvenc" in (proc.stdout or "")
     except Exception:
@@ -80,7 +80,7 @@ def nvenc_warmup() -> None:
                 "-f", "lavfi", "-i", "color=black:size=128x128:rate=5:duration=0.2",
                 "-c:v", "h264_nvenc", "-preset", "p4", "-f", "null", "-",
             ],
-            capture_output=True, text=True, timeout=30, creationflags=_NO_WINDOW,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, creationflags=_NO_WINDOW,
         )
     except Exception:
         pass
@@ -111,7 +111,7 @@ def ffprobe() -> str:
 
 
 def _run(cmd: list[str], timeout: int = 600) -> subprocess.CompletedProcess:
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=_NO_WINDOW)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, creationflags=_NO_WINDOW)
     if proc.returncode != 0:
         tail = "\n".join((proc.stderr or "").strip().splitlines()[-8:])
         raise RuntimeError(f"命令失败({proc.returncode}): {' '.join(cmd)}\n{tail}")

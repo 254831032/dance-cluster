@@ -93,6 +93,8 @@ def _probe_single_encoder(ff_exe: str, codec: str) -> bool:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=20,
             creationflags=_NO_WINDOW,
         )
@@ -107,7 +109,7 @@ def _detect_gpu_name() -> str:
     try:
         proc = subprocess.run(
             ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=8, creationflags=_NO_WINDOW,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8, creationflags=_NO_WINDOW,
         )
         if proc.returncode == 0 and proc.stdout:
             return proc.stdout.strip().splitlines()[0].strip()
@@ -210,7 +212,7 @@ def probe_video(path: str | Path) -> dict:
             ffmod.ffprobe(), "-v", "error",
             "-show_streams", "-show_format", "-of", "json", str(p),
         ],
-        capture_output=True, text=True, timeout=30, creationflags=_NO_WINDOW,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, creationflags=_NO_WINDOW,
     )
     if proc.returncode != 0 or not proc.stdout:
         tail = (proc.stderr or "").strip().splitlines()[-3:]
@@ -783,6 +785,8 @@ def verify_compressed_output(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
         creationflags=_NO_WINDOW,
     )
