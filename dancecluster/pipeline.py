@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import audio, clustering, dtw, features, ffmpeg, funscript, pose, scripts
+from . import audio, clustering, constellation, dtw, features, ffmpeg, funscript, pose, scripts
 from .config import AppConfig, assert_safe_cache_dir
 from .db import Store
 
@@ -222,6 +222,13 @@ def index_video(
                 },
                 tempo=afeat["tempo"],
             )
+            # 顺手提取紧凑星座指纹（约 120ms，失败不影响主流程）
+            try:
+                lm_blob = constellation.extract_video_landmarks(path)
+                if lm_blob:
+                    store.set_landmark(vid, lm_blob)
+            except Exception:
+                pass
 
         # 3) 骨架特征（可选；主流程只做音频时跳过，动作分组时再补）
         if with_pose:
@@ -989,6 +996,35 @@ def _group_incremental(
         gk = existing_map[records[idx].id]
         groups_existing.setdefault(gk, []).append(idx)
 
+    # 轻量星座指纹辅助（仅按组代表建紧凑 CSR 索引，峰值 ~30MB，函数结束立刻释放）：
+    # 1) 多曲合集自动拦截（避免把多首不同曲目串烧合并）；
+    # 2) Chromaprint 漏检的超长偏移(>30s)/循环重播/强配音同曲补救。
+    cs_index = None
+    cs_doc_groups: dict[int, int] = {}
+    cs_group_names: dict[int, str] = {}
+    new_landmarks: dict[int, bytes] = {}
+    multi_bgm_updates: list[tuple[int, int, list[dict]]] = []
+    multi_bgm_new_idx: set[int] = set()
+    try:
+        new_ids_audio = [records[i].id for i in new_idx if audios[i] is not None]
+        if new_ids_audio and existing_idx:
+            new_landmarks = store.get_landmarks_map(new_ids_audio)
+            if new_landmarks:
+                meta_all = store.list_videos_meta()
+                ex_rows = [
+                    r for r in meta_all
+                    if r["id"] in existing_map and not r.get("is_multi_bgm")
+                ]
+                rep_rows = constellation.pick_group_representatives(ex_rows, max_per_group=3)
+                rep_ids = [int(r["id"]) for r in rep_rows]
+                rep_lms = store.get_landmarks_map(rep_ids)
+                if rep_lms:
+                    cs_index = constellation.CSRIndex.build(rep_lms.items())
+                    cs_doc_groups = {int(r["id"]): int(r["music_group"]) for r in rep_rows if int(r["id"]) in rep_lms}
+                    cs_group_names = store.group_names("music")
+    except Exception:
+        cs_index = None
+
     threshold = float(cfg.match.music_threshold)
     new_assignments: dict[int, int] = {}
     unmatched_audio_idx: list[int] = []
@@ -999,6 +1035,21 @@ def _group_incremental(
         if ai is None:
             unmatched_no_audio_idx.append(i)
             continue
+        # 若有星座指纹索引，先做多曲合集检测（同时拿到高置信单曲候选）
+        cs_res = None
+        if cs_index is not None and records[i].id in new_landmarks:
+            qh, qt = constellation.unpack_landmarks(new_landmarks[records[i].id])
+            if qh.size >= 16:
+                cs_res = constellation.detect_bgm_segments(
+                    qh, qt, cs_index, cs_doc_groups, cs_group_names,
+                    duration=float(records[i].duration or 0.0),
+                    exclude_video_id=records[i].id,
+                )
+                if cs_res["is_multi_bgm"]:
+                    multi_bgm_new_idx.add(i)
+                    multi_bgm_updates.append((records[i].id, 1, cs_res["segments"]))
+                    unmatched_audio_idx.append(i)
+                    continue
         best_choice: tuple[int, float, float, int] | None = None
         best_gkey: int | None = None
         for gkey, members in groups_existing.items():
@@ -1022,13 +1073,27 @@ def _group_incremental(
                 if best_choice is None or cand > best_choice:
                     best_choice = cand
                     best_gkey = gkey
+        # Chromaprint 未命中时，用星座指纹高置信兜底（救回 >30s 片头偏移、重播、强配音）
+        if best_gkey is None and cs_res is not None and not cs_res["is_multi_bgm"]:
+            bv = cs_res["best_votes"]
+            sv = max(1, cs_res["second_votes"])
+            if (
+                cs_res["best_group_key"] is not None
+                and bv >= constellation.SINGLE_MATCH_MIN_VOTES
+                and (bv / sv) >= constellation.SINGLE_MATCH_MIN_RATIO
+            ):
+                best_gkey = int(cs_res["best_group_key"])
         if best_gkey is not None:
             new_assignments[i] = best_gkey
         else:
             unmatched_audio_idx.append(i)
 
+    # 立刻释放临时 CSR 索引，保证任务外常驻内存零增长
+    cs_index = None
+    new_landmarks.clear()
+
     # 二轮同批强桥接：刚归入旧组的新视频（例如片头过渡版本）反过来桥接同批剩下的未匹配新视频，
-    # 避免同批导入中「A 连旧组、B 连 A 但未直连旧组」时 B 被拆成单组。
+    # 避免同批导入中「A 连旧组、B 连 A 但未直连旧组」时 B 被拆成单组。（多曲合集禁止桥接）
     if unmatched_audio_idx and new_assignments:
         changed = True
         while changed and unmatched_audio_idx:
@@ -1036,6 +1101,9 @@ def _group_incremental(
             still_unmatched: list[int] = []
             assigned_items = list(new_assignments.items())
             for i in unmatched_audio_idx:
+                if i in multi_bgm_new_idx:
+                    still_unmatched.append(i)
+                    continue
                 ai = audios[i]
                 best_s = 0.0
                 best_gkey: int | None = None
@@ -1060,6 +1128,15 @@ def _group_incremental(
         "SELECT COALESCE(MAX(group_key), 0) FROM groups WHERE group_type = 'music'"
     ).fetchone()[0]
     next_key = max(int(max_v or 0), int(max_g or 0)) + 1
+
+    # 多曲合集各自独立成组，不参与未匹配池互相合并
+    if multi_bgm_new_idx:
+        normal_unmatched = [i for i in unmatched_audio_idx if i not in multi_bgm_new_idx]
+        for i in unmatched_audio_idx:
+            if i in multi_bgm_new_idx:
+                new_assignments[i] = next_key
+                next_key += 1
+        unmatched_audio_idx = normal_unmatched
 
     # 未匹配到现有分组的新视频之间自行聚类，避免同批导入多首同一新歌被拆散
     if len(unmatched_audio_idx) == 1:
@@ -1096,6 +1173,8 @@ def _group_incremental(
     store.set_music_groups(assign_rows)
     store.set_music_states(state_rows)
     store.ensure_groups("music", sorted(set(new_assignments.values())))
+    if multi_bgm_updates:
+        store.set_bgm_segments_batch(multi_bgm_updates)
 
     for i, gk in new_assignments.items():
         music_labels[i] = gk
@@ -1519,3 +1598,215 @@ def export(result: Result, out_dir: str | Path, copy_files: bool = False) -> Pat
             except OSError:
                 shutil.copy2(src, dst)
     return out
+
+
+def backfill_constellation(
+    cfg: AppConfig,
+    only_ids: list[int] | None = None,
+    detect_multi: bool = True,
+    progress=None,
+) -> dict:
+    """后台补提星座指纹并执行全库/指定视频多曲合集检测（不改动任何现有音乐分组）。"""
+    import time
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    store = Store(db_path(cfg))
+    try:
+        if only_ids:
+            meta_map = store.get_meta_by_ids(only_ids)
+            existing_lms = store.get_landmarks_map(list(meta_map.keys()))
+            missing = [
+                r for vid, r in meta_map.items()
+                if r.get("has_audio") and vid not in existing_lms
+            ]
+        else:
+            missing = store.list_ids_missing_landmarks()
+
+        extracted = 0
+        failed = 0
+        total_ext = len(missing)
+        if total_ext > 0:
+            if progress:
+                progress(0, total_ext, f"提取星座指纹 0/{total_ext}", "extracting")
+            workers = min(8, max(2, (os.cpu_count() or 4) // 2))
+            batch: list[tuple[int, bytes | None]] = []
+            last_report = time.monotonic()
+
+            def _extract_one(row: dict) -> tuple[int, bytes | None]:
+                p = Path(row["path"])
+                if not p.is_file():
+                    return int(row["id"]), None
+                return int(row["id"]), constellation.extract_video_landmarks(p)
+
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = {ex.submit(_extract_one, r): r for r in missing}
+                done = 0
+                try:
+                    for fut in as_completed(futs):
+                        vid, blob = fut.result()
+                        done += 1
+                        if blob:
+                            batch.append((vid, blob))
+                            extracted += 1
+                        else:
+                            failed += 1
+                        if len(batch) >= 32:
+                            store.set_landmarks_batch(batch)
+                            batch.clear()
+                        now = time.monotonic()
+                        if progress and (done >= total_ext or now - last_report >= 0.25):
+                            last_report = now
+                            progress(done, total_ext, f"提取星座指纹 {done}/{total_ext}", "extracting")
+                except BaseException:
+                    for f in futs:
+                        f.cancel()
+                    if batch:
+                        store.set_landmarks_batch(batch)
+                    raise
+            if batch:
+                store.set_landmarks_batch(batch)
+
+        multi_count = 0
+        scanned = 0
+        index_mb = 0.0
+        if detect_multi:
+            all_meta = store.list_videos_meta()
+            # 用各组代表构建轻量 CSR 索引（排除已知超长多曲合集，按每组最多 3 个代表 ≈ 33MB 峰值）
+            rep_candidates = [
+                r for r in all_meta
+                if r.get("music_group") is not None
+                and r.get("has_audio")
+                and r.get("status") in ("ok", "no_pose")
+                and not r.get("is_multi_bgm")
+            ]
+            rep_rows = constellation.pick_group_representatives(rep_candidates, max_per_group=3)
+            rep_ids = [int(r["id"]) for r in rep_rows]
+            rep_lms = store.get_landmarks_map(rep_ids)
+            if rep_lms:
+                if progress:
+                    progress(0, 1, f"构建紧凑倒排索引（{len(rep_lms)} 个组代表）…", "grouping")
+                cs_index = constellation.CSRIndex.build(rep_lms.items())
+                index_mb = round(cs_index.memory_mb, 1)
+                doc_groups = {int(r["id"]): int(r["music_group"]) for r in rep_rows if int(r["id"]) in rep_lms}
+                group_names = store.group_names("music")
+
+                if only_ids:
+                    targets = [r for r in all_meta if int(r["id"]) in set(only_ids)]
+                else:
+                    targets = [
+                        r for r in all_meta
+                        if r.get("has_audio") and r.get("status") in ("ok", "no_pose")
+                    ]
+                total_t = len(targets)
+                updates: list[tuple[int, int, list[dict]]] = []
+                last_report = time.monotonic()
+                # 分批读 landmark_blob，保持内存极低
+                for s0 in range(0, total_t, 64):
+                    chunk = targets[s0 : s0 + 64]
+                    c_lms = store.get_landmarks_map([int(r["id"]) for r in chunk])
+                    for r in chunk:
+                        vid = int(r["id"])
+                        blob = c_lms.get(vid)
+                        scanned += 1
+                        if not blob:
+                            continue
+                        qh, qt = constellation.unpack_landmarks(blob)
+                        if qh.size < 16:
+                            continue
+                        res = constellation.detect_bgm_segments(
+                            qh, qt, cs_index, doc_groups, group_names,
+                            duration=float(r.get("duration") or 0.0),
+                            exclude_video_id=vid,
+                        )
+                        is_m = 1 if res["is_multi_bgm"] else 0
+                        segs = res["segments"] if is_m else []
+                        if is_m:
+                            multi_count += 1
+                        # 仅在状态发生变化或明确重扫指定视频时写库
+                        prev_m = int(r.get("is_multi_bgm") or 0)
+                        prev_s = r.get("bgm_segments") or ""
+                        new_s = json.dumps(segs, ensure_ascii=False) if segs else ""
+                        if only_ids or is_m != prev_m or new_s != prev_s:
+                            updates.append((vid, is_m, segs))
+                    now = time.monotonic()
+                    if progress and (scanned >= total_t or now - last_report >= 0.25):
+                        last_report = now
+                        progress(scanned, total_t, f"检测多曲合集 {scanned}/{total_t}（发现 {multi_count} 个）", "grouping")
+                if progress:
+                    progress(total_t, total_t, f"写入 {len(updates)} 条多曲标注…", "finalizing")
+                if updates:
+                    store.set_bgm_segments_batch(updates)
+                # 显式释放索引
+                del cs_index
+
+        stats = store.constellation_stats()
+        return {
+            "extracted": extracted,
+            "failed": failed,
+            "scanned": scanned,
+            "multi_bgm_found": multi_count,
+            "index_mb": index_mb,
+            "stats": stats,
+        }
+    finally:
+        store.close()
+
+
+def detect_single_video_bgm_segments(cfg: AppConfig, video_id: int) -> dict:
+    """即时检测单个视频的多曲分段（按需构建组代表 CSR 索引，约 150ms，用完即释放）。"""
+    store = Store(db_path(cfg))
+    try:
+        row = store.get_meta_by_id(int(video_id))
+        if not row:
+            return {"ok": False, "error": "视频不存在"}
+        blob = store.get_landmark(int(video_id))
+        if not blob:
+            p = Path(row["path"])
+            if not p.is_file():
+                return {"ok": False, "error": "视频文件不存在"}
+            blob = constellation.extract_video_landmarks(p)
+            if not blob:
+                return {"ok": False, "error": "无法提取音频星座指纹（可能无音轨）"}
+            store.set_landmark(int(video_id), blob)
+
+        all_meta = store.list_videos_meta()
+        rep_candidates = [
+            r for r in all_meta
+            if r.get("music_group") is not None
+            and int(r["id"]) != int(video_id)
+            and r.get("has_audio")
+            and r.get("status") in ("ok", "no_pose")
+            and not r.get("is_multi_bgm")
+        ]
+        rep_rows = constellation.pick_group_representatives(rep_candidates, max_per_group=3)
+        rep_lms = store.get_landmarks_map([int(r["id"]) for r in rep_rows])
+        if not rep_lms:
+            return {
+                "ok": True,
+                "video_id": int(video_id),
+                "is_multi_bgm": False,
+                "segments": [],
+                "hint": "曲库尚未构建星座指纹，请先运行「星座索引 / 多曲检测」",
+            }
+        cs_index = constellation.CSRIndex.build(rep_lms.items())
+        doc_groups = {int(r["id"]): int(r["music_group"]) for r in rep_rows if int(r["id"]) in rep_lms}
+        group_names = store.group_names("music")
+        qh, qt = constellation.unpack_landmarks(blob)
+        res = constellation.detect_bgm_segments(
+            qh, qt, cs_index, doc_groups, group_names,
+            duration=float(row.get("duration") or 0.0),
+            exclude_video_id=int(video_id),
+        )
+        del cs_index
+        is_m = 1 if res["is_multi_bgm"] else 0
+        segs = res["segments"]
+        store.set_bgm_segments_batch([(int(video_id), is_m, segs if is_m else [])])
+        return {
+            "ok": True,
+            "video_id": int(video_id),
+            "is_multi_bgm": bool(is_m),
+            "segments": segs,
+            "indexed_groups": len(set(doc_groups.values())),
+        }
+    finally:
+        store.close()

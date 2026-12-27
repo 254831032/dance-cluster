@@ -53,9 +53,10 @@ CREATE TABLE IF NOT EXISTS videos (
 -- 特征 BLOB 单独存表：videos 行保持很小，避免大 BLOB 把行撑大导致后续列落到 overflow 页、
 -- 每次列表查询都变慢（实测 list 从 ~320ms 降到几毫秒）。
 CREATE TABLE IF NOT EXISTS video_features (
-    video_id  INTEGER PRIMARY KEY,
-    audio_npz BLOB,
-    motion_npz BLOB
+    video_id      INTEGER PRIMARY KEY,
+    audio_npz     BLOB,
+    motion_npz    BLOB,
+    landmark_blob BLOB
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -229,6 +230,8 @@ class Store:
             ("created_at", "TEXT"),
             ("file_size", "INTEGER"),
             ("file_hash", "TEXT"),
+            ("is_multi_bgm", "INTEGER DEFAULT 0"),
+            ("bgm_segments", "TEXT"),
         ):
             if col not in cols:
                 try:
@@ -237,6 +240,13 @@ class Store:
                     pass
         try:
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_file_hash ON videos(file_hash)")
+        except sqlite3.OperationalError:
+            pass
+        # 迁移：video_features 补 landmark_blob 列（星座峰值倒排索引）
+        try:
+            vf_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(video_features)")}
+            if "landmark_blob" not in vf_cols:
+                self.conn.execute("ALTER TABLE video_features ADD COLUMN landmark_blob BLOB")
         except sqlite3.OperationalError:
             pass
         # 迁移：groups 表补 renamed 列（手动改名的组不随重新分组被覆盖）
@@ -544,7 +554,8 @@ class Store:
         "status", "error", "cache_dir", "present_ratio", "tempo",
         "music_group", "dance_group", "confidence", "feature_version",
         "funscript_count", "funscript_axes", "dance_grouped", "music_state",
-        "dance_state", "file_size", "created_at", "updated_at",
+        "dance_state", "file_size", "is_multi_bgm", "bgm_segments",
+        "created_at", "updated_at",
     )
 
     def list_videos_meta(self) -> list[dict]:
@@ -668,6 +679,96 @@ class Store:
             return loads_npz(row.get("motion_npz") if row else None)
         r = self.conn.execute("SELECT motion_npz FROM video_features WHERE video_id = ?", (int(vid),)).fetchone()
         return loads_npz(r["motion_npz"] if r else None)
+
+    # ---------- 星座指纹 & 多曲合集分段标注 ----------
+    def set_landmark(self, video_id: int, blob: bytes | None) -> None:
+        self.conn.execute(
+            "INSERT INTO video_features(video_id, landmark_blob) VALUES (?, ?) "
+            "ON CONFLICT(video_id) DO UPDATE SET landmark_blob = excluded.landmark_blob",
+            (int(video_id), blob),
+        )
+        self.conn.commit()
+
+    def set_landmarks_batch(self, items: list[tuple[int, bytes | None]]) -> None:
+        if not items:
+            return
+        self.conn.executemany(
+            "INSERT INTO video_features(video_id, landmark_blob) VALUES (?, ?) "
+            "ON CONFLICT(video_id) DO UPDATE SET landmark_blob = excluded.landmark_blob",
+            [(int(vid), blob) for vid, blob in items],
+        )
+        self.conn.commit()
+
+    def get_landmark(self, video_id: int) -> bytes | None:
+        r = self.conn.execute(
+            "SELECT landmark_blob FROM video_features WHERE video_id = ?", (int(video_id),)
+        ).fetchone()
+        return r["landmark_blob"] if r and r["landmark_blob"] else None
+
+    def get_landmarks_map(self, video_ids: list[int]) -> dict[int, bytes]:
+        ids = sorted({int(x) for x in video_ids})
+        if not ids:
+            return {}
+        out: dict[int, bytes] = {}
+        for i in range(0, len(ids), 400):
+            chunk = ids[i : i + 400]
+            marks = ",".join("?" for _ in chunk)
+            rows = self.conn.execute(
+                f"SELECT video_id, landmark_blob FROM video_features "
+                f"WHERE video_id IN ({marks}) AND landmark_blob IS NOT NULL AND LENGTH(landmark_blob) > 10",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                out[int(r["video_id"])] = r["landmark_blob"]
+        return out
+
+    def constellation_stats(self) -> dict:
+        row = self.conn.execute(
+            "SELECT "
+            "  COUNT(*) AS total, "
+            "  SUM(CASE WHEN v.has_audio = 1 AND v.status IN ('ok', 'no_pose') THEN 1 ELSE 0 END) AS eligible, "
+            "  SUM(CASE WHEN vf.landmark_blob IS NOT NULL AND LENGTH(vf.landmark_blob) > 10 THEN 1 ELSE 0 END) AS indexed, "
+            "  SUM(CASE WHEN COALESCE(v.is_multi_bgm, 0) = 1 THEN 1 ELSE 0 END) AS multi_bgm "
+            "FROM videos v LEFT JOIN video_features vf ON vf.video_id = v.id"
+        ).fetchone()
+        eligible = int(row["eligible"] or 0)
+        indexed = int(row["indexed"] or 0)
+        return {
+            "total": int(row["total"] or 0),
+            "eligible": eligible,
+            "indexed": indexed,
+            "missing": max(0, eligible - indexed),
+            "multi_bgm": int(row["multi_bgm"] or 0),
+        }
+
+    def list_ids_missing_landmarks(self) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT v.id, v.path, v.name, v.duration FROM videos v "
+            "LEFT JOIN video_features vf ON vf.video_id = v.id "
+            "WHERE v.has_audio = 1 AND v.status IN ('ok', 'no_pose') "
+            "  AND (vf.landmark_blob IS NULL OR LENGTH(vf.landmark_blob) <= 10) "
+            "ORDER BY v.id"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_bgm_segments_batch(self, items: list[tuple[int, int, list[dict]]]) -> None:
+        """items: [(video_id, is_multi_bgm, segments_list)]。"""
+        if not items:
+            return
+        now = _now()
+        self.conn.executemany(
+            "UPDATE videos SET is_multi_bgm = ?, bgm_segments = ?, updated_at = ? WHERE id = ?",
+            [
+                (
+                    1 if is_multi else 0,
+                    json.dumps(segs, ensure_ascii=False) if segs else None,
+                    now,
+                    int(vid),
+                )
+                for vid, is_multi, segs in items
+            ],
+        )
+        self.conn.commit()
 
     # ---------- 相似度缓存 ----------
     def get_pair(self, a: int, b: int, kind: str):
@@ -1157,7 +1258,8 @@ class Store:
         """返回 [{key, name, members:[{id,name,status}]}]，name 未命名时用默认。"""
         col = "music_group" if group_type == "music" else "dance_group"
         rows = self.conn.execute(
-            f"SELECT id, name, status, funscript_count, funscript_axes, {col} AS gkey FROM videos "
+            f"SELECT id, name, status, funscript_count, funscript_axes, "
+            f"COALESCE(is_multi_bgm, 0) AS is_multi_bgm, bgm_segments, {col} AS gkey FROM videos "
             f"WHERE {col} IS NOT NULL ORDER BY {col}, name"
         ).fetchall()
         named: dict[int, str] = {}
@@ -1173,10 +1275,13 @@ class Store:
         for r in rows:
             k = int(r["gkey"])
             grouped.setdefault(k, {"key": k, "members": []})
+            segs = json.loads(r["bgm_segments"]) if r["bgm_segments"] else []
             grouped[k]["members"].append({
                 "id": int(r["id"]), "name": r["name"], "status": r["status"],
                 "funscript_count": int(r["funscript_count"] or 0),
                 "funscript_axes": json.loads(r["funscript_axes"]) if r["funscript_axes"] else [],
+                "is_multi_bgm": bool(r["is_multi_bgm"]),
+                "bgm_segments": segs,
             })
         out = []
         for k in sorted(grouped):
@@ -1185,6 +1290,7 @@ class Store:
                 "key": k,
                 "name": named.get(k) or Path(members[0]["name"]).stem,
                 "renamed": renamed_map.get(k, False),
+                "has_multi_bgm": any(m.get("is_multi_bgm") for m in members),
                 "members": members,
             })
         return out

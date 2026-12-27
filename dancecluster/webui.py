@@ -1135,7 +1135,7 @@ def _sync_trimmed_video_db(video_path: str, video_id: int | None, new_duration: 
     try:
         row = None
         if video_id is not None:
-            row = store.get_video(int(video_id))
+            row = store.get_meta_by_id(int(video_id))
         if row is None:
             row = store.get_by_path(str(video_path))
         if row is None:
@@ -1347,6 +1347,41 @@ def _run_trim_task(ctx: task_manager.TaskContext, payload: dict) -> None:
             _trim_live["running"] = False
 
 
+def _run_constellation_task(ctx: task_manager.TaskContext, payload: dict) -> None:
+    """后台构建星座指纹并检测全库或指定视频的多曲 BGM 分段标注（不修改现有分组）。"""
+    ids = [int(x) for x in (payload.get("ids") or [])] or None
+    detect_multi = bool(payload.get("detect_multi", True))
+    ctx.set_phase("extracting", "准备提取星座指纹…")
+    ctx.log("开始星座指纹构建与多曲合集检测（按需加载紧凑 CSR 倒排索引，任务结束自动释放内存）")
+
+    def on_prog(done: int, total: int, stage: str = "", phase: str = "extracting"):
+        ctx.check_cancel()
+        ctx.progress(done, total, stage, phase)
+
+    res = pipeline.backfill_constellation(
+        _cfg(),
+        only_ids=ids,
+        detect_multi=detect_multi,
+        progress=on_prog,
+    )
+    st_info = res.get("stats") or {}
+    ctx.log(
+        f"完成：新提取 {res.get('extracted', 0)} 个（失败 {res.get('failed', 0)}），"
+        f"检测 {res.get('scanned', 0)} 个视频，发现多曲合集 {res.get('multi_bgm_found', 0)} 个"
+        + (f"（索引峰值 {res.get('index_mb', 0)} MB，已释放）" if res.get("index_mb") else "")
+    )
+    ctx.set_detail({
+        "summary": {
+            "total": int(st_info.get("eligible", 0)),
+            "done": int(res.get("extracted", 0)) + int(res.get("scanned", 0)),
+            "error": int(res.get("failed", 0)),
+            "pending": int(st_info.get("missing", 0)),
+            "multi_bgm": int(st_info.get("multi_bgm", 0)),
+        },
+        "constellation": res,
+    })
+
+
 _task_mgr = task_manager.TaskManager(
     store_factory=_store,
     runners={
@@ -1357,6 +1392,7 @@ _task_mgr = task_manager.TaskManager(
         "music_id": _run_music_id_task,
         "shrink": _run_shrink_task,
         "trim": _run_trim_task,
+        "constellation": _run_constellation_task,
     },
 )
 
@@ -1514,6 +1550,8 @@ def library():
                 "dance_grouped": int(r["dance_grouped"] or 0),
                 "music_state": int(r["music_state"] or 0),
                 "dance_state": int(r["dance_state"] or 0),
+                "is_multi_bgm": bool(r.get("is_multi_bgm")),
+                "bgm_segments": json.loads(r["bgm_segments"]) if r.get("bgm_segments") else [],
                 "created_at": r.get("created_at") or r.get("updated_at") or "",
                 "updated_at": r.get("updated_at") or "",
             }
@@ -1673,8 +1711,42 @@ def video_detail(video_id):
         "categories": [c["name"] for c in cats if c["id"] in my_cats],
         "funscript_count": len(fs_axes),
         "funscript_axes": fs_axes,
+        "is_multi_bgm": bool(row.get("is_multi_bgm")),
+        "bgm_segments": json.loads(row["bgm_segments"]) if row.get("bgm_segments") else [],
+        "music_group": int(mg) if mg is not None else None,
         "direct_video": _direct_url(row["path"]),
     })
+
+
+@app.get("/api/constellation/status")
+def constellation_status():
+    try:
+        store = _store()
+    except RuntimeError:
+        return jsonify({"ok": False, "configured": False})
+    try:
+        return jsonify({"ok": True, "configured": True, **store.constellation_stats()})
+    finally:
+        store.close()
+
+
+@app.post("/api/constellation/scan")
+def constellation_scan():
+    body = request.get_json(force=True, silent=True) or {}
+    ids = [int(x) for x in (body.get("ids") or []) if str(x).isdigit()]
+    detect_multi = bool(body.get("detect_multi", True))
+    tid, err = submit_task("constellation", {"ids": ids, "detect_multi": detect_multi})
+    if err:
+        return jsonify({"ok": False, "error": err}), 409
+    return jsonify({"ok": True, "task_id": tid})
+
+
+@app.post("/api/video/<int:video_id>/detect_bgm_segments")
+def video_detect_bgm_segments(video_id):
+    if not _current_cache_dir():
+        return jsonify({"ok": False, "error": "请先设置缓存目录"}), 400
+    res = pipeline.detect_single_video_bgm_segments(_cfg(), int(video_id))
+    return jsonify(res), (200 if res.get("ok") else 400)
 
 
 # ---------- funscript ----------
@@ -3229,7 +3301,7 @@ def trim_probe():
         store = _store()
         try:
             for vid in video_ids:
-                row = store.get_video(vid)
+                row = store.get_meta_by_id(vid)
                 if row and row.get("path"):
                     p = str(row["path"])
                     norm = os.path.normcase(os.path.abspath(p))
@@ -3265,12 +3337,28 @@ def trim_probe():
         finally:
             store.close()
 
+    # 若有媒体库记录，附带多曲 BGM 分段建议供裁剪时间轴直接标出
+    bgm_map: dict[int, tuple[bool, list[dict]]] = {}
+    vid_list = [vid for _, vid in targets if vid is not None]
+    if vid_list and _current_cache_dir():
+        store = _store()
+        try:
+            for vid, row in store.get_meta_by_ids(vid_list).items():
+                segs = json.loads(row["bgm_segments"]) if row.get("bgm_segments") else []
+                bgm_map[vid] = (bool(row.get("is_multi_bgm")), segs)
+        finally:
+            store.close()
+
     items: list[dict] = []
     errors: list[dict] = []
     for p, vid in targets:
         try:
             info = trim.probe_trim_target(p)
             info["video_id"] = vid
+            if vid is not None and vid in bgm_map:
+                info["is_multi_bgm"], info["bgm_segments"] = bgm_map[vid]
+            else:
+                info["is_multi_bgm"], info["bgm_segments"] = False, []
             dv = _direct_url(p)
             if dv:
                 info["direct_video"] = dv
@@ -4828,6 +4916,17 @@ INDEX_HTML = r"""<!doctype html>
   .hist-item.cur { border-color:var(--ok); background:rgba(75,208,138,.08); }
   .hist-meta { flex:1; min-width:0; }
   .hist-files { font-size:12px; color:var(--dim); margin-top:4px; word-break:break-all; }
+  .multi-bgm-badge { display:inline-block; font-size:10px; font-weight:600; padding:1px 6px; border-radius:999px; background:rgba(245,158,11,.16); color:#fbbf24; border:1px solid rgba(245,158,11,.42); margin-left:4px; vertical-align:middle; }
+  .bgm-seg-list { display:flex; flex-direction:column; gap:6px; margin-top:8px; max-height:190px; overflow:auto; }
+  .bgm-seg-row { display:flex; align-items:center; gap:8px; padding:6px 10px; border-radius:8px; background:#141a24; border:1px solid var(--line); font-size:12px; }
+  .bgm-seg-time { font-variant-numeric:tabular-nums; color:#8ab4ff; font-weight:600; white-space:nowrap; }
+  .bgm-seg-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .trim-bgm-bar { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:6px; padding:6px 8px; border-radius:8px; background:rgba(245,158,11,.08); border:1px solid rgba(245,158,11,.28); font-size:11px; }
+  .trim-bgm-chip { display:inline-flex; align-items:center; gap:4px; padding:3px 8px; border-radius:999px; cursor:pointer; background:#182030; color:#e5ecff; border:1px solid rgba(138,180,255,.35); font-size:11px; transition:all .12s; }
+  .trim-bgm-chip:hover { background:rgba(91,140,255,.22); border-color:#8ab4ff; }
+  .trim-bgm-chip .t-rng { color:#fbbf24; font-variant-numeric:tabular-nums; font-weight:600; }
+  .trim-tl-bgms { position:absolute; left:0; right:0; top:0; height:6px; pointer-events:none; z-index:3; }
+  .trim-tl-bgm-mark { position:absolute; top:0; height:6px; border-radius:2px; opacity:.85; }
   .detail-box { width:min(920px, 94vw); }
   .detail-body { display:flex; gap:16px; align-items:flex-start; }
   .vid-hud-wrap { position:relative; width:100%; }
@@ -5499,7 +5598,10 @@ INDEX_HTML = r"""<!doctype html>
           <option value="count">排序：视频数（多 → 少）</option>
           <option value="name">排序：按组名（同名相邻）</option>
           <option value="unrenamed">排序：未命名优先</option>
+          <option value="multi">排序：多曲合集优先</option>
         </select>
+        <label class="muted" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px;white-space:nowrap" title="仅筛选显示已检出包含多首 BGM 的合集视频分组"><input type="checkbox" id="music-only-multi"> 仅多曲</label>
+        <button type="button" id="btn-music-constellation" class="ghost small" title="后台提取紧凑星座指纹并自动检测多曲合集与建议剪辑时间定位（不改动现有分组，平时常驻内存 +0MB）">🔎 多曲检测</button>
         <button type="button" id="btn-music-recluster" class="ghost small" title="按新版双向偏移 + 双验证算法重新计算音频分组（不重抽音频，完整保留所有已识别的歌名）">🔄 重算分组</button>
         <button type="button" id="btn-music-merge-dups" class="ghost small hidden" style="color:var(--warn);border-color:rgba(240,180,41,.42)" title="将所有已识别/已命名的同名分组一键合并为同一组">🔗 合并同名组</button>
         <span class="muted" id="music-search-stat"></span>
@@ -6282,6 +6384,7 @@ INDEX_HTML = r"""<!doctype html>
                 <div class="trim-tl-tracks-wrap" id="trim-tl-tracks-wrap">
                   <div class="trim-tl-track" id="trim-tl-track" title="点击任意处定位预览画面">
                     <img class="trim-tl-strip" id="trim-tl-strip" alt="">
+                    <div class="trim-tl-bgms" id="trim-tl-bgms"></div>
                     <div class="trim-tl-kfs" id="trim-tl-kfs"></div>
                   </div>
                   <div class="trim-tl-axis-wrap empty" id="trim-tl-axis-wrap" title="点击任意处定位预览画面">
@@ -6303,6 +6406,7 @@ INDEX_HTML = r"""<!doctype html>
           </div>
 
           <div class="trim-axis-legend" id="trim-axis-legend" style="display:none"></div>
+          <div class="trim-bgm-bar" id="trim-bgm-bar" style="display:none"></div>
 
           <div class="trim-transport" style="margin-top:8px">
             <button type="button" class="small" id="trim-btn-play" title="播放 / 暂停 (Space / 小键盘 0·5)">▶ 播放</button>
@@ -6504,6 +6608,14 @@ INDEX_HTML = r"""<!doctype html>
     <div class="detail-body">
       <video id="detail-video" class="detail-thumb" controls playsinline preload="metadata"></video>
       <div class="detail-info" id="detail-info"></div>
+    </div>
+    <div class="panel" id="detail-bgm-panel" style="margin-top:8px">
+      <div class="script-head">
+        <b>多曲 BGM 识别与建议时间定位</b>
+        <span id="detail-bgm-status" class="muted">未检测到多曲</span>
+        <button id="detail-detect-bgm-btn" class="ghost small" style="margin-left:auto" title="用本地星座指纹索引即时分析本视频包含的已知曲目及建议起止时间">🔍 检测多曲分段</button>
+      </div>
+      <div id="detail-bgm-list" class="bgm-seg-list" style="display:none"></div>
     </div>
     <div class="panel" id="script-panel">
       <div class="script-head"><b>脚本管理</b><span id="script-status" class="muted">加载中…</span></div>
@@ -7405,7 +7517,7 @@ function applyStatus(s) {
   const spin = $("#task-spinner");
   if (s.running || qCnt > 0) {
     spin.classList.remove("hidden");
-    const kindFallback = s.kind === "dance" ? "动作分组" : s.kind === "scriptgen" ? "生成多轴脚本" : s.kind === "pelvis" ? "骨盆随动提取" : s.kind === "shrink" ? "视频压缩" : s.kind === "trim" ? "视频裁剪" : s.kind === "music_id" ? "联网识曲" : "音乐分组";
+    const kindFallback = s.kind === "dance" ? "动作分组" : s.kind === "scriptgen" ? "生成多轴脚本" : s.kind === "pelvis" ? "骨盆随动提取" : s.kind === "shrink" ? "视频压缩" : s.kind === "trim" ? "视频裁剪" : s.kind === "music_id" ? "联网识曲" : s.kind === "constellation" ? "星座指纹与多曲检测" : "音乐分组";
     $("#task-hover-title").textContent = (act && act.title) || (kindFallback + "处理中");
     $("#task-hover-stage").textContent = `${stLbl}${s.name ? " · " + s.name : ""}`;
     $("#task-hover-fill").style.width = pct + "%";
@@ -7482,7 +7594,7 @@ function renderTasks(tasks) {
   el.innerHTML = list.map(t => {
     const stateLabel = {pending:"排队中", running:"处理中", done:"完成", failed:"失败", canceled:"已取消"}[t.state] || t.state;
     const stateClass = {done:"done", failed:"bad", running:"running", pending:"pending", canceled:"dim"}[t.state] || "dim";
-    const kind = t.kind === "dance" ? "动作分组" : t.kind === "scriptgen" ? "生成多轴脚本" : t.kind === "pelvis" ? "骨盆随动提取" : t.kind === "music_id" ? "联网识曲" : "音乐分组";
+    const kind = t.kind === "dance" ? "动作分组" : t.kind === "scriptgen" ? "生成多轴脚本" : t.kind === "pelvis" ? "骨盆随动提取" : t.kind === "music_id" ? "联网识曲" : t.kind === "shrink" ? "视频压缩" : t.kind === "trim" ? "视频裁剪" : t.kind === "constellation" ? "星座指纹与多曲检测" : "音乐分组";
     const title = t.title || kind;
     const sm = (t.detail && t.detail.summary);
     const summary = sm ? `完成 ${sm.done||0} · 失败 ${sm.error||0} · 未处理 ${sm.pending||0}` : "";
@@ -7865,6 +7977,7 @@ async function showDetail(id) {
     <div class="di-row"><span>分类</span><b>${(d.categories||[]).map(esc).join("、") || "-"}</b></div>
     <div class="di-row"><span>脚本</span><b>${d.funscript_count ? d.funscript_count + " 轴" : "无"}</b></div>
     ${fsLines}`;
+  _renderDetailBgmSegments(id, d.is_multi_bgm, d.bgm_segments || []);
   loadScriptStatus(id);
   // 每次打开详情前，若分组可能变更则静默拉取最新音乐分组（不清除 st.dirty.music，以免切回音频分组页跳过重绘）
   let freshMusic = null;
@@ -7887,6 +8000,86 @@ function closeDetail() {
   syncMediaPlayback();
 }
 document.getElementById("detail-close").addEventListener("click", closeDetail);
+
+function _fmtBgmSec(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const m = Math.floor(s / 60);
+  const r = s - m * 60;
+  return `${String(m).padStart(2, "0")}:${r < 10 ? "0" : ""}${r.toFixed(1)}`;
+}
+
+function _renderDetailBgmSegments(videoId, isMulti, segs) {
+  const stEl = $("#detail-bgm-status");
+  const listEl = $("#detail-bgm-list");
+  if (!stEl || !listEl) return;
+  const arr = Array.isArray(segs) ? segs : [];
+  if (!arr.length) {
+    stEl.innerHTML = isMulti ? '<span class="multi-bgm-badge">多曲合集</span>' : "未检测到多曲（可点右侧即时检测）";
+    listEl.style.display = "none";
+    listEl.innerHTML = "";
+    return;
+  }
+  stEl.innerHTML = isMulti
+    ? `<span class="multi-bgm-badge">🎵 多曲 · ${arr.length} 首</span> <span class="muted">点击可试听或一键带入裁剪时间框</span>`
+    : `<span class="muted">识别到 ${arr.length} 段匹配曲目</span>`;
+  listEl.style.display = "flex";
+  listEl.innerHTML = arr.map((seg, i) => {
+    const s0 = Number(seg.start_sec) || 0;
+    const s1 = Number(seg.end_sec) || 0;
+    const dur = Math.max(0, s1 - s0);
+    return `<div class="bgm-seg-row">
+      <span class="muted">#${i + 1}</span>
+      <span class="bgm-seg-time">${_fmtBgmSec(s0)} ~ ${_fmtBgmSec(s1)}</span>
+      <span class="muted">(${dur.toFixed(1)}s)</span>
+      <span class="bgm-seg-name" title="${esc(seg.group_name || "")}">${esc(seg.group_name || ("音乐组 #" + seg.group_key))}</span>
+      <span class="muted" style="font-size:11px">${seg.votes || 0}票</span>
+      <button type="button" class="ghost small detail-bgm-play" data-s="${s0}" style="padding:2px 7px;font-size:11px">▶ 试听</button>
+      <button type="button" class="small detail-bgm-trim" data-vid="${videoId}" data-s="${s0}" data-e="${s1}" style="padding:2px 7px;font-size:11px">✂ 剪辑此段</button>
+    </div>`;
+  }).join("");
+  listEl.querySelectorAll(".detail-bgm-play").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const v = $("#detail-video");
+      if (!v) return;
+      const t = Number(btn.dataset.s) || 0;
+      try { v.currentTime = t; v.play().catch(() => {}); } catch (_) {}
+    });
+  });
+  listEl.querySelectorAll(".detail-bgm-trim").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const vid = parseInt(btn.dataset.vid, 10);
+      const s0 = Number(btn.dataset.s) || 0;
+      const s1 = Number(btn.dataset.e) || 0;
+      closeDetail();
+      await trimOpenVideoWithRange(vid, s0, s1);
+    });
+  });
+}
+
+document.getElementById("detail-detect-bgm-btn")?.addEventListener("click", async () => {
+  const vid = st.detailId;
+  if (!vid) return;
+  const btn = $("#detail-detect-bgm-btn");
+  const stEl = $("#detail-bgm-status");
+  if (btn) { btn.disabled = true; btn.textContent = "检测中…"; }
+  if (stEl) stEl.textContent = "正在用星座指纹索引分析曲目时间段…";
+  try {
+    const r = await post(`/api/video/${vid}/detect_bgm_segments`, {});
+    if (!r || !r.ok) {
+      if (stEl) stEl.textContent = (r && r.error) || "检测失败";
+      return;
+    }
+    if (r.hint && !(r.segments && r.segments.length)) {
+      if (stEl) stEl.textContent = r.hint;
+      return;
+    }
+    _renderDetailBgmSegments(vid, !!r.is_multi_bgm, r.segments || []);
+    st.dirty.music = true;
+    st.dirty.library = true;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "🔍 检测多曲分段"; }
+  }
+});
 let moveGroups = [];      // [[key, name], ...]
 let moveCounts = new Map();
 let moveDupNames = new Set();
@@ -9713,6 +9906,42 @@ async function loadMusicIdCandidates(autoOpenIfNew = false) {
       _renderMusicIdReview();
     });
   }
+  const onlyMultiCk = document.getElementById("music-only-multi");
+  if (onlyMultiCk) {
+    onlyMultiCk.addEventListener("change", () => renderGroups("music", false));
+  }
+  const csBtn = document.getElementById("btn-music-constellation");
+  if (csBtn) {
+    const refreshCsBtn = async () => {
+      try {
+        const s = await api("/api/constellation/status");
+        if (s && s.ok && s.configured) {
+          const mTxt = s.multi_bgm > 0 ? ` · ${s.multi_bgm}多曲` : "";
+          const missTxt = s.missing > 0 ? ` (待提${s.missing})` : "";
+          csBtn.textContent = `🔎 多曲检测${mTxt}${missTxt}`;
+          csBtn.title = `星座指纹已索引 ${s.indexed}/${s.eligible} 个音频，已发现多曲合集 ${s.multi_bgm} 个。点击后台补提缺失指纹并全库刷新多曲标注（不改动现有分组，平时常驻内存 +0MB）`;
+        }
+      } catch (_) {}
+    };
+    window._refreshConstellationBtn = refreshCsBtn;
+    refreshCsBtn();
+    csBtn.addEventListener("click", async () => {
+      csBtn.disabled = true;
+      try {
+        const s = await api("/api/constellation/status");
+        const msg = (s && s.ok && s.missing > 0)
+          ? `将为缺失星座指纹的 ${s.missing} 个视频后台提取紧凑指纹，并对全库执行多曲 BGM 合集检测与时间定位。\n\n• 绝不改动你现有的音乐分组与手动拆分\n• 运行峰值约 33~80 MB，完成后立刻释放（常驻 +0 MB）\n\n确认开始吗？`
+          : `全库星座指纹已齐备（${s ? s.indexed : 0} 个），将立刻重新扫描全库多曲 BGM 分段标注（仅需数秒，不改动现有分组）。确认开始吗？`;
+        if (!confirm(msg)) return;
+        const r = await post("/api/constellation/scan", { detect_multi: true });
+        if (!r || !r.ok) { alert((r && r.error) || "提交多曲检测任务失败"); return; }
+        beginPolling();
+        if (typeof refreshTasks === "function") refreshTasks();
+      } finally {
+        csBtn.disabled = false;
+      }
+    });
+  }
   const engSel = document.getElementById("music-id-engine");
   if (engSel) {
     engSel.addEventListener("change", () => {
@@ -9871,8 +10100,10 @@ function renderGroups(type, restoreScroll) {
   }
   const rawQ = (sInp ? sInp.value : "").trim().toLowerCase();
   const terms = rawQ ? rawQ.split(/\s+/).filter(Boolean) : [];
+  const onlyMulti = type === "music" && !!document.getElementById("music-only-multi")?.checked;
   const matchedList = [];
   for (const g of allGroups) {
+    if (onlyMulti && !g.has_multi_bgm) continue;
     const res = _matchGroupQuery(g, terms);
     if (res.matched) matchedList.push({ g, ...res });
   }
@@ -9890,6 +10121,8 @@ function renderGroups(type, restoreScroll) {
       matchedList.sort((a, b) => (a.g.name || "").localeCompare(b.g.name || "", "zh-CN") || (a.g.key - b.g.key));
     } else if (sortMode === "unrenamed") {
       matchedList.sort((a, b) => (Number(!!a.g.renamed) - Number(!!b.g.renamed)) || (a.g.key - b.g.key));
+    } else if (sortMode === "multi") {
+      matchedList.sort((a, b) => (Number(!!b.g.has_multi_bgm) - Number(!!a.g.has_multi_bgm)) || (a.g.key - b.g.key));
     }
   }
   if (statEl) {
@@ -10031,7 +10264,10 @@ function renderGroups(type, restoreScroll) {
       const mmedia = st.anim
         ? `<video class="thumb-media" loop muted playsinline preload="none" poster="${mediaThumbUrl(m)}" data-src="${mediaPreviewUrl(m)}" data-fallback="/api/preview_video/${m.id}"></video>`
         : `<img class="thumb-media" src="${mediaThumbUrl(m)}" onerror="this.onerror=null;this.src='/api/thumb/${m.id}'" loading="lazy" decoding="async">`;
-      mm.innerHTML = `<div class="thumb-wrap">${mmedia}</div><div class="mname ${m.status==="no_pose"?"np":""}">${esc(m.name)}</div><div style="margin-top:3px">${funscriptBadge(m)}</div>`;
+      const mMulti = (m.is_multi_bgm && Array.isArray(m.bgm_segments) && m.bgm_segments.length)
+        ? `<span class="multi-bgm-badge" title="${esc(m.bgm_segments.map((s, idx) => `#${idx+1} ${_fmtBgmSec(s.start_sec)}-${_fmtBgmSec(s.end_sec)} ${s.group_name}`).join('\n'))}">🎵 多曲·${m.bgm_segments.length}首</span>`
+        : "";
+      mm.innerHTML = `<div class="thumb-wrap">${mmedia}</div><div class="mname ${m.status==="no_pose"?"np":""}">${esc(m.name)}</div><div style="margin-top:3px">${funscriptBadge(m)}${mMulti}</div>`;
       observeThumb(mm.querySelector("video.thumb-media"));
       mem.appendChild(mm);
     });
@@ -10060,7 +10296,10 @@ async function loadGroups(type) {
     if (sortMode === "similar") await _ensureMusicSimOrder(true);
   }
   renderGroups(type, keep);
-  if (type === "music" && d.configured) loadMusicIdCandidates(false);
+  if (type === "music" && d.configured) {
+    loadMusicIdCandidates(false);
+    if (typeof window._refreshConstellationBtn === "function") window._refreshConstellationBtn();
+  }
 }
 
 // ---- 视频控制栏自动隐藏：鼠标离开时隐藏菜单/进度条，仅保留时间角标 ----
@@ -13787,11 +14026,79 @@ function _trimLoadPreview(item, cacheBust = false) {
   _trimApplyZoom(TRIM.zoom);
   _trimRenderRuler(TRIM.activeDur);
   _trimRenderKeyframes(TRIM.activeDur);
+  _trimRenderBgmSegments(item);
   _trimRenderAxisCurves();
   _trimLoadScriptCurves(item);
   _trimSyncTimelineUI(true);
   _trimSyncPlayhead();
   trimRenderTable();
+}
+
+const _BGM_MARK_COLORS = ["#f59e0b", "#38bdf8", "#34d399", "#f472b6", "#a78bfa", "#fb7185"];
+function _trimRenderBgmSegments(item) {
+  const bar = $("#trim-bgm-bar");
+  const marks = $("#trim-tl-bgms");
+  if (marks) marks.innerHTML = "";
+  if (!bar) return;
+  const segs = (item && Array.isArray(item.bgm_segments)) ? item.bgm_segments : [];
+  const dur = (item && Number(item.duration)) || TRIM.activeDur || 0;
+  if (!segs.length || dur <= 0) {
+    bar.style.display = "none";
+    bar.innerHTML = "";
+    return;
+  }
+  bar.style.display = "flex";
+  bar.innerHTML = `<span style="color:#fbbf24;font-weight:600">🎵 建议曲目分段（点即框选）：</span>` + segs.map((seg, idx) => {
+    const c = _BGM_MARK_COLORS[idx % _BGM_MARK_COLORS.length];
+    const s0 = Math.max(0, Math.min(dur, Number(seg.start_sec) || 0));
+    const s1 = Math.max(s0, Math.min(dur, Number(seg.end_sec) || dur));
+    return `<button type="button" class="trim-bgm-chip" data-s="${s0}" data-e="${s1}" style="border-color:${c}66" title="点击将蓝色选框定位到 ${esc(seg.group_name || "")} (${_fmtBgmSec(s0)} ~ ${_fmtBgmSec(s1)})">
+      <i style="width:7px;height:7px;border-radius:50%;background:${c};display:inline-block"></i>
+      <span class="t-rng">${_fmtBgmSec(s0)}~${_fmtBgmSec(s1)}</span>
+      <span>${esc(seg.group_name || ("#" + seg.group_key))}</span>
+    </button>`;
+  }).join("");
+  if (marks) {
+    marks.innerHTML = segs.map((seg, idx) => {
+      const c = _BGM_MARK_COLORS[idx % _BGM_MARK_COLORS.length];
+      const s0 = Math.max(0, Math.min(dur, Number(seg.start_sec) || 0));
+      const s1 = Math.max(s0, Math.min(dur, Number(seg.end_sec) || dur));
+      const left = (s0 / dur) * 100;
+      const width = Math.max(0.5, ((s1 - s0) / dur) * 100);
+      return `<div class="trim-tl-bgm-mark" style="left:${left.toFixed(3)}%;width:${width.toFixed(3)}%;background:${c}" title="${esc(seg.group_name || "")} (${_fmtBgmSec(s0)} ~ ${_fmtBgmSec(s1)})"></div>`;
+    }).join("");
+  }
+  bar.querySelectorAll(".trim-bgm-chip").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const it = _trimActiveItem();
+      if (!it) return;
+      const s0 = Number(btn.dataset.s) || 0;
+      const s1 = Number(btn.dataset.e) || dur;
+      it.in_sec = Math.max(0, Math.min(dur, s0));
+      it.out_sec = Math.max(it.in_sec + 0.2, Math.min(dur, s1));
+      _trimSyncTimelineUI(false);
+      trimRenderTable();
+      const v = $("#trim-video");
+      if (v) { try { v.currentTime = it.in_sec; _trimSyncPlayhead(); } catch (_) {} }
+    });
+  });
+}
+
+async function trimOpenVideoWithRange(videoId, startSec, endSec) {
+  await switchView("trim");
+  await trimAddTargets({ videoIds: [videoId] });
+  const it = TRIM.items.find(x => Number(x.video_id) === Number(videoId));
+  if (!it) return;
+  const dur = Number(it.duration) || 0;
+  it.in_sec = Math.max(0, Math.min(dur, Number(startSec) || 0));
+  it.out_sec = Math.max(it.in_sec + 0.2, Math.min(dur, Number(endSec) || dur));
+  _trimLoadPreview(it, false);
+  const v = $("#trim-video");
+  if (v) {
+    const seek = () => { try { v.currentTime = it.in_sec; _trimSyncPlayhead(); } catch (_) {} };
+    if (v.readyState >= 1) seek();
+    else v.addEventListener("loadedmetadata", seek, { once: true });
+  }
 }
 
 function _trimApplyZoom(z) {

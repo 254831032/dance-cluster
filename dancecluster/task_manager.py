@@ -26,6 +26,7 @@ KIND_LABELS: dict[str, str] = {
     "music_id": "联网识曲",
     "shrink": "视频压缩",
     "trim": "视频裁剪",
+    "constellation": "星座指纹与多曲检测",
 }
 
 STAGE_LABELS: dict[str, str] = {
@@ -75,6 +76,11 @@ PHASE_TEMPLATES: dict[str, list[tuple[str, str]]] = {
         ("scanning", "探测关键帧与时长"),
         ("extracting", "裁剪与输出校验"),
         ("finalizing", "同步脚本与汇总"),
+    ],
+    "constellation": [
+        ("extracting", "提取星座指纹"),
+        ("grouping", "构建索引与多曲检测"),
+        ("finalizing", "写入标注结果"),
     ],
 }
 
@@ -135,6 +141,11 @@ def build_task_title(kind: str, payload: dict) -> str:
         if items:
             return f"批量视频压缩（{len(items)} 个 · {preset}）"
         return "视频压缩"
+    if kind == "constellation":
+        ids = payload.get("ids") or []
+        if ids:
+            return f"星座指纹与多曲检测（{len(ids)} 个视频）"
+        return "全库星座指纹构建与多曲合集检测"
     return KIND_LABELS.get(kind, kind)
 
 

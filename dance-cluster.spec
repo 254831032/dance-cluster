@@ -117,6 +117,7 @@ hiddenimports = [
     "scipy.ndimage",
     "scipy.signal",
     "dancecluster.music_id",
+    "dancecluster.constellation",
     "dancecluster.shrink",
     "dancecluster.trim",
     "requests",
