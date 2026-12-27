@@ -65,5 +65,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: DanceCluster-windows
-          path: dist/DanceCluster.exe
+          path: dist/DanceCluster
           retention-days: 30

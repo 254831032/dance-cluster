@@ -1,5 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller 打包配置（单文件 exe，Windows）。
+"""PyInstaller 打包配置（目录版 onedir，Windows）。
+
+采用目录版（DanceCluster/DanceCluster.exe + _internal/）而不是单文件 onefile：
+- 彻底避免运行时往 %TEMP%/_MEI* 解压被 Windows 存储感知或第三方清理软件误删；
+- 启动无需每次解压 ~450MB，双击秒开且零 C 盘写入开销。
 
 依赖的二进制都在构建前准备好：
   models/pose_landmarker_heavy.task   （CI 下载）
@@ -55,9 +59,10 @@ for _sub in ("static", "vendor"):
 datas += collect_data_files("mediapipe")
 binaries += collect_dynamic_libs("mediapipe")
 
-# soundfile 自带 libsndfile
+# soundfile 自带 libsndfile；librosa 运行时 lazy_loader 需要 .pyi 存根与数据文件
 datas += collect_data_files("soundfile")
 binaries += collect_dynamic_libs("soundfile")
+datas += collect_data_files("librosa", include_py_files=False)
 
 # onnxruntime (CUDA/CPU ONNX 推理后端，外部自动复用本机 nvidia CUDA/cuDNN DLL)
 try:
@@ -165,13 +170,22 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name="DanceCluster",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
     console=False,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="DanceCluster",
 )
