@@ -46,9 +46,10 @@ MAX_AUDIO_SEC = 1500.0       # uint16 帧索引上限 65535 / 43.066 ≈ 1521s�
 # 匹配判定阈值（全库 315 样本/194 组实测：同曲中位数 ~900+ 票，不同曲噪音 ≤ 10~15 票）
 SINGLE_MATCH_MIN_VOTES = 50
 SINGLE_MATCH_MIN_RATIO = 2.5   # 最高组票数须明显高于次高组，防止模糊误并
-MULTI_SEG_MIN_VOTES = 42       # 合集内单段曲目（可短至 15~30s）最低对齐票数
-MULTI_SEG_MIN_SPAN_SEC = 8.0   # 单段有效跨度至少 8 秒
+MULTI_SEG_MIN_VOTES = 100      # 合集内单段曲目最低对齐票数（滤掉结尾 8~12s 通用音效 40~75 票误判）
+MULTI_SEG_MIN_SPAN_SEC = 18.0  # 单段有效跨度至少 18 秒（彻底避开结尾短音效/片尾语音）
 MULTI_SEG_MIN_SNR = 3.0        # 对齐峰值相对背景散落票数的信噪比
+MULTI_DOMINANT_MAX_RATIO = 0.82  # 若主歌单段已覆盖全片 >= 82%，视为带片头/片尾的单曲而非多曲合集
 
 _MAGIC = b"DCLM01"
 _NO_WIN = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -574,10 +575,12 @@ def detect_bgm_segments(
         })
 
     accepted.sort(key=lambda x: x["start_sec"])
-    is_multi = len(accepted) >= 2
+    max_span = max((x["end_sec"] - x["start_sec"] for x in accepted), default=0.0)
+    is_single_with_outro = duration > 0 and (max_span / duration) >= MULTI_DOMINANT_MAX_RATIO
+    is_multi = len(accepted) >= 2 and not is_single_with_outro
     return {
         "is_multi_bgm": is_multi,
-        "segments": accepted,
+        "segments": accepted if is_multi else [],
         "best_group_key": int(best_gk),
         "best_votes": int(best_h["votes"]),
         "second_votes": int(second_v),
