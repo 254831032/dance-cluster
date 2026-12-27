@@ -1262,6 +1262,7 @@ def _run_trim_task(ctx: task_manager.TaskContext, payload: dict) -> None:
                     "extracting",
                 )
 
+            extra_scripts = [str(x).strip() for x in (it.get("extra_scripts") or []) if str(x).strip()]
             res = trim.trim_one(
                 p,
                 trim_start=ts,
@@ -1272,6 +1273,7 @@ def _run_trim_task(ctx: task_manager.TaskContext, payload: dict) -> None:
                 out_dir=out_dir,
                 keep_bak=keep_bak,
                 sync_scripts=sync_scripts,
+                extra_scripts=extra_scripts or None,
                 on_progress=_on_prog,
                 cancel_event=ctx.cancel_event,
             )
@@ -1285,6 +1287,7 @@ def _run_trim_task(ctx: task_manager.TaskContext, payload: dict) -> None:
                 if output_mode == "overwrite":
                     _sync_trimmed_video_db(p, vid, res.get("out_duration"), res.get("out_bytes"))
                 out_p = str(res.get("out_path") or p)
+                sc_files = list(res.get("script_files") or [])
                 _trim_live_update(
                     p,
                     state="done",
@@ -1300,10 +1303,12 @@ def _run_trim_task(ctx: task_manager.TaskContext, payload: dict) -> None:
                     out_bytes=int(res.get("out_bytes") or 0),
                     has_bak=bool(res.get("bak_kept")) if output_mode == "overwrite" else trim.bak_path_for(p).is_file(),
                     scripts_shifted=int(res.get("scripts_shifted") or 0),
+                    script_files=sc_files,
                     seconds=float(res.get("seconds") or 0.0),
                     warning=str(res.get("warning") or ""),
                 )
-                sc_tag = f" · 同步 {res['scripts_shifted']} 个脚本" if res.get("scripts_shifted") else ""
+                sc_kind = "外部脚本" if extra_scripts else "脚本"
+                sc_tag = f" · 同步 {res['scripts_shifted']} 个{sc_kind}" if res.get("scripts_shifted") else ""
                 bak_tag = " [独立片段]" if output_mode == "clip" else (" [基于 .bak]" if res.get("used_bak") else "")
                 detail_rows.append({
                     "id": vid or 0,
@@ -1314,6 +1319,7 @@ def _run_trim_task(ctx: task_manager.TaskContext, payload: dict) -> None:
                     f"  ✓ 完成：{res['src_duration']:.2f}s → {res['out_duration']:.2f}s"
                     f"（{res['encoder_label']}，实际切头 {res['actual_start']:.2f}s，耗时 {res['seconds']}s{sc_tag}{bak_tag}）"
                     + (f" → {Path(out_p).name}" if output_mode == "clip" else "")
+                    + (f" | 产出脚本：{', '.join(sc_files)}" if sc_files else "")
                 )
                 if res.get("warning"):
                     ctx.log(f"  ⚠ {res['warning']}")
@@ -3217,6 +3223,8 @@ def trim_probe():
 
     targets: list[tuple[str, int | None]] = []
     seen: set[str] = set()
+    script_paths: list[str] = []
+    seen_sc: set[str] = set()
     if video_ids and _current_cache_dir():
         store = _store()
         try:
@@ -3233,6 +3241,11 @@ def trim_probe():
     for p in raw_paths:
         if os.path.isfile(p):
             norm = os.path.normcase(os.path.abspath(p))
+            if Path(p).suffix.lower() == ".funscript":
+                if norm not in seen_sc:
+                    seen_sc.add(norm)
+                    script_paths.append(os.path.abspath(p))
+                continue
             if norm not in seen:
                 seen.add(norm)
                 targets.append((p, None))
@@ -3264,7 +3277,7 @@ def trim_probe():
             items.append(info)
         except Exception as exc:
             errors.append({"path": p, "error": str(exc)})
-    return jsonify({"ok": True, "items": items, "errors": errors})
+    return jsonify({"ok": True, "items": items, "script_paths": script_paths, "errors": errors})
 
 
 @app.post("/api/trim/submit")
@@ -3286,6 +3299,13 @@ def trim_submit():
                 entry["trim_start"] = max(0.0, float(it["trim_start"]))
             if it.get("trim_end") is not None:
                 entry["trim_end"] = max(0.0, float(it["trim_end"]))
+            raw_es = [
+                str(sp).strip() for sp in (it.get("extra_scripts") or [])
+                if str(sp).strip() and os.path.isfile(str(sp).strip())
+                and Path(str(sp).strip()).suffix.lower() == ".funscript"
+            ]
+            if raw_es:
+                entry["extra_scripts"] = raw_es
             valid_items.append(entry)
     if not valid_items:
         return jsonify({"ok": False, "error": "列表中的视频文件均不存在"}), 400
@@ -3412,6 +3432,16 @@ def trim_keyframes():
     return jsonify({"ok": True, "keyframes": kfs})
 
 
+@app.post("/api/trim/script_curves")
+def trim_script_curves():
+    """返回视频同级或外挂 Funscript 的多轴动作曲线，供裁剪时间轴 1:1 同步展示。"""
+    body = request.get_json(force=True, silent=True) or {}
+    vp = str(body.get("path") or "").strip() or None
+    extra = [str(x).strip() for x in (body.get("extra_scripts") or []) if str(x).strip()]
+    curves = trim.load_script_curves(video_path=vp, extra_scripts=extra or None)
+    return jsonify({"ok": True, "curves": curves, "is_external": bool(extra)})
+
+
 # ---------- 通用 ----------
 @app.post("/api/pick_folder")
 def pick_folder():
@@ -3437,12 +3467,24 @@ def pick_files():
     win = _ui.get("window")
     if not win:
         return jsonify({"ok": False, "error": "浏览器模式不支持系统文件选择"}), 400
+    body = request.get_json(force=True, silent=True) or {}
+    pick_kind = str(body.get("kind") or "").strip().lower()
+    kwargs: dict = {"allow_multiple": True}
+    if pick_kind == "funscript":
+        kwargs["file_types"] = ("Funscript (*.funscript)", "All files (*.*)")
+    elif pick_kind == "video_and_script":
+        kwargs["file_types"] = (
+            "视频与脚本 (*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.m4v;*.webm;*.ts;*.flv;*.funscript)",
+            "视频文件 (*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.m4v;*.webm;*.ts;*.flv)",
+            "Funscript (*.funscript)",
+            "All files (*.*)",
+        )
     try:
         import webview
 
         kind = getattr(webview, "FileDialog", None)
         dialog = kind.OPEN if kind is not None else webview.OPEN_DIALOG
-        result = win.create_file_dialog(dialog, allow_multiple=True)
+        result = win.create_file_dialog(dialog, **kwargs)
     except Exception as exc:
         return jsonify({"ok": False, "error": f"打开选择框失败：{exc}"}), 500
     if not result:
@@ -5150,38 +5192,55 @@ INDEX_HTML = r"""<!doctype html>
   .shrink-lib-row:hover { background:rgba(91,140,255,.08); }
   .shrink-lib-row .slr-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .shrink-lib-row .slr-meta { color:var(--dim); font-size:11px; white-space:nowrap; font-variant-numeric:tabular-nums; }
-  /* 视频裁剪页面（全宽可视化缩略图时间轴 + 可拖拽选区框） */
+  /* 视频裁剪页面（全宽可视化缩略图时间轴 + 外置选框手柄 + 顶部独立游标 + 多轴波形同步） */
   .trim-stage { display:flex; flex-direction:column; gap:10px; }
   .trim-player-box { background:#070a0f; border:1px solid var(--line); border-radius:10px; overflow:hidden; position:relative; }
   .trim-player-box video { width:100%; max-height:360px; display:block; background:#000; object-fit:contain; }
   .trim-player-empty { height:210px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; color:var(--dim); font-size:13px; padding:16px; text-align:center; }
   .trim-tl-outer { background:#0c0f15; border:1px solid var(--line); border-radius:10px; padding:8px 10px 10px; user-select:none; -webkit-user-select:none; }
   .trim-tl-scroll { overflow-x:auto; overflow-y:hidden; position:relative; padding-bottom:4px; }
-  .trim-tl-inner { position:relative; min-width:100%; }
-  .trim-tl-ruler { position:relative; height:22px; font-size:10px; color:var(--dim); font-variant-numeric:tabular-nums; border-bottom:1px solid rgba(255,255,255,.06); cursor:pointer; }
-  .trim-tl-tick { position:absolute; top:0; bottom:0; border-left:1px solid rgba(255,255,255,.14); padding-left:4px; line-height:20px; pointer-events:none; white-space:nowrap; }
-  .trim-tl-track { position:relative; height:72px; margin-top:4px; border-radius:6px; overflow:hidden; background:#111622; cursor:pointer; }
+  .trim-tl-inner { position:relative; min-width:100%; padding:0 18px; }
+  .trim-tl-stage-col { position:relative; width:100%; }
+  .trim-tl-ruler { position:relative; height:26px; font-size:10px; color:var(--dim); font-variant-numeric:tabular-nums; border-bottom:1px solid rgba(255,255,255,.08); cursor:pointer; }
+  .trim-tl-tick { position:absolute; top:4px; bottom:0; border-left:1px solid rgba(255,255,255,.15); padding-left:4px; line-height:20px; pointer-events:none; white-space:nowrap; }
+  .trim-tl-tracks-wrap { position:relative; margin-top:4px; }
+  .trim-tl-track { position:relative; height:72px; border-radius:6px 6px 0 0; overflow:hidden; background:#111622; cursor:pointer; }
   .trim-tl-strip { position:absolute; inset:0; width:100%; height:100%; object-fit:fill; display:block; pointer-events:none; opacity:.92; }
   .trim-tl-kfs { position:absolute; left:0; right:0; bottom:0; height:10px; pointer-events:none; z-index:2; }
   .trim-tl-kf { position:absolute; bottom:0; width:2px; height:8px; background:rgba(255,196,77,.78); transform:translateX(-1px); border-radius:1px 1px 0 0; }
-  .trim-tl-mask { position:absolute; top:0; bottom:0; background:rgba(6,9,15,.74); pointer-events:none; z-index:3; }
-  .trim-tl-box { position:absolute; top:0; bottom:0; z-index:4; border-top:3px solid #5b8cff; border-bottom:3px solid #5b8cff; box-shadow:inset 0 0 0 1px rgba(138,180,255,.35), 0 0 14px rgba(91,140,255,.32); background:rgba(91,140,255,.10); cursor:grab; }
-  .trim-tl-box:active { cursor:grabbing; }
-  .trim-tl-handle { position:absolute; top:-3px; bottom:-3px; width:14px; background:#5b8cff; color:#fff; display:flex; align-items:center; justify-content:center; cursor:ew-resize; z-index:6; font-size:11px; font-weight:700; box-shadow:0 0 8px rgba(0,0,0,.55); transition:background .12s; }
-  .trim-tl-handle:hover, .trim-tl-handle.dragging { background:#7aa4ff; }
-  .trim-tl-handle.left { left:0; border-radius:5px 0 0 5px; }
-  .trim-tl-handle.right { right:0; border-radius:0 5px 5px 0; }
-  .trim-tl-handle::after { content:"⋮"; letter-spacing:-2px; opacity:.95; }
-  .trim-tl-tip { position:absolute; top:4px; transform:translateX(-50%); background:rgba(11,14,20,.94); color:#fff; border:1px solid #5b8cff; border-radius:5px; padding:1px 6px; font-size:11px; font-variant-numeric:tabular-nums; pointer-events:none; z-index:9; white-space:nowrap; display:none; }
-  .trim-tl-head { position:absolute; top:0; bottom:0; width:2px; background:#ff6b6b; z-index:7; pointer-events:none; box-shadow:0 0 6px rgba(255,107,107,.8); }
-  .trim-tl-head::before { content:""; position:absolute; top:-2px; left:-5px; width:0; height:0; border-left:6px solid transparent; border-right:6px solid transparent; border-top:7px solid #ff6b6b; }
+  /* 同步多轴 Funscript 波形轨道（与缩略图条 1:1 对齐同缩放） */
+  .trim-tl-axis-wrap { position:relative; height:68px; background:#090d14; border-top:1px solid rgba(255,255,255,.08); border-radius:0 0 6px 6px; overflow:hidden; cursor:pointer; }
+  .trim-tl-axis-wrap.empty { height:24px; display:flex; align-items:center; justify-content:center; color:var(--dim); font-size:11px; }
+  .trim-tl-axis-wrap canvas { width:100%; height:100%; display:block; pointer-events:none; }
+  .trim-axis-legend { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:6px; font-size:11px; }
+  .trim-axis-chip { display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:999px; background:#141a26; border:1px solid var(--line); color:var(--text); cursor:pointer; opacity:.45; transition:opacity .12s, border-color .12s; }
+  .trim-axis-chip.on { opacity:1; border-color:rgba(255,255,255,.22); }
+  .trim-axis-dot { width:8px; height:8px; border-radius:50%; display:inline-block; }
+  /* 遮罩与选区框：左右手柄严格在保留区间外侧，内边界线即为精确切点 */
+  .trim-tl-mask { position:absolute; top:0; bottom:0; background:rgba(5,8,14,.74); pointer-events:none; z-index:4; }
+  .trim-tl-box { position:absolute; top:0; bottom:0; z-index:6; border:2px solid #4fa3ff; box-shadow:0 0 12px rgba(79,163,255,.24); background:transparent; pointer-events:none; }
+  .trim-box-move-bar { position:absolute; top:-2px; left:6px; right:6px; height:12px; background:rgba(79,163,255,.26); border-radius:0 0 4px 4px; cursor:grab; pointer-events:auto; display:flex; align-items:center; justify-content:center; font-size:9px; color:rgba(225,240,255,.88); letter-spacing:1px; transition:background .12s; }
+  .trim-box-move-bar:hover { background:rgba(79,163,255,.48); }
+  .trim-box-move-bar:active { cursor:grabbing; }
+  .trim-tl-handle { position:absolute; top:-2px; bottom:-2px; width:16px; background:#2b79d8; color:#fff; display:flex; align-items:center; justify-content:center; cursor:ew-resize; z-index:9; font-size:11px; font-weight:700; pointer-events:auto; box-shadow:0 0 8px rgba(0,0,0,.6); transition:background .12s; }
+  .trim-tl-handle:hover, .trim-tl-handle.dragging { background:#55a6ff; }
+  .trim-tl-handle.left { left:-16px; border-radius:6px 0 0 6px; border-right:2px solid #9ad0ff; }
+  .trim-tl-handle.right { right:-16px; border-radius:0 6px 6px 0; border-left:2px solid #9ad0ff; }
+  .trim-tl-handle.left::after { content:"◂"; font-size:12px; }
+  .trim-tl-handle.right::after { content:"▸"; font-size:12px; }
+  .trim-tl-tip { position:absolute; top:-26px; transform:translateX(-50%); background:rgba(11,14,20,.96); color:#fff; border:1px solid #5b8cff; border-radius:5px; padding:1px 7px; font-size:11px; font-variant-numeric:tabular-nums; pointer-events:none; z-index:35; white-space:nowrap; display:none; }
+  /* 独立红色播放游标：顶部标尺可自由拖拽大帽 + 细虚线贯穿轨道，永不被蓝框手柄遮挡 */
+  .trim-tl-head-cap { position:absolute; top:2px; transform:translateX(-50%); width:18px; height:22px; z-index:30; cursor:ew-resize; pointer-events:auto; display:flex; align-items:flex-start; justify-content:center; }
+  .trim-tl-head-cap::before { content:""; display:block; width:14px; height:14px; background:#ff5c5c; border:1.5px solid #ffd4d4; border-radius:3px 3px 0 0; clip-path:polygon(0 0, 100% 0, 100% 62%, 50% 100%, 0 62%); box-shadow:0 2px 8px rgba(255,92,92,.65); }
+  .trim-tl-head-cap:hover::before, .trim-tl-head-cap.dragging::before { background:#ff7b7b; transform:scale(1.1); }
+  .trim-tl-head-line { position:absolute; top:0; bottom:0; width:0; border-left:1.5px dashed rgba(255,107,107,.92); z-index:8; pointer-events:none; transform:translateX(-0.75px); }
   .trim-transport { display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:12px; font-variant-numeric:tabular-nums; }
   .trim-range-pill { display:inline-flex; align-items:center; gap:8px; padding:4px 10px; border-radius:8px; background:rgba(91,140,255,.13); border:1px solid rgba(91,140,255,.35); color:#dce8ff; font-size:12px; font-variant-numeric:tabular-nums; }
   .trim-bottom-layout { display:grid; grid-template-columns:1.25fr 1fr; gap:14px; align-items:start; }
   @media (max-width:1180px) { .trim-bottom-layout { grid-template-columns:1fr; } }
   .trim-num-row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
-  .trim-num-row input[type=number] { background:#0c0f15; border:1px solid var(--line); color:var(--text); border-radius:8px; padding:7px 10px; font-size:13px; width:100%; font-variant-numeric:tabular-nums; }
-  .trim-num-row input[type=number]:focus { outline:1px solid var(--accent); }
+  .trim-num-row input { background:#0c0f15; border:1px solid var(--line); color:var(--text); border-radius:8px; padding:7px 10px; font-size:13px; width:100%; font-family:ui-monospace,Consolas,monospace; font-variant-numeric:tabular-nums; }
+  .trim-num-row input:focus { outline:1px solid var(--accent); }
   .trim-outmode { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
   .trim-outmode label { display:flex; flex-direction:column; gap:2px; padding:8px 10px; border-radius:8px; border:1px solid var(--line); background:#0c0f15; cursor:pointer; font-size:12px; transition:border-color .15s, background .15s; }
   .trim-outmode label.on { border-color:var(--accent); background:rgba(91,140,255,.14); }
@@ -6183,7 +6242,7 @@ INDEX_HTML = r"""<!doctype html>
       <div class="shrink-head">
         <div>
           <h2 style="margin:0">视频裁剪</h2>
-          <p class="sub" style="margin:4px 0 0">直接在下方缩略图时间轴上拖动蓝色选框的左右手柄（或整体平移选框）即可直观选出要剪辑的开头与结束片段；支持导出独立片段（不改动原片）或覆盖原片（自动留 <code>.bak</code> 备份），支持键盘 <code>Space</code> 播放、<code>←/→</code> 逐帧微调、<code>I/O</code> 设开头/结束。</p>
+          <p class="sub" style="margin:4px 0 0">蓝色外置手柄 <code>◂ ▸</code> 的<b>内侧边线</b>即为精确保留片段（手柄本身不计入片段内），顶部红色 <code>▼</code> 游标可随时自由拖动定位；支持键盘 <code>Space / 小键盘0·5</code> 播放、<code>←/→ / 小键盘4·6</code> ±1秒滑动、<code>Shift+左右 / 小键盘1·3</code> ±5秒、<code>Ctrl+左右 / ,·.</code> 逐帧、<code>I/O / 小键盘7·9</code> 设开头/结束。</p>
         </div>
         <div class="row" style="gap:8px">
           <button type="button" class="ghost small" id="trim-restore-all" style="display:none" title="将列表中所有带 .bak 备份的视频一键还原为原片">↩ 批量用 .bak 还原</button>
@@ -6204,42 +6263,60 @@ INDEX_HTML = r"""<!doctype html>
         <!-- 可视化缩略图时间轴 + 选区框 -->
         <div class="trim-tl-outer" id="trim-tl-outer" style="display:none">
           <div class="row" style="justify-content:space-between;margin-bottom:6px;gap:8px;flex-wrap:wrap">
-            <div class="row" style="gap:8px;min-width:0">
-              <b id="trim-pv-name" style="font-size:13px;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></b>
+            <div class="row" style="gap:8px;min-width:0;flex-wrap:wrap">
+              <b id="trim-pv-name" style="font-size:13px;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></b>
               <span class="muted" id="trim-pv-clock" style="font-size:12px;font-variant-numeric:tabular-nums">00:00.00 / 00:00.00</span>
+              <span id="trim-pv-scripts" style="display:none;font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(75,208,138,.15);color:var(--ok);border:1px solid rgba(75,208,138,.35)"></span>
+              <button type="button" class="ghost small" id="trim-pv-add-script" style="padding:2px 8px;font-size:11px" title="为当前视频导入外部 .funscript（支持多轴多选），裁剪时将同步剪辑输出">📎 导入外部脚本</button>
+              <button type="button" class="ghost small" id="trim-pv-clear-script" style="display:none;padding:2px 6px;font-size:11px;color:var(--dim)" title="清除当前视频的外挂外部脚本">✕</button>
             </div>
             <div class="trim-range-pill" id="trim-range-pill">保留选区：00:00.00 → 00:00.00 ｜ 片长 0.00s</div>
           </div>
 
           <div class="trim-tl-scroll" id="trim-tl-scroll">
             <div class="trim-tl-inner" id="trim-tl-inner">
-              <div class="trim-tl-ruler" id="trim-tl-ruler" title="点击或拖动跳转播放位置"></div>
-              <div class="trim-tl-track" id="trim-tl-track">
-                <img class="trim-tl-strip" id="trim-tl-strip" alt="">
-                <div class="trim-tl-kfs" id="trim-tl-kfs"></div>
-                <div class="trim-tl-mask" id="trim-tl-mask-l" style="left:0;width:0%"></div>
-                <div class="trim-tl-mask" id="trim-tl-mask-r" style="right:0;width:0%"></div>
-                <div class="trim-tl-box" id="trim-tl-box" style="left:0%;width:100%" title="拖动左右蓝色手柄调整开头/结束，拖动中间整体移动选区">
-                  <div class="trim-tl-handle left" id="trim-h-in" title="拖动调整片段开头"></div>
-                  <div class="trim-tl-handle right" id="trim-h-out" title="拖动调整片段结束"></div>
+              <div class="trim-tl-stage-col" id="trim-tl-stage-col">
+                <div class="trim-tl-ruler" id="trim-tl-ruler" title="点击标尺或拖动红色▼游标跳转预览位置">
+                  <div class="trim-tl-head-cap" id="trim-tl-head-cap" style="left:0%" title="拖动红色游标自由定位预览画面（永不被蓝框遮挡）"></div>
                 </div>
-                <div class="trim-tl-head" id="trim-tl-head" style="left:0%"></div>
-                <div class="trim-tl-tip" id="trim-tl-tip">00:00.00</div>
+                <div class="trim-tl-tracks-wrap" id="trim-tl-tracks-wrap">
+                  <div class="trim-tl-track" id="trim-tl-track" title="点击任意处定位预览画面">
+                    <img class="trim-tl-strip" id="trim-tl-strip" alt="">
+                    <div class="trim-tl-kfs" id="trim-tl-kfs"></div>
+                  </div>
+                  <div class="trim-tl-axis-wrap empty" id="trim-tl-axis-wrap" title="点击任意处定位预览画面">
+                    <canvas id="trim-tl-axis-cv" style="display:none"></canvas>
+                    <span id="trim-tl-axis-empty">暂无脚本轴曲线（可点上方「📎 导入外部脚本」同步展示与剪辑）</span>
+                  </div>
+                  <div class="trim-tl-mask" id="trim-tl-mask-l" style="left:0;width:0%"></div>
+                  <div class="trim-tl-mask" id="trim-tl-mask-r" style="right:0;width:0%"></div>
+                  <div class="trim-tl-box" id="trim-tl-box" style="left:0%;width:100%">
+                    <div class="trim-box-move-bar" id="trim-box-move" title="按住此处可整体左右平移所选片段区间">↔ 平移选区</div>
+                    <div class="trim-tl-handle left" id="trim-h-in" title="外置开头手柄：内侧亮蓝竖线为精确起点（手柄本身不算在片段内）"></div>
+                    <div class="trim-tl-handle right" id="trim-h-out" title="外置结束手柄：内侧亮蓝竖线为精确终点（手柄本身不算在片段内）"></div>
+                  </div>
+                  <div class="trim-tl-head-line" id="trim-tl-head-line" style="left:0%"></div>
+                  <div class="trim-tl-tip" id="trim-tl-tip">00:00.00</div>
+                </div>
               </div>
             </div>
           </div>
 
+          <div class="trim-axis-legend" id="trim-axis-legend" style="display:none"></div>
+
           <div class="trim-transport" style="margin-top:8px">
-            <button type="button" class="small" id="trim-btn-play" title="播放 / 暂停 (Space)">▶ 播放</button>
+            <button type="button" class="small" id="trim-btn-play" title="播放 / 暂停 (Space / 小键盘 0·5)">▶ 播放</button>
             <button type="button" class="ghost small" id="trim-btn-loop" title="仅在当前选定的时间框内循环试看，确认剪辑效果">🔁 试看选区</button>
             <span style="width:1px;height:18px;background:var(--line);margin:0 2px"></span>
-            <button type="button" class="ghost small" id="trim-step-m1s" title="后退 1 秒 (Shift+←)">-1s</button>
-            <button type="button" class="ghost small" id="trim-step-m1f" title="后退 1 帧 (←)">-1帧</button>
-            <button type="button" class="ghost small" id="trim-step-p1f" title="前进 1 帧 (→)">+1帧</button>
-            <button type="button" class="ghost small" id="trim-step-p1s" title="前进 1 秒 (Shift+→)">+1s</button>
+            <button type="button" class="ghost small" id="trim-step-m5s" title="后退 5 秒 (Shift+← / 小键盘 1)">-5s</button>
+            <button type="button" class="ghost small" id="trim-step-m1s" title="后退 1 秒 (← / 小键盘 4)">-1s</button>
+            <button type="button" class="ghost small" id="trim-step-m1f" title="后退 1 帧 (Ctrl+← / ,)">-1帧</button>
+            <button type="button" class="ghost small" id="trim-step-p1f" title="前进 1 帧 (Ctrl+→ / .)">+1帧</button>
+            <button type="button" class="ghost small" id="trim-step-p1s" title="前进 1 秒 (→ / 小键盘 6)">+1s</button>
+            <button type="button" class="ghost small" id="trim-step-p5s" title="前进 5 秒 (Shift+→ / 小键盘 3)">+5s</button>
             <span style="width:1px;height:18px;background:var(--line);margin:0 2px"></span>
-            <button type="button" class="ghost small" id="trim-mark-start" title="把当前画面位置设为片段开头 (快捷键 I)">⏮ 设为开头</button>
-            <button type="button" class="ghost small" id="trim-mark-end" title="把当前画面位置设为片段结束 (快捷键 O)">⏭ 设为结束</button>
+            <button type="button" class="ghost small" id="trim-mark-start" title="把当前画面位置设为片段开头 (快捷键 I / 小键盘 7)">⏮ 设为开头</button>
+            <button type="button" class="ghost small" id="trim-mark-end" title="把当前画面位置设为片段结束 (快捷键 O / 小键盘 9)">⏭ 设为结束</button>
             <button type="button" class="ghost small" id="trim-mark-reset" title="恢复选中整段视频">↺ 全选</button>
             <span style="flex:1"></span>
             <label class="muted" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:11px" title="拖动选框手柄靠近金色关键帧刻度时自动吸附，更容易命中无损秒切">
@@ -6249,6 +6326,10 @@ INDEX_HTML = r"""<!doctype html>
               缩放 <input type="range" id="trim-tl-zoom" min="1" max="10" step="0.5" value="1" style="width:82px;accent-color:var(--accent)"> <span id="trim-tl-zoom-v">1×</span>
             </label>
           </div>
+          <div class="muted" style="font-size:11px;margin-top:4px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px">
+            <span>💡 蓝色外置手柄 <code>◂ ▸</code> 的<b>内侧竖线</b>之间才是保留片段；顶部红色 <code>▼</code> 为预览游标，点击标尺/缩略图/波形均可自由定位</span>
+            <span>快捷键：<code>←/→</code> 或 <code>小键盘 4/6</code> 滑视频(±1s) · <code>小键盘 1/3</code> (±5s) · <code>,/.</code> 逐帧 · <code>I/O</code> 设起止</span>
+          </div>
         </div>
       </div>
 
@@ -6257,7 +6338,8 @@ INDEX_HTML = r"""<!doctype html>
         <div class="panel" style="display:flex;flex-direction:column;gap:10px">
           <div class="row" style="gap:6px;flex-wrap:wrap">
             <button type="button" id="trim-add-lib" class="small">＋ 从媒体库挑选</button>
-            <button type="button" id="trim-add-files" class="ghost small">＋ 添加外部文件</button>
+            <button type="button" id="trim-add-files" class="ghost small" title="可同时勾选外部视频与 .funscript 脚本文件一起导入">＋ 添加外部文件</button>
+            <button type="button" id="trim-add-scripts" class="ghost small" title="为当前视频单独导入外部 .funscript（支持多选多轴），裁剪时同步剪辑">📎 导入外部脚本</button>
             <span style="flex:1"></span>
             <button type="button" id="trim-rm-sel" class="ghost small">移除选中</button>
             <button type="button" id="trim-clear" class="ghost small">清空列表</button>
@@ -6303,12 +6385,12 @@ INDEX_HTML = r"""<!doctype html>
 
           <div class="trim-num-row">
             <div class="shrink-field">
-              <label for="trim-in-sec">片段开头（秒，等同切掉片头）</label>
-              <input type="number" id="trim-in-sec" value="0" min="0" step="0.1">
+              <label for="trim-in-sec">片段开头（视频定位，如 01:12.40）</label>
+              <input type="text" id="trim-in-sec" value="00:00.00" placeholder="00:00.00" title="支持输入 分:秒.百分秒（如 04:18.40）或纯秒数（如 258.4），回车确认">
             </div>
             <div class="shrink-field">
-              <label for="trim-out-sec">片段结束（秒，0 = 到片尾）</label>
-              <input type="number" id="trim-out-sec" value="0" min="0" step="0.1">
+              <label for="trim-out-sec">片段结束（视频定位，如 05:30.00）</label>
+              <input type="text" id="trim-out-sec" value="00:00.00" placeholder="00:00.00" title="支持输入 分:秒.百分秒（如 06:47.00）或纯秒数，留空/0 表示到片尾">
             </div>
           </div>
 
@@ -13375,11 +13457,13 @@ function _shrinkRenderLibModal() {
 // 视频裁剪（可视化缩略图时间框精准剪辑 + 独立片段导出 / 原片覆盖 + Funscript 联动）
 // =========================================================================
 const TRIM = {
-  items: [],         // [{path, name, video_id, direct_video, size_bytes, duration, width, height, fps, video_codec, has_audio, is_hdr, has_bak, bak_duration, script_count, in_sec, out_sec}]
+  items: [],         // [{path, name, video_id, direct_video, size_bytes, duration, width, height, fps, video_codec, has_audio, is_hdr, has_bak, bak_duration, script_count, extra_scripts, in_sec, out_sec}]
   selected: new Set(),
   activePath: null,
   activeDur: 0,
   keyframes: [],
+  curves: [],        // [{axis, name, count, actions: [[t_sec, pos], ...]}]
+  hiddenAxes: new Set(),
   zoom: 1,
   loopRange: false,
   outputMode: "clip", // "clip" | "overwrite"
@@ -13387,6 +13471,35 @@ const TRIM = {
   pollTimer: null,
   libPicked: new Set(),
 };
+
+const _TRIM_AXIS_COLORS = {
+  main: "#5b8cff", l0: "#5b8cff",
+  surge: "#4bd08a", l1: "#4bd08a",
+  sway: "#ffb454", l2: "#ffb454",
+  twist: "#c084fc", r0: "#c084fc",
+  roll: "#f472b6", r1: "#f472b6",
+  pitch: "#38bdf8", r2: "#38bdf8",
+};
+const _TRIM_AXIS_FALLBACK_PALETTE = ["#5b8cff", "#4bd08a", "#ffb454", "#c084fc", "#f472b6", "#38bdf8", "#f87171"];
+
+function _trimAxisColor(axis, idx = 0) {
+  const k = String(axis || "").toLowerCase();
+  return _TRIM_AXIS_COLORS[k] || _TRIM_AXIS_FALLBACK_PALETTE[idx % _TRIM_AXIS_FALLBACK_PALETTE.length];
+}
+
+function _trimParseTimecode(raw) {
+  const s = String(raw || "").trim().replace(/：/g, ":").replace(/s$/i, "");
+  if (!s) return 0;
+  if (s.includes(":")) {
+    const parts = s.split(":").map(x => parseFloat(x.trim()));
+    if (parts.some(x => Number.isNaN(x) || x < 0)) return NaN;
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return NaN;
+  }
+  const n = parseFloat(s);
+  return Number.isNaN(n) || n < 0 ? NaN : n;
+}
 
 function _trimFmtClock(sec) {
   const s = Math.max(0, Number(sec) || 0);
@@ -13426,21 +13539,114 @@ function _trimReleaseVideo() {
 function _trimRenderRuler(dur) {
   const ruler = $("#trim-tl-ruler");
   if (!ruler) return;
-  if (dur <= 0) { ruler.innerHTML = ""; return; }
+  // 保留顶部独立的红色游标帽，只刷新刻度节点
+  ruler.querySelectorAll(".trim-tl-tick").forEach(el => el.remove());
+  if (dur <= 0) return;
   const w = ruler.clientWidth || 800;
   const approxTicks = Math.max(4, Math.min(28, Math.floor(w / 90)));
   const rawStep = dur / approxTicks;
   const niceSteps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
   const step = niceSteps.find(x => x >= rawStep) || Math.ceil(rawStep / 60) * 60;
-  let html = "";
+  const frag = document.createDocumentFragment();
   for (let t = 0; t <= dur + 0.001; t += step) {
     const pct = Math.min(100, (t / dur) * 100);
     const lbl = t >= 3600
       ? `${Math.floor(t / 3600)}:${String(Math.floor((t % 3600) / 60)).padStart(2, "0")}:${String(Math.floor(t % 60)).padStart(2, "0")}`
       : `${String(Math.floor(t / 60)).padStart(2, "0")}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
-    html += `<span class="trim-tl-tick" style="left:${pct.toFixed(3)}%">${lbl}</span>`;
+    const sp = document.createElement("span");
+    sp.className = "trim-tl-tick";
+    sp.style.left = pct.toFixed(3) + "%";
+    sp.textContent = lbl;
+    frag.appendChild(sp);
   }
-  ruler.innerHTML = html;
+  ruler.appendChild(frag);
+}
+
+function _trimRenderAxisCurves() {
+  const wrap = $("#trim-tl-axis-wrap");
+  const cv = $("#trim-tl-axis-cv");
+  const emp = $("#trim-tl-axis-empty");
+  const legend = $("#trim-axis-legend");
+  if (!wrap || !cv) return;
+  const curves = TRIM.curves || [];
+  const dur = TRIM.activeDur || 0;
+  if (!curves.length || dur <= 0) {
+    wrap.classList.add("empty");
+    cv.style.display = "none";
+    if (emp) emp.style.display = "";
+    if (legend) { legend.style.display = "none"; legend.innerHTML = ""; }
+    return;
+  }
+  wrap.classList.remove("empty");
+  cv.style.display = "block";
+  if (emp) emp.style.display = "none";
+
+  // 轴图例芯片（点击可单独开关某条轴）
+  if (legend) {
+    legend.style.display = "flex";
+    legend.innerHTML = '<span class="muted">同步轴曲线：</span>' + curves.map((c, idx) => {
+      const col = _trimAxisColor(c.axis, idx);
+      const on = !TRIM.hiddenAxes.has(c.axis);
+      return `<span class="trim-axis-chip${on ? " on" : ""}" data-axis="${esc(c.axis)}" title="${esc(c.name)}（共 ${c.count} 个动作点，点击切换显隐）">`
+        + `<i class="trim-axis-dot" style="background:${col}"></i>${esc(c.axis)} <span class="muted">${c.count}</span></span>`;
+    }).join("");
+  }
+
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const cssW = Math.max(200, wrap.clientWidth || 800);
+  const cssH = Math.max(48, wrap.clientHeight || 68);
+  cv.width = Math.round(cssW * dpr);
+  cv.height = Math.round(cssH * dpr);
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  // 背景 50% 中线与 25%/75% 细参考线
+  ctx.strokeStyle = "rgba(255,255,255,0.06)";
+  ctx.lineWidth = 1;
+  [0.25, 0.5, 0.75].forEach(r => {
+    const y = Math.round(cssH * r) + 0.5;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(cssW, y); ctx.stroke();
+  });
+
+  const padY = 5;
+  const drawH = Math.max(10, cssH - padY * 2);
+  curves.forEach((c, idx) => {
+    if (TRIM.hiddenAxes.has(c.axis)) return;
+    const acts = c.actions || [];
+    if (!acts.length) return;
+    const col = _trimAxisColor(c.axis, idx);
+    ctx.strokeStyle = col;
+    ctx.lineWidth = c.axis === "main" ? 1.8 : 1.25;
+    ctx.globalAlpha = c.axis === "main" ? 0.95 : 0.78;
+    ctx.beginPath();
+    for (let i = 0; i < acts.length; i++) {
+      const x = Math.max(0, Math.min(cssW, (acts[i][0] / dur) * cssW));
+      const y = padY + (1 - acts[i][1] / 100) * drawH;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  });
+  ctx.globalAlpha = 1;
+}
+
+async function _trimLoadScriptCurves(item) {
+  if (!item) { TRIM.curves = []; _trimRenderAxisCurves(); return; }
+  const reqPath = item.path;
+  try {
+    const r = await post("/api/trim/script_curves", {
+      path: item.path,
+      extra_scripts: Array.isArray(item.extra_scripts) ? item.extra_scripts : [],
+    });
+    if (TRIM.activePath !== reqPath) return;
+    TRIM.curves = (r && r.ok && Array.isArray(r.curves)) ? r.curves : [];
+    _trimRenderAxisCurves();
+  } catch (_) {
+    if (TRIM.activePath !== reqPath) return;
+    TRIM.curves = [];
+    _trimRenderAxisCurves();
+  }
 }
 
 function _trimRenderKeyframes(dur) {
@@ -13472,23 +13678,48 @@ function _trimSyncTimelineUI(syncInputs = true) {
   if (pill) {
     pill.textContent = `保留选区：${_trimFmtClock(inS)} → ${_trimFmtClock(outS)} ｜ 导出片长 ${clipLen.toFixed(2)}s`;
   }
+  const pvSc = $("#trim-pv-scripts");
+  const pvClr = $("#trim-pv-clear-script");
+  const exSc = Array.isArray(it.extra_scripts) ? it.extra_scripts : [];
+  if (pvSc) {
+    if (exSc.length) {
+      const names = exSc.map(p => p.split(/[\\/]/).pop());
+      pvSc.style.display = "";
+      pvSc.textContent = `📎 外挂脚本×${exSc.length}：${names[0]}${exSc.length > 1 ? ` 等${exSc.length}个` : ""}`;
+      pvSc.title = "裁剪时将同步剪辑输出以下外部脚本：\n" + names.join("\n");
+      if (pvClr) pvClr.style.display = "";
+    } else if (it.script_count > 0) {
+      pvSc.style.display = "";
+      pvSc.textContent = `同目录脚本×${it.script_count}`;
+      pvSc.title = "视频同目录已有配套 Funscript，裁剪时可自动同步";
+      if (pvClr) pvClr.style.display = "none";
+    } else {
+      pvSc.style.display = "none";
+      if (pvClr) pvClr.style.display = "none";
+    }
+  }
   if (syncInputs) {
     const inpIn = $("#trim-in-sec");
     const inpOut = $("#trim-out-sec");
-    if (inpIn && document.activeElement !== inpIn) inpIn.value = String(Math.round(inS * 100) / 100);
-    if (inpOut && document.activeElement !== inpOut) inpOut.value = String(Math.round(outS * 100) / 100);
+    if (inpIn && document.activeElement !== inpIn) inpIn.value = _trimFmtClock(inS);
+    if (inpOut && document.activeElement !== inpOut) inpOut.value = _trimFmtClock(outS);
   }
 }
 
 function _trimSyncPlayhead() {
   const v = $("#trim-video");
-  const head = $("#trim-tl-head");
+  const cap = $("#trim-tl-head-cap");
+  const line = $("#trim-tl-head-line");
   const cl = $("#trim-pv-clock");
   const it = _trimActiveItem();
   if (!v || !it) return;
   const dur = (Number(v.duration) > 0 ? Number(v.duration) : it.duration) || 0;
   const cur = Number(v.currentTime) || 0;
-  if (head && dur > 0) head.style.left = Math.max(0, Math.min(100, (cur / dur) * 100)).toFixed(4) + "%";
+  if (dur > 0) {
+    const pctStr = Math.max(0, Math.min(100, (cur / dur) * 100)).toFixed(4) + "%";
+    if (cap) cap.style.left = pctStr;
+    if (line) line.style.left = pctStr;
+  }
   if (cl) cl.textContent = `${_trimFmtClock(cur)} / ${_trimFmtClock(dur)}`;
   if (TRIM.loopRange && !v.paused) {
     const { inS, outS } = _trimGetItemRange(it);
@@ -13515,6 +13746,8 @@ function _trimLoadPreview(item, cacheBust = false) {
   TRIM.activePath = item.path;
   TRIM.activeDur = Number(item.duration) || 0;
   TRIM.keyframes = [];
+  TRIM.curves = [];
+  TRIM.hiddenAxes.clear();
   TRIM.loopRange = false;
   $("#trim-btn-loop")?.classList.remove("on");
   if (empty) empty.style.display = "none";
@@ -13554,6 +13787,8 @@ function _trimLoadPreview(item, cacheBust = false) {
   _trimApplyZoom(TRIM.zoom);
   _trimRenderRuler(TRIM.activeDur);
   _trimRenderKeyframes(TRIM.activeDur);
+  _trimRenderAxisCurves();
+  _trimLoadScriptCurves(item);
   _trimSyncTimelineUI(true);
   _trimSyncPlayhead();
   trimRenderTable();
@@ -13566,6 +13801,7 @@ function _trimApplyZoom(z) {
   if (inner) inner.style.width = (TRIM.zoom * 100).toFixed(0) + "%";
   if (zv) zv.textContent = `${TRIM.zoom % 1 === 0 ? TRIM.zoom.toFixed(0) : TRIM.zoom.toFixed(1)}×`;
   _trimRenderRuler(TRIM.activeDur);
+  _trimRenderAxisCurves();
 }
 
 function _trimSnapToKeyframe(sec, dur, trackWidth) {
@@ -13639,8 +13875,9 @@ function trimRenderTable() {
     const openOutBtn = (lv && lv.state === "done" && lv.out_path)
       ? `<button type="button" class="ghost small trim-row-open" data-out="${esc(lv.out_path)}" style="padding:2px 7px;font-size:11px">📂 定位</button>`
       : "";
-    const actionsHtml = `<div class="row" style="gap:4px;margin-top:4px">`
+    const actionsHtml = `<div class="row" style="gap:4px;margin-top:4px;flex-wrap:wrap">`
       + `<button type="button" class="ghost small trim-row-pv" data-path="${esc(it.path)}" style="padding:2px 7px;font-size:11px">▶ 载入</button>`
+      + `<button type="button" class="ghost small trim-row-script" data-path="${esc(it.path)}" style="padding:2px 7px;font-size:11px" title="为此视频导入外部 .funscript 脚本（支持多轴多选），裁剪时同步剪辑">📎 脚本</button>`
       + openOutBtn
       + (hasBak ? `<button type="button" class="ghost small trim-row-restore" data-path="${esc(it.path)}" style="padding:2px 7px;font-size:11px;color:var(--warn);border-color:rgba(255,180,84,.4)" title="用 .bak 还原原片并恢复关联脚本">↩ 还原</button>` : "")
       + `</div>`;
@@ -13648,13 +13885,18 @@ function trimRenderTable() {
     const checked = TRIM.selected.has(it.path) ? " checked" : "";
     const activeCls = TRIM.activePath === it.path ? ' class="trim-row-active"' : '';
     const bakBadge = hasBak ? `<span class="trim-bak-badge" title="存在 .bak 原片备份">.bak</span>` : "";
-    const fsBadge = it.script_count > 0 ? `<span class="trim-fs-badge" title="关联 ${it.script_count} 个 Funscript 文件">脚本×${it.script_count}</span>` : "";
+    const exSc = Array.isArray(it.extra_scripts) ? it.extra_scripts : [];
+    const exScNames = exSc.map(p => p.split(/[\\/]/).pop());
+    const exBadge = exSc.length > 0
+      ? `<span class="trim-fs-badge" style="background:rgba(75,208,138,.16);color:var(--ok);border-color:rgba(75,208,138,.4)" title="外挂外部脚本（裁剪时同步剪辑）：\n${esc(exScNames.join("\n"))}">外挂脚本×${exSc.length}</span>`
+      : "";
+    const fsBadge = (!exSc.length && it.script_count > 0) ? `<span class="trim-fs-badge" title="同目录关联 ${it.script_count} 个 Funscript 文件">脚本×${it.script_count}</span>` : "";
     const hdrBadge = it.is_hdr ? '<span class="shrink-chip warn" style="padding:0 5px;font-size:10px;margin-left:4px">HDR</span>' : "";
     const audioTag = it.has_audio ? "" : ' · <span style="color:var(--warn)">无音轨</span>';
     return `<tr data-path="${esc(it.path)}"${activeCls}>
       <td><input type="checkbox" class="trim-ck" data-path="${esc(it.path)}"${checked}></td>
       <td>
-        <div class="shrink-name" title="${esc(it.path)}">${esc(it.name)}${bakBadge}${fsBadge}${hdrBadge}</div>
+        <div class="shrink-name" title="${esc(it.path)}">${esc(it.name)}${bakBadge}${exBadge}${fsBadge}${hdrBadge}</div>
         <div class="muted" style="font-size:11px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.path)}</div>
       </td>
       <td style="white-space:nowrap;font-variant-numeric:tabular-nums">
@@ -13682,6 +13924,41 @@ function trimRenderTable() {
   if (allCk) allCk.checked = TRIM.items.length > 0 && TRIM.items.every(x => TRIM.selected.has(x.path));
 }
 
+function _trimAttachScriptsToItem(item, scriptPaths) {
+  if (!item || !scriptPaths || !scriptPaths.length) return 0;
+  if (!Array.isArray(item.extra_scripts)) item.extra_scripts = [];
+  const seen = new Set(item.extra_scripts.map(x => x.toLowerCase()));
+  let n = 0;
+  for (const sp of scriptPaths) {
+    const s = String(sp || "").trim();
+    if (!s || !s.toLowerCase().endsWith(".funscript")) continue;
+    if (!seen.has(s.toLowerCase())) {
+      seen.add(s.toLowerCase());
+      item.extra_scripts.push(s);
+      n++;
+    }
+  }
+  return n;
+}
+
+async function trimPickExternalScriptsFor(targetItem) {
+  const it = targetItem || _trimActiveItem() || (TRIM.items.length === 1 ? TRIM.items[0] : null);
+  if (!it) {
+    alert("请先添加并选中一个视频，或点「＋ 添加外部文件」同时勾选视频与 .funscript 文件");
+    return;
+  }
+  const r = await post("/api/pick_files", { kind: "funscript" });
+  if (!r || !r.ok || !r.paths || !r.paths.length) return;
+  const scs = r.paths.filter(p => String(p).toLowerCase().endsWith(".funscript"));
+  if (!scs.length) { alert("请选择 .funscript 后缀的脚本文件"); return; }
+  const added = _trimAttachScriptsToItem(it, scs);
+  const tip = $("#trim-probe-tip");
+  if (tip) tip.textContent = `已为「${it.name}」挂载 ${it.extra_scripts.length} 个外部脚本（新增 ${added} 个），裁剪时将同步剪辑`;
+  _trimSyncTimelineUI(false);
+  if (TRIM.activePath === it.path) _trimLoadScriptCurves(it);
+  trimRenderTable();
+}
+
 async function trimAddTargets({ videoIds = [], paths = [] }) {
   const tip = $("#trim-probe-tip");
   if (tip) tip.textContent = "正在探测视频规格与 .bak 备份…";
@@ -13691,23 +13968,55 @@ async function trimAddTargets({ videoIds = [], paths = [] }) {
     const existing = new Set(TRIM.items.map(x => x.path.toLowerCase()));
     let added = 0;
     let firstAdded = null;
+    const batchAdded = [];
     for (const it of (r.items || [])) {
       const k = it.path.toLowerCase();
       if (!existing.has(k)) {
         existing.add(k);
         it.in_sec = 0;
         it.out_sec = Number(it.duration) || 0;
+        it.extra_scripts = [];
         TRIM.items.push(it);
+        batchAdded.push(it);
         if (!firstAdded) firstAdded = it;
         added++;
+      } else {
+        const old = TRIM.items.find(x => x.path.toLowerCase() === k);
+        if (old) batchAdded.push(old);
+      }
+    }
+    // 若本次同时选中了外部 .funscript，自动绑定到对应视频（按文件名前缀匹配；单视频时全部绑定到该视频）
+    const scPaths = Array.isArray(r.script_paths) ? r.script_paths : [];
+    let attachedSc = 0;
+    if (scPaths.length) {
+      const candidates = batchAdded.length ? batchAdded : (_trimActiveItem() ? [_trimActiveItem()] : (TRIM.items.length === 1 ? [TRIM.items[0]] : []));
+      if (!candidates.length) {
+        alert(`已选 ${scPaths.length} 个脚本文件，但列表中还没有视频；请先添加视频或同时选择视频与脚本。`);
+      } else if (candidates.length === 1) {
+        attachedSc += _trimAttachScriptsToItem(candidates[0], scPaths);
+      } else {
+        const stemOf = (p) => String(p).split(/[\\/]/).pop().replace(/\.[^.]+$/, "").toLowerCase();
+        for (const sp of scPaths) {
+          const sBase = stemOf(sp);
+          let matched = candidates.find(v => {
+            const vStem = stemOf(v.path);
+            return sBase === vStem || sBase.startsWith(vStem + ".");
+          });
+          if (!matched) matched = candidates[0];
+          attachedSc += _trimAttachScriptsToItem(matched, [sp]);
+        }
       }
     }
     if (r.errors && r.errors.length) {
       alert(`部分文件探测失败（${r.errors.length} 个）：\n` + r.errors.slice(0, 5).map(e => `${e.path}: ${e.error}`).join("\n"));
     }
-    if (tip) tip.textContent = added > 0 ? `已添加 ${added} 个视频` : "所选视频已在列表中";
+    const parts = [];
+    if (added > 0) parts.push(`已添加 ${added} 个视频`);
+    if (attachedSc > 0) parts.push(`已挂载 ${attachedSc} 个外部脚本（裁剪时同步剪辑）`);
+    if (tip) tip.textContent = parts.length ? parts.join(" · ") : "所选文件已在列表中";
     trimRenderTable();
     if (firstAdded) _trimLoadPreview(firstAdded, false);
+    else if (attachedSc > 0) { _trimSyncTimelineUI(false); _trimLoadScriptCurves(_trimActiveItem()); }
   } finally {
     setTimeout(() => { const t = $("#trim-probe-tip"); if (t && t.textContent.startsWith("正在")) t.textContent = ""; }, 4000);
   }
@@ -13848,6 +14157,7 @@ async function _trimRestorePaths(paths) {
       TRIM.activeDur = realDur;
       _trimRenderRuler(realDur);
       _trimRenderKeyframes(realDur);
+      _trimRenderAxisCurves();
       _trimSyncTimelineUI(true);
     }
     _trimSyncPlayhead();
@@ -13884,27 +14194,50 @@ async function _trimRestorePaths(paths) {
     const fps = (it && it.fps > 1 && it.fps <= 240) ? it.fps : 30;
     return 1.0 / fps;
   };
-  $("#trim-step-m1s")?.addEventListener("click", () => stepBy(-1));
-  $("#trim-step-p1s")?.addEventListener("click", () => stepBy(1));
-  $("#trim-step-m1f")?.addEventListener("click", () => stepBy(-frameStep()));
-  $("#trim-step-p1f")?.addEventListener("click", () => stepBy(frameStep()));
+  $("#trim-step-m5s")?.addEventListener("click", (e) => { e.currentTarget.blur(); stepBy(-5); });
+  $("#trim-step-p5s")?.addEventListener("click", (e) => { e.currentTarget.blur(); stepBy(5); });
+  $("#trim-step-m1s")?.addEventListener("click", (e) => { e.currentTarget.blur(); stepBy(-1); });
+  $("#trim-step-p1s")?.addEventListener("click", (e) => { e.currentTarget.blur(); stepBy(1); });
+  $("#trim-step-m1f")?.addEventListener("click", (e) => { e.currentTarget.blur(); stepBy(-frameStep()); });
+  $("#trim-step-p1f")?.addEventListener("click", (e) => { e.currentTarget.blur(); stepBy(frameStep()); });
 
-  // 时间轴拖拽交互（左柄调开头 / 右柄调结束 / 选框中间整体平移 / 标尺与空白处跳转播放头）
-  const track = $("#trim-tl-track");
+  // 轴曲线图例点击显隐
+  $("#trim-axis-legend")?.addEventListener("click", (e) => {
+    const ch = e.target.closest(".trim-axis-chip[data-axis]");
+    if (!ch) return;
+    const ax = ch.dataset.axis;
+    if (TRIM.hiddenAxes.has(ax)) TRIM.hiddenAxes.delete(ax);
+    else TRIM.hiddenAxes.add(ax);
+    _trimRenderAxisCurves();
+  });
+  window.addEventListener("resize", () => {
+    if (st.activeView === "trim" && TRIM.activePath) {
+      _trimRenderRuler(TRIM.activeDur);
+      _trimRenderAxisCurves();
+    }
+  });
+
+  // 时间轴拖拽交互：
+  // - 外置左/右手柄（◂ ▸）调片段开头/结束（内侧亮蓝线为精确边界，不遮挡游标）
+  // - 顶部「↔ 平移选区」条整体移动选区
+  // - 顶部标尺红色 ▼ 游标帽、标尺、缩略图条与轴曲线空白处一律自由拖动预览游标
+  const stageCol = $("#trim-tl-stage-col");
+  const tracksWrap = $("#trim-tl-tracks-wrap");
   const ruler = $("#trim-tl-ruler");
+  const headCap = $("#trim-tl-head-cap");
   const tip = $("#trim-tl-tip");
   let drag = null; // { kind: 'in'|'out'|'move'|'seek', startX, initIn, initOut }
 
   const secFromClientX = (clientX) => {
-    const rect = track.getBoundingClientRect();
+    const rect = stageCol.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
     return ratio * TRIM.activeDur;
   };
-  const showTip = (sec) => {
+  const showTip = (sec, prefix = "") => {
     if (!tip || !TRIM.activeDur) return;
     const pct = Math.max(4, Math.min(96, (sec / TRIM.activeDur) * 100));
     tip.style.left = pct.toFixed(2) + "%";
-    tip.textContent = _trimFmtClock(sec);
+    tip.textContent = (prefix ? prefix + " " : "") + _trimFmtClock(sec);
     tip.style.display = "block";
   };
   const hideTip = () => { if (tip) tip.style.display = "none"; };
@@ -13918,35 +14251,36 @@ async function _trimRestorePaths(paths) {
     drag = { kind, startX: e.clientX, initIn: inS, initOut: outS };
     if (kind === "in") $("#trim-h-in")?.classList.add("dragging");
     if (kind === "out") $("#trim-h-out")?.classList.add("dragging");
-    if (kind === "seek" && tv) {
-      const t = secFromClientX(e.clientX);
-      tv.currentTime = t;
-      showTip(t);
-      _trimSyncPlayhead();
+    if (kind === "seek") {
+      headCap?.classList.add("dragging");
+      if (tv) {
+        const t = secFromClientX(e.clientX);
+        tv.currentTime = t;
+        showTip(t, "预览");
+        _trimSyncPlayhead();
+      }
     }
   };
   $("#trim-h-in")?.addEventListener("pointerdown", (e) => startDrag("in", e));
   $("#trim-h-out")?.addEventListener("pointerdown", (e) => startDrag("out", e));
-  $("#trim-tl-box")?.addEventListener("pointerdown", (e) => {
-    if (e.target.closest(".trim-tl-handle")) return;
-    startDrag("move", e);
-  });
-  track?.addEventListener("pointerdown", (e) => {
-    if (e.target.closest("#trim-tl-box")) return;
+  $("#trim-box-move")?.addEventListener("pointerdown", (e) => startDrag("move", e));
+  headCap?.addEventListener("pointerdown", (e) => startDrag("seek", e));
+  ruler?.addEventListener("pointerdown", (e) => startDrag("seek", e));
+  tracksWrap?.addEventListener("pointerdown", (e) => {
+    if (e.target.closest(".trim-tl-handle") || e.target.closest("#trim-box-move")) return;
     startDrag("seek", e);
   });
-  ruler?.addEventListener("pointerdown", (e) => startDrag("seek", e));
 
   window.addEventListener("pointermove", (e) => {
     if (!drag) return;
     const it = _trimActiveItem();
-    if (!it || !TRIM.activeDur || !track) return;
-    const rect = track.getBoundingClientRect();
+    if (!it || !TRIM.activeDur || !stageCol) return;
+    const rect = stageCol.getBoundingClientRect();
     const dur = TRIM.activeDur;
     if (drag.kind === "seek") {
       const t = secFromClientX(e.clientX);
       if (tv) tv.currentTime = t;
-      showTip(t);
+      showTip(t, "预览");
       _trimSyncPlayhead();
       return;
     }
@@ -13956,7 +14290,7 @@ async function _trimRestorePaths(paths) {
       t = Math.max(0, Math.min(drag.initOut - 0.3, t));
       it.in_sec = Math.round(t * 100) / 100;
       if (tv) { tv.pause(); tv.currentTime = it.in_sec; }
-      showTip(it.in_sec);
+      showTip(it.in_sec, "开头");
       _trimSyncTimelineUI(true);
       _trimSyncPlayhead();
       trimRenderTable();
@@ -13968,7 +14302,7 @@ async function _trimRestorePaths(paths) {
       t = Math.max(drag.initIn + 0.3, Math.min(dur, t));
       it.out_sec = Math.round(t * 100) / 100;
       if (tv) { tv.pause(); tv.currentTime = it.out_sec; }
-      showTip(it.out_sec);
+      showTip(it.out_sec, "结束");
       _trimSyncTimelineUI(true);
       _trimSyncPlayhead();
       trimRenderTable();
@@ -13983,7 +14317,7 @@ async function _trimRestorePaths(paths) {
       it.in_sec = Math.round(nIn * 100) / 100;
       it.out_sec = Math.round((nIn + span) * 100) / 100;
       if (tv) { tv.pause(); tv.currentTime = it.in_sec; }
-      showTip(it.in_sec);
+      showTip(it.in_sec, "区间");
       _trimSyncTimelineUI(true);
       _trimSyncPlayhead();
       trimRenderTable();
@@ -13993,19 +14327,40 @@ async function _trimRestorePaths(paths) {
     if (!drag) return;
     $("#trim-h-in")?.classList.remove("dragging");
     $("#trim-h-out")?.classList.remove("dragging");
+    headCap?.classList.remove("dragging");
     hideTip();
     drag = null;
   });
 
-  // 键盘快捷键（仅在裁剪页且未聚焦输入框时生效）
+  // 键盘快捷键（支持主键盘方向键 + 小键盘 4/6 左右滑动视频，1/3 ±5s，,/. 逐帧，0/5/Space 播放，7/I 设开头，9/O 设结束）
   window.addEventListener("keydown", (e) => {
     if (st.activeView !== "trim" || !TRIM.activePath) return;
     if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
-    if (e.code === "Space") { e.preventDefault(); playBtn?.click(); }
-    else if (e.key === "ArrowLeft") { e.preventDefault(); stepBy(e.shiftKey ? -1 : -frameStep()); }
-    else if (e.key === "ArrowRight") { e.preventDefault(); stepBy(e.shiftKey ? 1 : frameStep()); }
-    else if (e.key === "i" || e.key === "I") { e.preventDefault(); $("#trim-mark-start")?.click(); }
-    else if (e.key === "o" || e.key === "O") { e.preventDefault(); $("#trim-mark-end")?.click(); }
+    const code = e.code || "";
+    const key = e.key || "";
+    const isLeft = key === "ArrowLeft" || code === "ArrowLeft" || code === "Numpad4";
+    const isRight = key === "ArrowRight" || code === "ArrowRight" || code === "Numpad6";
+    const isPlay = code === "Space" || code === "Numpad0" || code === "Numpad5";
+    const isFastBack = code === "Numpad1";
+    const isFastFwd = code === "Numpad3";
+    const isFrameBack = key === "," || key === "<";
+    const isFrameFwd = key === "." || key === ">";
+    const isMarkIn = key === "i" || key === "I" || code === "Numpad7";
+    const isMarkOut = key === "o" || key === "O" || code === "Numpad9";
+    if (!(isLeft || isRight || isPlay || isFastBack || isFastFwd || isFrameBack || isFrameFwd || isMarkIn || isMarkOut)) return;
+    if (document.activeElement && document.activeElement.tagName === "BUTTON") {
+      try { document.activeElement.blur(); } catch (_) {}
+    }
+    e.preventDefault();
+    if (isPlay) { playBtn?.click(); }
+    else if (isLeft) { stepBy(e.ctrlKey ? -frameStep() : (e.shiftKey ? -5 : -1)); }
+    else if (isRight) { stepBy(e.ctrlKey ? frameStep() : (e.shiftKey ? 5 : 1)); }
+    else if (isFastBack) { stepBy(-5); }
+    else if (isFastFwd) { stepBy(5); }
+    else if (isFrameBack) { stepBy(-frameStep()); }
+    else if (isFrameFwd) { stepBy(frameStep()); }
+    else if (isMarkIn) { $("#trim-mark-start")?.click(); }
+    else if (isMarkOut) { $("#trim-mark-end")?.click(); }
   });
 
   $("#trim-tl-zoom")?.addEventListener("input", (e) => _trimApplyZoom(e.target.value));
@@ -14044,29 +14399,47 @@ async function _trimRestorePaths(paths) {
     trimRenderTable();
   });
 
-  $("#trim-in-sec")?.addEventListener("input", () => {
+  const applyInTimecode = (reformat) => {
     const it = _trimActiveItem();
     if (!it) return;
     const { outS } = _trimGetItemRange(it);
-    const v = Math.max(0, Math.min(outS - 0.3, parseFloat($("#trim-in-sec").value || "0") || 0));
+    const parsed = _trimParseTimecode($("#trim-in-sec").value);
+    if (Number.isNaN(parsed)) {
+      if (reformat) $("#trim-in-sec").value = _trimFmtClock(it.in_sec || 0);
+      return;
+    }
+    const v = Math.max(0, Math.min(outS - 0.3, parsed));
     it.in_sec = Math.round(v * 100) / 100;
     if (tv) { tv.pause(); tv.currentTime = it.in_sec; }
+    if (reformat) $("#trim-in-sec").value = _trimFmtClock(it.in_sec);
     _trimSyncTimelineUI(false);
     _trimSyncPlayhead();
     trimRenderTable();
-  });
-  $("#trim-out-sec")?.addEventListener("input", () => {
+  };
+  const applyOutTimecode = (reformat) => {
     const it = _trimActiveItem();
     if (!it) return;
     const { dur, inS } = _trimGetItemRange(it);
-    const raw = parseFloat($("#trim-out-sec").value || "0") || 0;
-    const v = raw <= 0 ? dur : Math.max(inS + 0.3, Math.min(dur, raw));
+    const rawStr = ($("#trim-out-sec").value || "").trim();
+    const parsed = rawStr === "" ? dur : _trimParseTimecode(rawStr);
+    if (Number.isNaN(parsed)) {
+      if (reformat) $("#trim-out-sec").value = _trimFmtClock(it.out_sec || dur);
+      return;
+    }
+    const v = parsed <= 0 ? dur : Math.max(inS + 0.3, Math.min(dur, parsed));
     it.out_sec = Math.round(v * 100) / 100;
     if (tv) { tv.pause(); tv.currentTime = it.out_sec; }
+    if (reformat) $("#trim-out-sec").value = _trimFmtClock(it.out_sec);
     _trimSyncTimelineUI(false);
     _trimSyncPlayhead();
     trimRenderTable();
-  });
+  };
+  $("#trim-in-sec")?.addEventListener("change", () => applyInTimecode(true));
+  $("#trim-in-sec")?.addEventListener("blur", () => applyInTimecode(true));
+  $("#trim-in-sec")?.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); applyInTimecode(true); e.target.blur(); } });
+  $("#trim-out-sec")?.addEventListener("change", () => applyOutTimecode(true));
+  $("#trim-out-sec")?.addEventListener("blur", () => applyOutTimecode(true));
+  $("#trim-out-sec")?.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); applyOutTimecode(true); e.target.blur(); } });
 
   // 输出模式切换（导出独立片段 vs 覆盖原片）
   $("#trim-outmode-group")?.addEventListener("click", (e) => {
@@ -14117,6 +14490,13 @@ async function _trimRestorePaths(paths) {
       if (it) _trimLoadPreview(it, true);
       return;
     }
+    const scb = e.target.closest(".trim-row-script");
+    if (scb) {
+      e.stopPropagation();
+      const it = TRIM.items.find(x => x.path === scb.dataset.path);
+      if (it) await trimPickExternalScriptsFor(it);
+      return;
+    }
     if (e.target.closest("input,button")) return;
     const tr = e.target.closest("tr[data-path]");
     if (tr) {
@@ -14150,8 +14530,18 @@ async function _trimRestorePaths(paths) {
   });
 
   $("#trim-add-files")?.addEventListener("click", async () => {
-    const r = await post("/api/pick_files", {});
+    const r = await post("/api/pick_files", { kind: "video_and_script" });
     if (r && r.ok && r.paths && r.paths.length) await trimAddTargets({ paths: r.paths });
+  });
+  $("#trim-add-scripts")?.addEventListener("click", () => trimPickExternalScriptsFor(null));
+  $("#trim-pv-add-script")?.addEventListener("click", () => trimPickExternalScriptsFor(_trimActiveItem()));
+  $("#trim-pv-clear-script")?.addEventListener("click", () => {
+    const it = _trimActiveItem();
+    if (!it) return;
+    it.extra_scripts = [];
+    _trimSyncTimelineUI(false);
+    _trimLoadScriptCurves(it);
+    trimRenderTable();
   });
 
   $("#trim-rm-sel")?.addEventListener("click", () => {
@@ -14191,7 +14581,11 @@ async function _trimRestorePaths(paths) {
       const { dur, inS, outS } = _trimGetItemRange(it);
       const tStart = Math.max(0, Math.round(inS * 100) / 100);
       const tEnd = Math.max(0, Math.round((dur - outS) * 100) / 100);
-      return { path: it.path, video_id: it.video_id ?? null, trim_start: tStart, trim_end: tEnd };
+      const entry = { path: it.path, video_id: it.video_id ?? null, trim_start: tStart, trim_end: tEnd };
+      if (Array.isArray(it.extra_scripts) && it.extra_scripts.length) {
+        entry.extra_scripts = [...it.extra_scripts];
+      }
+      return entry;
     }).filter(x => x.trim_start > 0.01 || x.trim_end > 0.01);
 
     if (!payloadItems.length) {

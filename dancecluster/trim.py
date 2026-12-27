@@ -630,6 +630,191 @@ def allocate_clip_output_path(
     return cand
 
 
+_KNOWN_SCRIPT_AXES = {
+    "pitch", "roll", "twist", "surge", "sway",
+    "vib", "pump", "suck",
+    "l0", "l1", "l2", "r0", "r1", "r2", "v0", "a0", "a1", "raw",
+}
+
+
+def parse_script_axis(script_path: str | Path) -> str:
+    """从外部 .funscript 文件名推断轴名（例如 xxx.twist.funscript -> 'twist'，xxx.funscript -> 'main'）。"""
+    p = Path(script_path)
+    stem = p.stem  # 去掉 .funscript
+    if "." in stem:
+        tail = stem.rsplit(".", 1)[-1].strip().lower()
+        if tail in _KNOWN_SCRIPT_AXES:
+            return tail
+    return "main"
+
+
+def export_external_funscripts(
+    script_paths: list[str | Path],
+    target_video: str | Path,
+    cut_start_sec: float,
+    new_duration_sec: float,
+    *,
+    has_tail_cut: bool = True,
+    backup_target_siblings: bool = False,
+) -> dict:
+    """将用户手动导入的外部 .funscript 按本次视频裁剪区间同步剪辑并输出到目标视频同目录。
+
+    - 绝不修改外部原脚本文件；
+    - 自动识别多轴后缀（.pitch / .roll / .twist / .surge / .sway / .r0 等），输出为 `<目标视频名>[.<轴>].funscript`；
+    - 覆盖原片模式下若目标视频原本有同级脚本，先留存只读 master 与 `_trim_pre` 以便一键还原。
+    """
+    tv = Path(target_video).resolve()
+    valid_srcs: list[Path] = []
+    seen_src: set[str] = set()
+    for sp in (script_paths or []):
+        if not sp:
+            continue
+        p = Path(str(sp)).resolve()
+        if not p.is_file() or p.suffix.lower() != ".funscript":
+            continue
+        nk = os.path.normcase(str(p))
+        if nk not in seen_src:
+            seen_src.add(nk)
+            valid_srcs.append(p)
+    if not valid_srcs:
+        return {"ok": True, "count": 0, "files": []}
+
+    if backup_target_siblings:
+        sibs = funscript.find_for(tv)
+        if sibs:
+            scripts.ensure_source_backup(tv)
+            pre_dir = script_trim_bak_dir(tv)
+            if not pre_dir.is_dir() or not any(pre_dir.glob("*.funscript")):
+                pre_dir.mkdir(parents=True, exist_ok=True)
+                for _ax, fp in sibs:
+                    dst = pre_dir / fp.name
+                    if not dst.exists():
+                        shutil.copy2(fp, dst)
+
+    cut_ms = max(0, int(round(cut_start_sec * 1000.0)))
+    end_ms = int(round(new_duration_sec * 1000.0)) if (has_tail_cut and new_duration_sec > 0) else None
+
+    out_files: list[str] = []
+    used_names: set[str] = set()
+    for src_fp in valid_srcs:
+        try:
+            data = json.loads(src_fp.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("actions"), list):
+            continue
+        data["actions"] = _shift_actions(data["actions"], cut_ms, end_ms)
+        axis = parse_script_axis(src_fp)
+        suffix = "" if axis == "main" else f".{axis}"
+        base_name = f"{tv.stem}{suffix}.funscript"
+        # 若用户同时导入了多个同轴脚本，避免互相覆盖
+        cand_name = base_name
+        idx = 2
+        while cand_name.lower() in used_names:
+            cand_name = f"{tv.stem}-{idx}{suffix}.funscript"
+            idx += 1
+        used_names.add(cand_name.lower())
+        dst_fp = tv.parent / cand_name
+        tmp_fp = tv.parent / f".{dst_fp.name}.{uuid.uuid4().hex[:6]}.tmp"
+        try:
+            tmp_fp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp_fp, dst_fp)
+            out_files.append(dst_fp.name)
+        finally:
+            if tmp_fp.exists():
+                try:
+                    tmp_fp.unlink()
+                except OSError:
+                    pass
+    return {"ok": True, "count": len(out_files), "files": out_files}
+
+
+_AXIS_DISPLAY_ORDER = ["main", "surge", "sway", "twist", "roll", "pitch", "l0", "l1", "l2", "r0", "r1", "r2"]
+
+
+def load_script_curves(
+    video_path: str | Path | None = None,
+    extra_scripts: list[str | Path] | None = None,
+    *,
+    max_points: int = 2400,
+) -> list[dict]:
+    """读取待裁剪视频的同级或外挂 Funscript 轴曲线数据，用于时间轴同步可视化展示。"""
+    sources: list[tuple[str, Path]] = []
+    valid_extra = [
+        Path(str(sp).strip()).resolve()
+        for sp in (extra_scripts or [])
+        if str(sp).strip() and Path(str(sp).strip()).is_file()
+        and Path(str(sp).strip()).suffix.lower() == ".funscript"
+    ]
+    if valid_extra:
+        for p in valid_extra:
+            sources.append((parse_script_axis(p), p))
+    elif video_path and Path(str(video_path)).is_file():
+        for axis, p in funscript.find_for(Path(str(video_path)).resolve()):
+            sources.append((axis, p))
+
+    if not sources:
+        return []
+
+    def _order_key(item: tuple[str, Path]) -> tuple[int, str]:
+        ax = item[0].lower()
+        return (_AXIS_DISPLAY_ORDER.index(ax) if ax in _AXIS_DISPLAY_ORDER else 99, ax)
+
+    sources.sort(key=_order_key)
+
+    curves: list[dict] = []
+    for axis, fp in sources:
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        raw_acts = data.get("actions") if isinstance(data, dict) else None
+        if not isinstance(raw_acts, list) or not raw_acts:
+            continue
+        pts: list[tuple[float, int]] = []
+        for a in raw_acts:
+            if not isinstance(a, dict) or "at" not in a or "pos" not in a:
+                continue
+            try:
+                t_s = max(0.0, float(a["at"]) / 1000.0)
+                pos = max(0, min(100, int(round(float(a["pos"])))))
+                pts.append((t_s, pos))
+            except (TypeError, ValueError):
+                continue
+        if not pts:
+            continue
+        pts.sort(key=lambda x: x[0])
+        total_cnt = len(pts)
+        # 超过上限时按桶保留波峰与波谷，保证曲线起伏不失真
+        if total_cnt > max_points:
+            buckets = max(1, max_points // 2)
+            step = total_cnt / float(buckets)
+            sampled: list[tuple[float, int]] = []
+            for bi in range(buckets):
+                lo = int(bi * step)
+                hi = min(total_cnt, int((bi + 1) * step))
+                if lo >= hi:
+                    continue
+                seg = pts[lo:hi]
+                p_min = min(seg, key=lambda x: x[1])
+                p_max = max(seg, key=lambda x: x[1])
+                if p_min[0] <= p_max[0]:
+                    sampled.append(p_min)
+                    if p_max != p_min:
+                        sampled.append(p_max)
+                else:
+                    sampled.append(p_max)
+                    sampled.append(p_min)
+            pts = sampled
+        curves.append({
+            "axis": axis,
+            "name": fp.name,
+            "count": total_cnt,
+            "actions": [[round(t, 3), p] for t, p in pts],
+        })
+    return curves
+
+
 def export_funscripts_for_clip(
     src_video: str | Path,
     clip_video: str | Path,
@@ -813,6 +998,7 @@ def trim_one(
     out_dir: str | Path | None = None,
     keep_bak: bool = True,
     sync_scripts: bool = True,
+    extra_scripts: list[str] | None = None,
     on_progress: Callable[[dict], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict:
@@ -1043,9 +1229,29 @@ def trim_one(
             except OSError:
                 pass
 
-        # ---- 同步平移关联 Funscript ----
+        # ---- 同步剪辑关联 / 外部导入 Funscript ----
         scripts_shifted = 0
-        if sync_scripts:
+        script_files: list[str] = []
+        valid_extra = [
+            str(x).strip() for x in (extra_scripts or [])
+            if str(x).strip() and Path(str(x).strip()).is_file()
+            and Path(str(x).strip()).suffix.lower() == ".funscript"
+        ]
+        if valid_extra:
+            try:
+                sres = export_external_funscripts(
+                    valid_extra,
+                    final_target,
+                    actual_start,
+                    float(out_info["duration"]),
+                    has_tail_cut=(trim_end > 0.001),
+                    backup_target_siblings=(not is_clip),
+                )
+                scripts_shifted = int(sres.get("count") or 0)
+                script_files = list(sres.get("files") or [])
+            except Exception as exc:
+                warning = (warning + "；" if warning else "") + f"外部脚本同步提示：{exc}"
+        elif sync_scripts:
             try:
                 if is_clip:
                     sres = export_funscripts_for_clip(
@@ -1063,6 +1269,7 @@ def trim_one(
                         has_tail_cut=(trim_end > 0.001),
                     )
                 scripts_shifted = int(sres.get("count") or 0)
+                script_files = list(sres.get("files") or [])
             except Exception as exc:
                 warning = (warning + "；" if warning else "") + f"脚本同步提示：{exc}"
 
@@ -1085,6 +1292,7 @@ def trim_one(
             "src_bytes": int(src_info["size_bytes"]),
             "out_bytes": int(out_info["size_bytes"]),
             "scripts_shifted": scripts_shifted,
+            "script_files": script_files,
             "seconds": elapsed,
             "warning": warning,
         }
