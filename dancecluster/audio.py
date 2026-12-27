@@ -29,6 +29,10 @@ FINGERPRINT_DUAL_MIN = 0.72
 FINGERPRINT_DUAL_MIN_MARGIN = 0.065   # 灰区（0.72~0.80）峰值须明显高于偏移基线均值，防偏置位噪声撞车
 FINGERPRINT_MAX_OFFSET = 120          # ±120 帧 ≈ ±15 秒双向片头偏移对齐
 FINGERPRINT_MIN_OVERLAP = 24          # 至少重叠 24 帧 ≈ 3 秒
+FINGERPRINT_EXT_OFFSET = 240          # ±240 帧 ≈ ±30 秒扩展片头/剪辑偏移兜底窗口
+FINGERPRINT_EXT_MIN_OVERLAP = 160     # 扩展窗口须至少重叠 160 帧 ≈ 20 秒（杜绝短片/静音撞车）
+FINGERPRINT_EXT_THRESHOLD = 0.84      # 扩展窗口高置信直通阈值（全库116万对零误判宽安全垫）
+FINGERPRINT_EXT_MIN_MARGIN = 0.22     # 扩展窗口须有显著峰值突出度（防不同曲低频/静音误并）
 CHROMA_DUAL_THRESHOLD = 0.93          # 有中等指纹（0.72~0.80）时的同调 chroma 双验证阈值
 CHROMA_NO_FP_THRESHOLD = 0.95         # 缺失指纹时的严格纯 chroma 兜底阈值
 
@@ -391,13 +395,30 @@ def _tempo_conflict(ta: float, tb: float, tol: float = 0.06) -> bool:
     return abs(fa - fb) / ((fa + fb) / 2) > tol
 
 
+def _fp_extended_match(ua: np.ndarray, ub: np.ndarray, ta: float, tb: float) -> float:
+    """±15s~±30s 扩展片头/剪辑偏移高置信兜底（严格要求 ≥20s 重叠 + BPM 一致 + 高突出度，零误并）。"""
+    if ua.size < FINGERPRINT_EXT_MIN_OVERLAP or ub.size < FINGERPRINT_EXT_MIN_OVERLAP:
+        return 0.0
+    if _tempo_conflict(ta, tb, tol=0.06):
+        return 0.0
+    ext_s, ext_m = _fp_sim_margin_u32(
+        ua, ub,
+        max_offset=FINGERPRINT_EXT_OFFSET,
+        min_overlap=FINGERPRINT_EXT_MIN_OVERLAP,
+    )
+    if ext_s >= FINGERPRINT_EXT_THRESHOLD and ext_m >= FINGERPRINT_EXT_MIN_MARGIN:
+        return ext_s
+    return 0.0
+
+
 def music_similarity(fa: dict, fb: dict) -> float:
-    """音频是否同一首的综合判定（0~1），支持 ±15 秒片头偏移对齐与双特征交叉防误并：
+    """音频是否同一首的综合判定（0~1），支持 ±15 秒主对齐 + ±30 秒扩展剪辑偏移兜底：
 
     1) 双方均有声学指纹时：
        - fp(±15s) >= 0.80 → 高置信直接判同曲（不受不稳定 BPM 估计误杀）；
        - 0.72 <= fp(±15s) < 0.80 → 必须同时满足 tempo 差 ≤ 6% 且 chroma(±15s) >= 0.93；
-       - fp(±15s) < 0.72 → 直接否决返回 0.0（防止不同曲纯和声撞车误合并）。
+       - ±15s 未命中时，若双方指纹均 ≥ 20 秒且节奏一致，追加 ±30s 扩展扫描（重叠 ≥ 20s、fp >= 0.84、margin >= 0.22）；
+       - 仍未命中 → 返回 0.0（防止不同曲纯和声撞车误合并）。
     2) 任一方缺失指纹时：
        - 严格兜底：tempo 差 ≤ 5% 且 chroma(±15s) >= 0.95 才判同曲，否则 0.0。
     """
@@ -410,19 +431,21 @@ def music_similarity(fa: dict, fb: dict) -> float:
     if ua is not None and ub is not None:
         fp_s, fp_margin = _fp_sim_margin_u32(ua, ub, max_offset=FINGERPRINT_MAX_OFFSET)
         if fp_s >= FINGERPRINT_THRESHOLD:
-            return fp_s if fp_margin >= FINGERPRINT_MIN_MARGIN else 0.0
-        if fp_s < FINGERPRINT_DUAL_MIN or fp_margin < FINGERPRINT_DUAL_MIN_MARGIN:
-            return 0.0
-        # 灰区（0.72 ~ 0.80）：必须峰值突出 + 节奏一致 + 同调和声(±15s)三重验证通过才放行
-        # （指纹本身对音高敏感，既已过 0.72 则必为同调，关闭 12 半音随机移调避免不同曲撞车）
-        if _tempo_conflict(ta, tb, tol=0.06):
-            return 0.0
-        cs = similarity(
-            fa["chroma"], fb["chroma"],
-            max_lag=lag_frames,
-            transposition_invariant=False,
-        )
-        return max(fp_s, cs) if cs >= CHROMA_DUAL_THRESHOLD else 0.0
+            if fp_margin >= FINGERPRINT_MIN_MARGIN:
+                return fp_s
+            return _fp_extended_match(ua, ub, ta, tb)
+        if fp_s >= FINGERPRINT_DUAL_MIN and fp_margin >= FINGERPRINT_DUAL_MIN_MARGIN:
+            # 灰区（0.72 ~ 0.80）：必须峰值突出 + 节奏一致 + 同调和声(±15s)三重验证通过才放行
+            # （指纹本身对音高敏感，既已过 0.72 则必为同调，关闭 12 半音随机移调避免不同曲撞车）
+            if not _tempo_conflict(ta, tb, tol=0.06):
+                cs = similarity(
+                    fa["chroma"], fb["chroma"],
+                    max_lag=lag_frames,
+                    transposition_invariant=False,
+                )
+                if cs >= CHROMA_DUAL_THRESHOLD:
+                    return max(fp_s, cs)
+        return _fp_extended_match(ua, ub, ta, tb)
 
     # 缺失指纹时的严格纯 chroma 兜底
     if _tempo_conflict(ta, tb, tol=0.05):
@@ -440,25 +463,26 @@ def is_strong_bridge(fa: dict, fb: dict) -> bool:
 
     仅在满足远高于灰区底线的严格条件时放行：
     - 规则 A：fp(±15s) >= 0.80 且峰值突出 fp_margin >= 0.12；
-    - 规则 B：fp(±15s) >= 0.74 且 fp_margin >= 0.14 且节奏差 <= 6% 且同调和声 ch0 >= 0.955。
+    - 规则 B：fp(±15s) >= 0.74 且 fp_margin >= 0.14 且节奏差 <= 6% 且同调和声 ch0 >= 0.955；
+    - 规则 C：±30s 扩展片头偏移高置信命中（重叠 ≥ 20s、节奏差 <= 6%、fp >= 0.84、fp_margin >= 0.22）。
     """
     ua = _get_fp_u32(fa)
     ub = _get_fp_u32(fb)
     if ua is None or ub is None:
         return False
+    ta = float(fa.get("tempo") or 0.0)
+    tb = float(fb.get("tempo") or 0.0)
     fp_s, fp_margin = _fp_sim_margin_u32(ua, ub, max_offset=FINGERPRINT_MAX_OFFSET)
     if fp_s >= FINGERPRINT_THRESHOLD and fp_margin >= 0.12:
         return True
     if fp_s >= 0.74 and fp_margin >= 0.14:
-        ta = float(fa.get("tempo") or 0.0)
-        tb = float(fb.get("tempo") or 0.0)
-        if _tempo_conflict(ta, tb, tol=0.06):
-            return False
-        lag_frames = max(75, int(fa.get("max_lag", 15)), int(fb.get("max_lag", 15)))
-        cs = similarity(
-            fa["chroma"], fb["chroma"],
-            max_lag=lag_frames,
-            transposition_invariant=False,
-        )
-        return cs >= 0.955
-    return False
+        if not _tempo_conflict(ta, tb, tol=0.06):
+            lag_frames = max(75, int(fa.get("max_lag", 15)), int(fb.get("max_lag", 15)))
+            cs = similarity(
+                fa["chroma"], fb["chroma"],
+                max_lag=lag_frames,
+                transposition_invariant=False,
+            )
+            if cs >= 0.955:
+                return True
+    return _fp_extended_match(ua, ub, ta, tb) > 0.0

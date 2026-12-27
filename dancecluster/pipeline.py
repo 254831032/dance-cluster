@@ -1027,6 +1027,33 @@ def _group_incremental(
         else:
             unmatched_audio_idx.append(i)
 
+    # 二轮同批强桥接：刚归入旧组的新视频（例如片头过渡版本）反过来桥接同批剩下的未匹配新视频，
+    # 避免同批导入中「A 连旧组、B 连 A 但未直连旧组」时 B 被拆成单组。
+    if unmatched_audio_idx and new_assignments:
+        changed = True
+        while changed and unmatched_audio_idx:
+            changed = False
+            still_unmatched: list[int] = []
+            assigned_items = list(new_assignments.items())
+            for i in unmatched_audio_idx:
+                ai = audios[i]
+                best_s = 0.0
+                best_gkey: int | None = None
+                for j, gk in assigned_items:
+                    aj = audios[j]
+                    if aj is None:
+                        continue
+                    s = _pair_sim(i, j)
+                    if s >= 0.74 and s > best_s and audio.is_strong_bridge(ai, aj):
+                        best_s = s
+                        best_gkey = gk
+                if best_gkey is not None:
+                    new_assignments[i] = best_gkey
+                    changed = True
+                else:
+                    still_unmatched.append(i)
+            unmatched_audio_idx = still_unmatched
+
     # 分配全新组号（避开 videos 与 groups 表中已有最大组号）
     max_v = store.conn.execute("SELECT COALESCE(MAX(music_group), 0) FROM videos").fetchone()[0]
     max_g = store.conn.execute(
