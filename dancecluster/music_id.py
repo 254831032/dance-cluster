@@ -23,12 +23,15 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
@@ -37,6 +40,7 @@ from . import ffmpeg as dc_ffmpeg
 
 DEFAULT_ACR_HOST = "identify-cn-north-1.acrcloud.cn"
 VALID_ENGINES = (
+    "multi_weight",
     "shazam",
     "acrcloud",
     "shazam_then_acr",
@@ -49,8 +53,43 @@ _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 _RATE_LOCK = threading.Lock()
 _ROUTE_LAST_TS: dict[str, float] = {}
 _ROUTE_COOLDOWN_UNTIL: dict[str, float] = {}
-_MIN_ROUTE_GAP_SEC = 3.0
+_MIN_ROUTE_GAP_SEC = 2.0
 _DEFAULT_429_COOLDOWN_SEC = 45.0
+
+_NOISE_PAREN_RE = re.compile(
+    r"[\(\[（【]\s*(?:feat\.?|ft\.?|featuring|explicit|clean|radio\s+edit|"
+    r"original\s+mix|single\s+version|album\s+version|official\s+[^)\]）】]*|"
+    r"remaster(?:ed)?[^)\]）】]*|audio|video|lyrics?)\b[^)\]）】]*[\)\]）】]",
+    re.IGNORECASE,
+)
+_NON_WORD_RE = re.compile(r"[^\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", re.UNICODE)
+
+
+def clean_song_title(raw_title: str) -> str:
+    """规范化纯歌名：仅保留歌名本身（不拼接歌手），清理多余空白。"""
+    t = re.sub(r"\s+", " ", str(raw_title or "")).strip()
+    return t
+
+
+def normalize_title_key(title: str) -> str:
+    """生成用于跨引擎/跨分段判等的归一化歌名键（忽略大小写、重音、标点与 feat/Explicit 等杂项后缀）。"""
+    s = clean_song_title(title)
+    if not s:
+        return ""
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = _NOISE_PAREN_RE.sub(" ", s)
+    s = _NON_WORD_RE.sub("", s).lower()
+    return s
+
+
+def titles_match(title_a: str, title_b: str) -> bool:
+    """判断两份识别结果是否指向同一首歌名。"""
+    ka = normalize_title_key(title_a)
+    kb = normalize_title_key(title_b)
+    if not ka or not kb:
+        return False
+    return ka == kb
 
 
 class _RateLimitError(RuntimeError):
@@ -139,9 +178,9 @@ def _parse_shazam_track(raw: dict | None, sample_sec: float, route_label: str = 
             "route": route_label,
         }
 
-    title = str(tr.get("title") or "").strip()
+    title = clean_song_title(tr.get("title") or "")
     artist = str(tr.get("subtitle") or "").strip()
-    display = f"{title} - {artist}" if artist else title
+    display = title
     genre = ""
     if isinstance(tr.get("genres"), dict):
         genre = str(tr["genres"].get("primary") or "").strip()
@@ -361,9 +400,9 @@ def load_acr_config(override: dict | None = None) -> dict:
         host = host.split("://", 1)[1].split("/", 1)[0].strip()
     ak = str(ov.get("access_key") if ov.get("access_key") is not None else s.get("acr_access_key", "")).strip()
     sk = str(ov.get("access_secret") if ov.get("access_secret") is not None else s.get("acr_access_secret", "")).strip()
-    engine = str(ov.get("engine") if ov.get("engine") is not None else s.get("music_id_engine", "shazam")).strip()
+    engine = str(ov.get("engine") if ov.get("engine") is not None else s.get("music_id_engine", "multi_weight")).strip()
     if engine not in VALID_ENGINES:
-        engine = "shazam"
+        engine = "multi_weight"
     return {
         "host": host or DEFAULT_ACR_HOST,
         "access_key": ak,
@@ -475,10 +514,10 @@ def _parse_acrcloud_track(raw: dict | None, sample_sec: float) -> dict:
         return {"matched": False, "provider": "acrcloud", "sample_sec": sample_sec, "route": "ACRCloud"}
 
     tr = music_list[0]
-    title = str(tr.get("title") or "").strip()
+    title = clean_song_title(tr.get("title") or "")
     artists = [str(a.get("name") or "").strip() for a in (tr.get("artists") or []) if isinstance(a, dict) and a.get("name")]
     artist = " / ".join(artists)
-    display = f"{title} - {artist}" if (title and artist) else (title or artist)
+    display = title
     album = str((tr.get("album") or {}).get("name") or "").strip() if isinstance(tr.get("album"), dict) else ""
     genres = [str(g.get("name") or "").strip() for g in (tr.get("genres") or []) if isinstance(g, dict) and g.get("name")]
     genre = genres[0] if genres else ""
@@ -612,6 +651,304 @@ def _extract_snippets_for_video(
     return snippets, offsets
 
 
+def _initial_sample_offset(duration: float) -> float:
+    """第一阶段双引擎并发采样点：避开片头前奏，同时尽量落在 60s 缓存范围内。"""
+    dur = float(duration or 0.0)
+    if dur <= 16.0:
+        return 0.0
+    if dur >= 60.0:
+        return round(min(45.0, max(12.0, dur * 0.30)), 1)
+    return round(max(4.0, min(dur - 12.5, dur * 0.25)), 1)
+
+
+def _dispersed_three_offsets(duration: float, avoid_sec: float | None = None) -> list[float]:
+    """生成尽量分散的 3 段采样起点（开头、中间、结尾），结尾段避开最后 15 秒片尾通用音效。"""
+    dur = float(duration or 0.0)
+    usable = max(0.0, dur - 12.5)
+    if usable <= 6.0:
+        return [0.0]
+    if usable < 30.0:
+        raw = [0.0, round(usable * 0.5, 1), round(usable, 1)]
+    else:
+        # 开头（避开前 3s 黑屏/淡入）、中间（~52%）、结尾（避开最后 15s 片尾音效，约 82%~88%）
+        t_head = min(15.0, max(3.0, usable * 0.08))
+        t_mid = usable * 0.52
+        t_tail = max(t_mid + 12.0, min(usable, dur - 28.0))
+        if t_tail > usable:
+            t_tail = usable
+        # 若某一点与第一阶段初始点太接近（< 8s），适当错开以获取全新音频信息
+        if avoid_sec is not None:
+            if abs(t_head - avoid_sec) < 8.0:
+                t_head = 2.0 if avoid_sec >= 10.0 else min(usable, avoid_sec + 10.0)
+            if abs(t_mid - avoid_sec) < 8.0:
+                t_mid = min(max(t_head + 12.0, usable * 0.62), max(t_head + 12.0, t_tail - 12.0))
+            if abs(t_tail - avoid_sec) < 8.0:
+                t_tail = max(t_mid + 10.0, usable - 6.0)
+        raw = [round(max(0.0, min(usable, x)), 1) for x in (t_head, t_mid, t_tail)]
+
+    # 去重并保持时间递增（任意两点至少隔 4 秒）
+    out: list[float] = []
+    for x in sorted(raw):
+        if not out or (x - out[-1]) >= 4.0:
+            out.append(x)
+    return out or [0.0]
+
+
+def _extract_snippets_at_offsets(
+    video_path: str | Path,
+    cache_dir: str | Path,
+    offsets: list[float],
+    cancel_check: Callable[[], None] | None = None,
+) -> list[tuple[float, bytes]]:
+    """按指定起点抽取 12s MP3 片段：<=46s 优先复用 60s 缓存音频，中后段直抽原视频。"""
+    cached_src: Path | None = None
+    if cache_dir:
+        cdir = Path(cache_dir)
+        for cand in (cdir / "audio.m4a", cdir / "audio.wav"):
+            if cand.is_file() and cand.stat().st_size > 2048:
+                cached_src = cand
+                break
+    vp = Path(video_path)
+    has_vp = vp.is_file()
+    if not has_vp and cached_src is None:
+        raise FileNotFoundError(f"源文件不存在：{vp}")
+
+    snippets: list[tuple[float, bytes]] = []
+    for sec in offsets:
+        if cancel_check is not None:
+            cancel_check()
+        # 缓存 audio.m4a 仅存前 60s；起点 <= 46s 时优先秒切缓存，否则直切原视频
+        use_src = cached_src if (cached_src is not None and sec <= 46.0) else (vp if has_vp else cached_src)
+        eff_sec = sec if (use_src == vp or sec <= 46.0) else min(sec, 46.0)
+        try:
+            raw_mp3 = _extract_snippet_mp3(use_src, start_sec=eff_sec, dur_sec=12.0)
+            snippets.append((eff_sec, raw_mp3))
+        except Exception:
+            if use_src != vp and has_vp:
+                try:
+                    raw_mp3 = _extract_snippet_mp3(vp, start_sec=sec, dur_sec=12.0)
+                    snippets.append((sec, raw_mp3))
+                except Exception:
+                    pass
+    return snippets
+
+
+def _call_shazam_one(
+    raw_mp3: bytes,
+    sample_sec: float,
+    proxy: str | None = None,
+    cancel_check: Callable[[], None] | None = None,
+) -> tuple[dict | None, str | None]:
+    try:
+        resp, route_label = _recognize_with_failover(raw_mp3, proxy=proxy, cancel_check=cancel_check)
+        parsed = _parse_shazam_track(resp, sample_sec=sample_sec, route_label=route_label)
+        return parsed, None
+    except Exception as exc:
+        return None, str(exc)
+
+
+def _call_acr_one(
+    raw_mp3: bytes,
+    sample_sec: float,
+    cfg: dict,
+    proxy: str | None = None,
+    cancel_check: Callable[[], None] | None = None,
+) -> tuple[dict | None, str | None]:
+    if not cfg.get("configured"):
+        return None, "ACRCloud 未配置"
+    try:
+        raw = _acrcloud_post_bytes(
+            raw_mp3,
+            host=cfg["host"],
+            access_key=cfg["access_key"],
+            access_secret=cfg["access_secret"],
+            proxy=proxy,
+            cancel_check=cancel_check,
+        )
+        parsed = _parse_acrcloud_track(raw, sample_sec=sample_sec)
+        return parsed, None
+    except Exception as exc:
+        return None, str(exc)
+
+
+def _merge_weighted_votes(samples: list[dict], decision: str, route_prefix: str) -> dict:
+    """多段/双引擎加权合并投票，输出纯歌名、独立歌手与清晰权重说明。"""
+    matched = [s for s in samples if s and s.get("matched") and clean_song_title(s.get("title") or "")]
+    votes_detail = [
+        {
+            "provider": s.get("provider", ""),
+            "sample_sec": round(float(s.get("sample_sec") or 0.0), 1),
+            "title": clean_song_title(s.get("title") or ""),
+            "artist": str(s.get("artist") or "").strip(),
+            "score": s.get("score"),
+            "matched": bool(s.get("matched")),
+        }
+        for s in samples if s
+    ]
+    if not matched:
+        return {
+            "matched": False,
+            "provider": "multi_weight",
+            "title": "",
+            "artist": "",
+            "display_name": "",
+            "decision": decision,
+            "route": route_prefix,
+            "votes_detail": votes_detail,
+        }
+
+    buckets: dict[str, list[dict]] = {}
+    for s in matched:
+        k = normalize_title_key(s["title"])
+        if not k:
+            continue
+        buckets.setdefault(k, []).append(s)
+
+    scored: list[tuple[float, int, int, str, list[dict]]] = []
+    for k, grp in buckets.items():
+        w = 0.0
+        provs = set()
+        max_sc = 0
+        for s in grp:
+            prov = str(s.get("provider") or "")
+            provs.add(prov)
+            sc = int(s["score"]) if s.get("score") is not None else 70
+            if sc > max_sc:
+                max_sc = sc
+            if prov == "acrcloud":
+                w += 1.0 + 0.6 * (max(0, min(100, sc)) / 100.0)
+            else:
+                w += 1.15
+        if "shazam" in provs and "acrcloud" in provs:
+            w += 1.5  # 跨引擎双共识高权重奖励
+        w += 0.45 * (len(grp) - 1)  # 多段一致奖励
+        scored.append((round(w, 2), len(grp), max_sc, k, grp))
+
+    scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    best_w, best_cnt, best_sc, _, win_grp = scored[0]
+
+    # 选出最干净的纯歌名（优先无 Explicit/feat. 杂项、出现次数多且简洁的标题）
+    def _title_rank(item: dict) -> tuple[int, int, int]:
+        t = clean_song_title(item.get("title") or "")
+        has_noise = 1 if _NOISE_PAREN_RE.search(t) else 0
+        is_acr = 0 if item.get("provider") == "acrcloud" else 1
+        return (has_noise, len(t), is_acr)
+
+    best_item = sorted(win_grp, key=_title_rank)[0]
+    best_title = clean_song_title(best_item.get("title") or "")
+    best_artist = next((str(x.get("artist") or "").strip() for x in win_grp if str(x.get("artist") or "").strip()), "")
+    best_album = next((str(x.get("album") or "").strip() for x in win_grp if str(x.get("album") or "").strip()), "")
+    best_genre = next((str(x.get("genre") or "").strip() for x in win_grp if str(x.get("genre") or "").strip()), "")
+    best_cover = next((str(x.get("cover_url") or "").strip() for x in win_grp if str(x.get("cover_url") or "").strip()), "")
+    best_shazam_url = next((str(x.get("shazam_url") or "").strip() for x in win_grp if str(x.get("shazam_url") or "").strip()), "")
+
+    total_votes = len(samples)
+    route_txt = f"{route_prefix}（{best_cnt}/{total_votes}段 · 权重{best_w:.1f}）"
+    return {
+        "matched": True,
+        "provider": "multi_weight",
+        "title": best_title,
+        "artist": best_artist,
+        "display_name": best_title,
+        "album": best_album,
+        "genre": best_genre,
+        "score": best_sc if best_sc > 0 else None,
+        "cover_url": best_cover,
+        "shazam_url": best_shazam_url,
+        "sample_sec": round(float(best_item.get("sample_sec") or 0.0), 1),
+        "decision": decision,
+        "weight": best_w,
+        "route": route_txt,
+        "votes_detail": votes_detail,
+    }
+
+
+def _recognize_multi_weight(
+    video_path: str | Path,
+    cache_dir: str | Path,
+    duration: float,
+    cfg: dict,
+    proxy: str | None = None,
+    cancel_check: Callable[[], None] | None = None,
+) -> dict:
+    """多权重并发识曲（严格按 4 分支执行）：
+    Stage 1: 并发提交 Shazam + ACRCloud
+      1) 两者都命中且歌名一致 -> 直接采用；
+      2) 两者都命中但歌名不一致 -> 抽分散 3 段并发提交 ACRCloud，合并多权重投票；
+      3) Shazam 失败 -> 抽分散 3 段并发提交 ACRCloud，合并投票；
+      4) ACRCloud 失败 -> 再取另外 3 段提交 Shazam，合并比较投票。
+    """
+    t0 = _initial_sample_offset(duration)
+    init_snips = _extract_snippets_at_offsets(video_path, cache_dir, [t0], cancel_check=cancel_check)
+    if not init_snips:
+        return {"matched": False, "provider": "multi_weight", "title": "", "artist": "", "display_name": "", "route": "抽取音频失败"}
+    sec0, raw0 = init_snips[0]
+
+    # Stage 1: 并发提交给 Shazam 与 ACRCloud
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_sh = ex.submit(_call_shazam_one, raw0, sec0, proxy, cancel_check)
+        f_acr = ex.submit(_call_acr_one, raw0, sec0, cfg, proxy, cancel_check)
+        sh0, sh_err = f_sh.result()
+        acr0, acr_err = f_acr.result()
+
+    sh_ok = bool(sh0 and sh0.get("matched"))
+    acr_ok = bool(acr0 and acr0.get("matched"))
+
+    # 分支 1：Shazam 与 ACRCloud 一致 -> 直接采用！
+    if sh_ok and acr_ok and titles_match(sh0["title"], acr0["title"]):
+        return _merge_weighted_votes([sh0, acr0], decision="both_agree", route_prefix="双引擎一致")
+
+    # 准备分散 3 段（开头、中间、结尾，避开首段 t0 与片尾音效）
+    tri_offsets = _dispersed_three_offsets(duration, avoid_sec=sec0)
+    tri_snips = _extract_snippets_at_offsets(video_path, cache_dir, tri_offsets, cancel_check=cancel_check)
+
+    # 分支 2：Shazam 和 ACRCloud 都命中但歌名不一致 -> 分散 3 段并发提交 ACRCloud 并合并投票
+    if sh_ok and acr_ok:
+        pool: list[dict] = [sh0, acr0]
+        if tri_snips and cfg.get("configured"):
+            with ThreadPoolExecutor(max_workers=len(tri_snips)) as ex:
+                futs = [ex.submit(_call_acr_one, b, s, cfg, proxy, cancel_check) for s, b in tri_snips]
+                for fut in futs:
+                    res_i, _ = fut.result()
+                    if res_i:
+                        pool.append(res_i)
+        return _merge_weighted_votes(pool, decision="conflict_resolved_acr3", route_prefix="双引擎分歧·ACR3段仲裁")
+
+    # 分支 3：Shazam 失败，同 ACRCloud 情况 -> 分散 3 段并发提交 ACRCloud 并合并投票
+    if not sh_ok and cfg.get("configured"):
+        pool = [acr0] if acr0 else []
+        if tri_snips:
+            with ThreadPoolExecutor(max_workers=len(tri_snips)) as ex:
+                futs = [ex.submit(_call_acr_one, b, s, cfg, proxy, cancel_check) for s, b in tri_snips]
+                for fut in futs:
+                    res_i, _ = fut.result()
+                    if res_i:
+                        pool.append(res_i)
+        res = _merge_weighted_votes(pool, decision="shazam_failed_acr3", route_prefix="ACR多段共识")
+        if res["matched"]:
+            return res
+        # 若 ACRCloud 全 4 段也都未命中，再把最后错误透出或返回未命中
+        if not acr_ok and sh_err and acr_err:
+            raise RuntimeError(f"Shazam 与 ACRCloud 均失败（Shazam: {sh_err}；ACR: {acr_err}）")
+        return res
+
+    # 分支 4：ACRCloud 失败（未命中/报错/未配置）-> 再取另外 3 段提交 Shazam 并比较投票
+    pool = [sh0] if sh0 else []
+    if tri_snips:
+        with ThreadPoolExecutor(max_workers=len(tri_snips)) as ex:
+            futs = [ex.submit(_call_shazam_one, b, s, proxy, cancel_check) for s, b in tri_snips]
+            for fut in futs:
+                res_i, _ = fut.result()
+                if res_i:
+                    pool.append(res_i)
+    res = _merge_weighted_votes(pool, decision="acr_failed_shazam3", route_prefix="Shazam多段共识")
+    if res["matched"]:
+        return res
+    if sh_err and acr_err:
+        raise RuntimeError(f"ACRCloud 与 Shazam 均失败（ACR: {acr_err}；Shazam: {sh_err}）")
+    return res
+
+
 def recognize_video_bgm(
     video_path: str | Path,
     cache_dir: str | Path = "",
@@ -621,11 +958,17 @@ def recognize_video_bgm(
     engine: str | None = None,
     acr_cfg: dict | None = None,
 ) -> dict:
-    """对单个视频抽取短片段并联网识别 BGM 歌名（支持 Shazam / ACRCloud / 双引擎补漏）。"""
+    """对单个视频抽取短片段并联网识别纯歌名（默认多权重并发融合：Shazam + ACRCloud + 3段仲裁）。"""
     cfg = load_acr_config(acr_cfg)
-    eff_engine = (engine or cfg["engine"] or "shazam").strip()
+    eff_engine = (engine or cfg["engine"] or "multi_weight").strip()
     if eff_engine not in VALID_ENGINES:
-        eff_engine = "shazam"
+        eff_engine = "multi_weight"
+
+    if eff_engine == "multi_weight":
+        return _recognize_multi_weight(
+            video_path, cache_dir=cache_dir, duration=duration,
+            cfg=cfg, proxy=proxy, cancel_check=cancel_check,
+        )
 
     if eff_engine == "acrcloud":
         plan = ["acrcloud"]

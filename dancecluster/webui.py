@@ -777,25 +777,29 @@ def _run_music_id_task(ctx: task_manager.TaskContext, payload: dict) -> None:
                 )
                 if res.get("matched"):
                     matched_cnt += 1
-                    disp = res.get("display_name") or ""
+                    title_only = (res.get("title") or res.get("display_name") or "").strip()
+                    artist_txt = (res.get("artist") or "").strip()
                     rt = f" [{res['route']}]" if res.get("route") else ""
-                    ctx.log(f"✓ 组 #{gk} ({cur_name}) → {disp}{rt}")
+                    ar_log = f"（歌手：{artist_txt}）" if artist_txt else ""
+                    ctx.log(f"✓ 组 #{gk} ({cur_name}) → {title_only}{ar_log}{rt}")
                     items.append({
                         "id": int(res.get("rep_video_id") or 0),
-                        "name": f"组 #{gk} → {disp}",
+                        "name": f"组 #{gk} → {title_only}",
                         "status": "ok",
                     })
                     candidates.append({
                         "group_key": gk,
                         "current_name": cur_name,
                         "matched": True,
-                        "display_name": disp,
-                        "title": res.get("title") or "",
-                        "artist": res.get("artist") or "",
+                        "display_name": title_only,
+                        "title": title_only,
+                        "artist": artist_txt,
                         "genre": res.get("genre") or "",
                         "album": res.get("album") or "",
                         "provider": res.get("provider") or "",
                         "route": res.get("route") or "",
+                        "decision": res.get("decision") or "",
+                        "votes_detail": res.get("votes_detail") or [],
                         "score": res.get("score"),
                         "rep_video_id": int(res.get("rep_video_id") or 0),
                         "rep_video_name": res.get("rep_video_name") or "",
@@ -825,9 +829,9 @@ def _run_music_id_task(ctx: task_manager.TaskContext, payload: dict) -> None:
 
             _flush_detail()
             ctx.progress(idx, total, f"已处理 {idx}/{total}（命中 {matched_cnt} · 未命中 {missed_cnt}）", "extracting")
-            # 纯 ACRCloud 商业接口只需短间隔 0.5s；含 Shazam 时保持 2.5s 礼貌间隔
+            # 纯 ACRCloud 商业接口只需短间隔 0.5s；多权重融合间隔 1.0s；纯 Shazam 保持 2.5s 礼貌间隔
             if idx < total:
-                chunks = 2 if eff_engine == "acrcloud" else 10
+                chunks = 2 if eff_engine == "acrcloud" else (4 if eff_engine == "multi_weight" else 10)
                 for _ in range(chunks):
                     ctx.check_cancel()
                     time.sleep(0.25)
@@ -2326,6 +2330,7 @@ def music_recognize_batch():
         return jsonify({"ok": False, "error": "没有符合条件的未命名音频分组"}), 400
 
     eng_label = {
+        "multi_weight": "多权重融合",
         "acrcloud": "ACRCloud",
         "shazam": "Shazam",
         "shazam_then_acr": "Shazam→ACR",
@@ -5544,9 +5549,10 @@ INDEX_HTML = r"""<!doctype html>
       </div>
       <div class="music-id-bar">
         <button type="button" id="btn-music-id-batch" class="small" title="仅对未命名分组按需抽 1 个代表视频（12 秒临时片段）联网识曲，识别后可确认写回，绝不扫描全库">🎵 批量联网识曲</button>
-        <select id="music-id-engine" title="选择联网识曲引擎（可在「商用识别设置」中配置 ACRCloud 凭据）">
-          <option value="shazam">引擎：Shazam（免费直连）</option>
-          <option value="acrcloud">引擎：ACRCloud（商业曲库）</option>
+        <select id="music-id-engine" title="选择联网识曲引擎（推荐「多权重融合」：并发 Shazam+ACRCloud，分歧/单引擎失败时自动三段分散仲裁）">
+          <option value="multi_weight" selected>引擎：多权重融合（Shazam + ACRCloud 推荐）</option>
+          <option value="shazam">引擎：仅 Shazam（免费直连）</option>
+          <option value="acrcloud">引擎：仅 ACRCloud（商业曲库）</option>
         </select>
         <select id="music-id-limit" title="单次批量识曲的分组上限">
           <option value="10">前 10 个未命名分组</option>
@@ -7169,9 +7175,9 @@ async function refreshConfig() {
     if (ak) ak.value = c.acr.access_key || "";
     if (sk) sk.value = c.acr.access_secret || "";
     if (eng && c.acr.engine) {
-      const normEng = (c.acr.engine === "acrcloud" || c.acr.engine === "shazam")
+      const normEng = (c.acr.engine === "multi_weight" || c.acr.engine === "acrcloud" || c.acr.engine === "shazam")
         ? c.acr.engine
-        : (c.acr.engine.startsWith("acr") ? "acrcloud" : "shazam");
+        : "multi_weight";
       eng.value = normEng;
     }
   }
@@ -9577,6 +9583,7 @@ function _matchGroupQuery(g, terms) {
 }
 
 const _MUSIC_ID_ENGINES = [
+  { key: "multi_weight", label: "多权重融合" },
   { key: "shazam", label: "Shazam" },
   { key: "acrcloud", label: "ACRCloud" },
 ];
@@ -9620,16 +9627,20 @@ async function _runSingleGroupMusicId(grp, gkey, engVal) {
         + `<button type="button" class="ghost small gic-cancel">关闭</button>`;
       head.insertAdjacentElement("afterend", bar);
     } else if (r.matched) {
-      const disp = r.display_name || r.title || "";
-      if (stSpan) { stSpan.className = "group-id-status ok"; stSpan.textContent = `${engInfo.label} 已识别 · 请确认`; stSpan.title = disp; }
+      const pureTitle = r.title || r.display_name || "";
+      if (stSpan) { stSpan.className = "group-id-status ok"; stSpan.textContent = `${engInfo.label} 已识别 · 请确认`; stSpan.title = pureTitle; }
       const metaParts = [];
+      if (r.artist) metaParts.push("歌手: " + r.artist);
       if (r.route) metaParts.push(r.route);
       if (r.genre) metaParts.push(r.genre);
       if (r.rep_video_name) metaParts.push("抽样: " + r.rep_video_name);
+      const detailTip = Array.isArray(r.votes_detail) && r.votes_detail.length
+        ? metaParts.join(" · ") + "\n分段详情：\n" + r.votes_detail.map(v => `  [${v.sample_sec}s] ${v.provider}: ${v.matched ? (v.title + (v.artist ? " / " + v.artist : "") + (v.score != null ? ` (${v.score}分)` : "")) : "未命中"}`).join("\n")
+        : metaParts.join(" · ");
       bar.className = "group-id-confirm";
-      bar.innerHTML = `<span class="gic-label">🎵 ${esc(engInfo.label)} 结果</span>`
-        + `<input type="text" class="gic-input" value="${esc(disp)}" placeholder="可微调后确认写回分组名">`
-        + (metaParts.length ? `<span class="gic-meta" title="${esc(metaParts.join(" · "))}">${esc(metaParts.join(" · "))}</span>` : "")
+      bar.innerHTML = `<span class="gic-label">🎵 歌名</span>`
+        + `<input type="text" class="gic-input" value="${esc(pureTitle)}" placeholder="纯歌名，可微调后确认写回分组名">`
+        + (metaParts.length ? `<span class="gic-meta" title="${esc(detailTip)}">${esc(metaParts.join(" · "))}</span>` : "")
         + `<button type="button" class="small gic-apply">✓ 确认写回</button>`
         + `<span class="gic-switch-wrap">${otherBtns}</span>`
         + `<button type="button" class="ghost small gic-cancel">忽略</button>`;
@@ -9698,15 +9709,19 @@ function _renderMusicIdReview() {
     </div>
     <div class="mir-list">
       ${pending.map(it => {
-        const meta = [it.route, it.genre, it.rep_video_name].filter(Boolean).join(" · ");
+        const pureTitle = it.title || it.display_name || "";
+        const meta = [it.artist ? ("歌手: " + it.artist) : "", it.route, it.genre, it.rep_video_name].filter(Boolean).join(" · ");
+        const vtip = Array.isArray(it.votes_detail) && it.votes_detail.length
+          ? meta + "\n分段详情：\n" + it.votes_detail.map(v => `  [${v.sample_sec}s] ${v.provider}: ${v.matched ? (v.title + (v.artist ? " / " + v.artist : "") + (v.score != null ? ` (${v.score}分)` : "")) : "未命中"}`).join("\n")
+          : meta;
         return `<div class="mir-row" data-gkey="${it.group_key}">
           <input type="checkbox" class="mir-ck" checked>
           <span class="mir-orig" title="当前组名：${esc(it.current_name)}">${esc(it.current_name)}</span>
           <span class="mir-arrow">→</span>
-          <input type="text" class="mir-name" value="${esc(it.display_name)}" title="可编辑后再确认写回">
-          ${meta ? `<span class="mir-meta" title="${esc(meta)}">${esc(meta)}</span>` : ""}
+          <input type="text" class="mir-name" value="${esc(pureTitle)}" title="纯歌名，可编辑后再确认写回">
+          ${meta ? `<span class="mir-meta" title="${esc(vtip)}">${esc(meta)}</span>` : ""}
           <button type="button" class="small mir-apply-btn mir-one-apply">写回</button>
-          ${_otherEngineButtonsHtml(it.provider || "shazam", it.group_key, "mir-retry-btn")}
+          ${_otherEngineButtonsHtml(it.provider || "multi_weight", it.group_key, "mir-retry-btn")}
           <button type="button" class="ghost small mir-one-skip" title="忽略此条">✕</button>
         </div>`;
       }).join("")}
@@ -9798,9 +9813,12 @@ function _renderMusicIdReview() {
         if (!r.ok) {
           alert(r.error || "切换引擎识别失败");
         } else if (r.matched && target) {
-          target.display_name = r.display_name || r.title || target.display_name;
+          target.title = r.title || r.display_name || target.title || target.display_name;
+          target.display_name = target.title;
+          target.artist = r.artist || "";
           target.provider = r.provider || nextEng;
           target.route = r.route || nextEng;
+          target.votes_detail = r.votes_detail || [];
           target.genre = r.genre || "";
           _renderMusicIdReview();
           return;
