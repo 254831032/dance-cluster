@@ -756,6 +756,8 @@ def _call_shazam_one(
         parsed = _parse_shazam_track(resp, sample_sec=sample_sec, route_label=route_label)
         return parsed, None
     except Exception as exc:
+        if type(exc).__name__ == "TaskCancelled":
+            raise
         return None, str(exc)
 
 
@@ -780,6 +782,8 @@ def _call_acr_one(
         parsed = _parse_acrcloud_track(raw, sample_sec=sample_sec)
         return parsed, None
     except Exception as exc:
+        if type(exc).__name__ == "TaskCancelled":
+            raise
         return None, str(exc)
 
 
@@ -794,6 +798,7 @@ def _merge_weighted_votes(samples: list[dict], decision: str, route_prefix: str)
             "artist": str(s.get("artist") or "").strip(),
             "score": s.get("score"),
             "matched": bool(s.get("matched")),
+            **({"error": str(s["error"])} if s.get("error") else {}),
         }
         for s in samples if s
     ]
@@ -816,17 +821,25 @@ def _merge_weighted_votes(samples: list[dict], decision: str, route_prefix: str)
             continue
         buckets.setdefault(k, []).append(s)
 
-    scored: list[tuple[float, int, int, str, list[dict]]] = []
+    scored: list[tuple[float, int, int, int | None, str, list[dict]]] = []
     for k, grp in buckets.items():
         w = 0.0
         provs = set()
-        max_sc = 0
+        max_rank_sc = 0
+        max_real_sc: int | None = None
         for s in grp:
             prov = str(s.get("provider") or "")
             provs.add(prov)
-            sc = int(s["score"]) if s.get("score") is not None else 70
-            if sc > max_sc:
-                max_sc = sc
+            raw_sc = s.get("score")
+            if raw_sc is not None:
+                real_sc = int(raw_sc)
+                if max_real_sc is None or real_sc > max_real_sc:
+                    max_real_sc = real_sc
+                sc = real_sc
+            else:
+                sc = 70
+            if sc > max_rank_sc:
+                max_rank_sc = sc
             if prov == "acrcloud":
                 w += 1.0 + 0.6 * (max(0, min(100, sc)) / 100.0)
             else:
@@ -834,10 +847,10 @@ def _merge_weighted_votes(samples: list[dict], decision: str, route_prefix: str)
         if "shazam" in provs and "acrcloud" in provs:
             w += 1.5  # 跨引擎双共识高权重奖励
         w += 0.45 * (len(grp) - 1)  # 多段一致奖励
-        scored.append((round(w, 2), len(grp), max_sc, k, grp))
+        scored.append((round(w, 2), len(grp), max_rank_sc, max_real_sc, k, grp))
 
     scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
-    best_w, best_cnt, best_sc, _, win_grp = scored[0]
+    best_w, best_cnt, _, best_real_sc, _, win_grp = scored[0]
 
     # 选出最干净的纯歌名（优先无括号/Remix 后缀、简洁的纯歌名）
     def _title_rank(item: dict) -> tuple[int, int, int]:
@@ -864,7 +877,7 @@ def _merge_weighted_votes(samples: list[dict], decision: str, route_prefix: str)
         "display_name": best_title,
         "album": best_album,
         "genre": best_genre,
-        "score": best_sc if best_sc > 0 else None,
+        "score": best_real_sc,
         "cover_url": best_cover,
         "shazam_url": best_shazam_url,
         "sample_sec": round(float(best_item.get("sample_sec") or 0.0), 1),
@@ -872,6 +885,18 @@ def _merge_weighted_votes(samples: list[dict], decision: str, route_prefix: str)
         "weight": best_w,
         "route": route_txt,
         "votes_detail": votes_detail,
+    }
+
+
+def _err_sample(provider: str, sample_sec: float, err: str | None) -> dict:
+    return {
+        "matched": False,
+        "provider": provider,
+        "sample_sec": round(float(sample_sec), 1),
+        "title": "",
+        "artist": "",
+        "score": None,
+        "error": err or "未命中",
     }
 
 
@@ -902,6 +927,8 @@ def _recognize_multi_weight(
         f_acr = ex.submit(_call_acr_one, raw0, sec0, cfg, proxy, cancel_check)
         sh0, sh_err = f_sh.result()
         acr0, acr_err = f_acr.result()
+    if cancel_check is not None:
+        cancel_check()
 
     sh_ok = bool(sh0 and sh0.get("matched"))
     acr_ok = bool(acr0 and acr0.get("matched"))
@@ -919,40 +946,55 @@ def _recognize_multi_weight(
         pool: list[dict] = [sh0, acr0]
         if tri_snips and cfg.get("configured"):
             with ThreadPoolExecutor(max_workers=len(tri_snips)) as ex:
-                futs = [ex.submit(_call_acr_one, b, s, cfg, proxy, cancel_check) for s, b in tri_snips]
-                for fut in futs:
-                    res_i, _ = fut.result()
-                    if res_i:
-                        pool.append(res_i)
+                futs = [(s, ex.submit(_call_acr_one, b, s, cfg, proxy, cancel_check)) for s, b in tri_snips]
+                for s, fut in futs:
+                    res_i, err_i = fut.result()
+                    pool.append(res_i if res_i else _err_sample("acrcloud", s, err_i))
+        if cancel_check is not None:
+            cancel_check()
         return _merge_weighted_votes(pool, decision="conflict_resolved_acr3", route_prefix="双引擎分歧·ACR3段仲裁")
 
     # 分支 3：Shazam 失败，同 ACRCloud 情况 -> 分散 3 段并发提交 ACRCloud 并合并投票
     if not sh_ok and cfg.get("configured"):
-        pool = [acr0] if acr0 else []
+        pool = [acr0 if acr0 else _err_sample("acrcloud", sec0, acr_err)]
         if tri_snips:
             with ThreadPoolExecutor(max_workers=len(tri_snips)) as ex:
-                futs = [ex.submit(_call_acr_one, b, s, cfg, proxy, cancel_check) for s, b in tri_snips]
-                for fut in futs:
-                    res_i, _ = fut.result()
-                    if res_i:
-                        pool.append(res_i)
+                futs = [(s, ex.submit(_call_acr_one, b, s, cfg, proxy, cancel_check)) for s, b in tri_snips]
+                for s, fut in futs:
+                    res_i, err_i = fut.result()
+                    pool.append(res_i if res_i else _err_sample("acrcloud", s, err_i))
+        if cancel_check is not None:
+            cancel_check()
         res = _merge_weighted_votes(pool, decision="shazam_failed_acr3", route_prefix="ACR多段共识")
         if res["matched"]:
             return res
-        # 若 ACRCloud 全 4 段也都未命中，再把最后错误透出或返回未命中
+        # 若首段双双未命中且 ACR 全 4 段也未命中、同时 Shazam 本身未报错（非 429），补试 Shazam 3 段提升召回
+        if not acr_ok and not sh_err and tri_snips:
+            sh_pool: list[dict] = [sh0 if sh0 else _err_sample("shazam", sec0, sh_err)]
+            with ThreadPoolExecutor(max_workers=len(tri_snips)) as ex:
+                futs = [(s, ex.submit(_call_shazam_one, b, s, proxy, cancel_check)) for s, b in tri_snips]
+                for s, fut in futs:
+                    res_i, err_i = fut.result()
+                    sh_pool.append(res_i if res_i else _err_sample("shazam", s, err_i))
+            if cancel_check is not None:
+                cancel_check()
+            res_sh = _merge_weighted_votes(sh_pool, decision="both_missed_shazam3", route_prefix="Shazam多段补救")
+            if res_sh["matched"]:
+                return res_sh
         if not acr_ok and sh_err and acr_err:
             raise RuntimeError(f"Shazam 与 ACRCloud 均失败（Shazam: {sh_err}；ACR: {acr_err}）")
         return res
 
     # 分支 4：ACRCloud 失败（未命中/报错/未配置）-> 再取另外 3 段提交 Shazam 并比较投票
-    pool = [sh0] if sh0 else []
+    pool = [sh0 if sh0 else _err_sample("shazam", sec0, sh_err)]
     if tri_snips:
         with ThreadPoolExecutor(max_workers=len(tri_snips)) as ex:
-            futs = [ex.submit(_call_shazam_one, b, s, proxy, cancel_check) for s, b in tri_snips]
-            for fut in futs:
-                res_i, _ = fut.result()
-                if res_i:
-                    pool.append(res_i)
+            futs = [(s, ex.submit(_call_shazam_one, b, s, proxy, cancel_check)) for s, b in tri_snips]
+            for s, fut in futs:
+                res_i, err_i = fut.result()
+                pool.append(res_i if res_i else _err_sample("shazam", s, err_i))
+    if cancel_check is not None:
+        cancel_check()
     res = _merge_weighted_votes(pool, decision="acr_failed_shazam3", route_prefix="Shazam多段共识")
     if res["matched"]:
         return res

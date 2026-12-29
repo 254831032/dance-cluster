@@ -9492,7 +9492,7 @@ function _toggleGroupSplitMode(grp, type) {
         const gkey = parseInt(idBtn.dataset.gkey, 10);
         const grp = idBtn.closest(".group");
         const engSel = document.getElementById("music-id-engine");
-        const engVal = engSel ? engSel.value : "shazam";
+        const engVal = engSel ? engSel.value : "multi_weight";
         if (grp && Number.isFinite(gkey)) {
           await _runSingleGroupMusicId(grp, gkey, engVal);
         }
@@ -9503,7 +9503,7 @@ function _toggleGroupSplitMode(grp, type) {
         const gkey = parseInt(playGrpBtn.dataset.gkey, 10);
         const head = playGrpBtn.closest(".group-head");
         const nameInp = head ? head.querySelector("input[data-gkey]") : null;
-        const gname = (nameInp ? nameInp.value : playGrpBtn.dataset.gname) || ((type === "music" ? "音乐组 " : "动作组 ") + gkey);
+        const gname = ((nameInp ? (nameInp.dataset.origName || nameInp.value) : "") || playGrpBtn.dataset.gname) || ((type === "music" ? "音乐组 " : "动作组 ") + gkey);
         switchView("player", { groupFilter: { type, key: gkey, name: gname }, autoplay: true });
         return;
       }
@@ -9935,7 +9935,7 @@ async function loadMusicIdCandidates(autoOpenIfNew = false) {
       const limitSel = document.getElementById("music-id-limit");
       const limit = limitSel ? parseInt(limitSel.value, 10) : 20;
       const proxyVal = proxyInp ? proxyInp.value.trim() : "";
-      const engVal = engSel ? engSel.value : "shazam";
+      const engVal = engSel ? engSel.value : "multi_weight";
       const d = _groupStore.music;
       const unrenamed = d && d.groups ? d.groups.filter(g => !g.renamed).length : 0;
       if (d && d.groups && unrenamed === 0) {
