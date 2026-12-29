@@ -516,6 +516,79 @@ def _acrcloud_post_bytes(
     raise RuntimeError(f"ACRCloud 请求失败：{last_err}")
 
 
+ACR_MIN_SCORE = 60
+ACR_CAND_DELTA = 15
+
+# 常见国内野生搬运/抖音二传垃圾标题特征（仅在无官方厂牌/无外站元数据时生效，不误伤正规发行曲）
+_UGC_SPAM_TITLE_RE = re.compile(
+    r"(?:抖音热播|抖音热搜|抖音版|抖音神曲|抖音最火|快手热播|网红版|热潮动感版|淹心版|车载\s*DJ|社会摇|蹦迪版|土嗨)",
+    re.I,
+)
+
+
+def _release_date_sort_key(rd: str) -> str:
+    """较早发行日期排在前面（用于原版优先于后上传的盗传版）；无日期排最后。"""
+    s = (rd or "").strip()
+    if len(s) >= 4 and s[:4].isdigit():
+        return s[:10].ljust(10, "9")
+    return "9999-99-99"
+
+
+def _parse_single_acr_entry(tr: dict, sample_sec: float) -> dict | None:
+    if not isinstance(tr, dict):
+        return None
+    title = clean_song_title(tr.get("title") or "")
+    if not title:
+        return None
+    raw_artists = [str(a.get("name") or "").strip() for a in (tr.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+    # 去重重复歌手名（如 "小可 / 小可 / 珊姐" -> "小可 / 珊姐"）
+    dedup_artists: list[str] = []
+    seen_art: set[str] = set()
+    for a in raw_artists:
+        ak = a.lower()
+        if ak not in seen_art:
+            seen_art.add(ak)
+            dedup_artists.append(a)
+    artist = " / ".join(dedup_artists)
+    album = str((tr.get("album") or {}).get("name") or "").strip() if isinstance(tr.get("album"), dict) else ""
+    genres = [str(g.get("name") or "").strip() for g in (tr.get("genres") or []) if isinstance(g, dict) and g.get("name")]
+    genre = genres[0] if genres else ""
+    raw_sc = tr.get("score")
+    score = int(raw_sc) if raw_sc is not None else None
+    label = str(tr.get("label") or "").strip()
+    release_date = str(tr.get("release_date") or "").strip()
+    ext_ids = tr.get("external_ids") if isinstance(tr.get("external_ids"), dict) else {}
+    ext_meta = tr.get("external_metadata") if isinstance(tr.get("external_metadata"), dict) else {}
+    has_official_meta = bool(label or ext_ids or ext_meta)
+    is_ugc_spam = (not has_official_meta) and bool(_UGC_SPAM_TITLE_RE.search(title))
+    try:
+        play_offset_ms = int(tr["play_offset_ms"]) if tr.get("play_offset_ms") is not None else None
+    except Exception:
+        play_offset_ms = None
+    try:
+        duration_ms = int(tr["duration_ms"]) if tr.get("duration_ms") is not None else None
+    except Exception:
+        duration_ms = None
+    return {
+        "matched": True,
+        "provider": "acrcloud",
+        "title": title,
+        "artist": artist,
+        "display_name": title,
+        "album": album,
+        "genre": genre,
+        "score": score,
+        "label": label,
+        "release_date": release_date,
+        "has_official_meta": has_official_meta,
+        "is_ugc_spam": is_ugc_spam,
+        "play_offset_ms": play_offset_ms,
+        "duration_ms": duration_ms,
+        "sample_sec": sample_sec,
+        "route": f"ACRCloud{f' ({score}分)' if score is not None else ''}",
+    }
+
+
 def _parse_acrcloud_track(raw: dict | None, sample_sec: float) -> dict:
     st = raw.get("status") if isinstance(raw, dict) else None
     if not isinstance(st, dict) or int(st.get("code", -1)) != 0:
@@ -525,29 +598,56 @@ def _parse_acrcloud_track(raw: dict | None, sample_sec: float) -> dict:
     if not music_list:
         return {"matched": False, "provider": "acrcloud", "sample_sec": sample_sec, "route": "ACRCloud"}
 
-    tr = music_list[0]
-    title = clean_song_title(tr.get("title") or "")
-    artists = [str(a.get("name") or "").strip() for a in (tr.get("artists") or []) if isinstance(a, dict) and a.get("name")]
-    artist = " / ".join(artists)
-    display = title
-    album = str((tr.get("album") or {}).get("name") or "").strip() if isinstance(tr.get("album"), dict) else ""
-    genres = [str(g.get("name") or "").strip() for g in (tr.get("genres") or []) if isinstance(g, dict) and g.get("name")]
-    genre = genres[0] if genres else ""
-    score = tr.get("score")
-    return {
-        "matched": bool(title),
-        "provider": "acrcloud",
-        "title": title,
-        "artist": artist,
-        "display_name": display,
-        "album": album,
-        "genre": genre,
-        "score": int(score) if score is not None else None,
-        "label": str(tr.get("label") or "").strip(),
-        "release_date": str(tr.get("release_date") or "").strip(),
-        "sample_sec": sample_sec,
-        "route": f"ACRCloud{f' ({score}分)' if score is not None else ''}",
-    }
+    parsed_all = [x for x in (_parse_single_acr_entry(tr, sample_sec) for tr in music_list) if x]
+    if not parsed_all:
+        return {"matched": False, "provider": "acrcloud", "sample_sec": sample_sec, "route": "ACRCloud"}
+
+    # 过滤低置信度误撞噪声（ACRCloud score < 60 基本不可信）
+    high_conf = [x for x in parsed_all if x["score"] is None or x["score"] >= ACR_MIN_SCORE]
+    if not high_conf:
+        top_low = max(parsed_all, key=lambda x: x["score"] if x["score"] is not None else -1)
+        return {
+            "matched": False,
+            "provider": "acrcloud",
+            "sample_sec": sample_sec,
+            "route": "ACRCloud",
+            "filtered_low": {
+                "title": top_low["title"],
+                "artist": top_low["artist"],
+                "score": top_low["score"],
+            },
+        }
+
+    top_sc = max((x["score"] for x in high_conf if x["score"] is not None), default=100)
+    min_keep = max(ACR_MIN_SCORE, top_sc - ACR_CAND_DELTA)
+    kept = [x for x in high_conf if x["score"] is None or x["score"] >= min_keep]
+
+    # 同分并列时，优先有正规厂牌/外部元数据 > 非搬运词 UGC > 搬运词 UGC > 发行更早 > 时长更完整
+    def _cand_rank(x: dict):
+        sc = x["score"] if x["score"] is not None else 70
+        off_flag = 1 if x.get("has_official_meta") else 0
+        spam_flag = 1 if x.get("is_ugc_spam") else 0
+        rd = _release_date_sort_key(x.get("release_date") or "")
+        dur = x.get("duration_ms") or 0
+        return (-sc, -off_flag, spam_flag, rd, -dur)
+
+    kept.sort(key=_cand_rank)
+
+    # 单段内按规范歌名去重（最多保留前 5 个并列高分候选），避免同段对同一首歌重复计票
+    deduped: list[dict] = []
+    seen_keys: set[str] = set()
+    for c in kept:
+        k = normalize_title_key(c["title"])
+        if not k or k in seen_keys:
+            continue
+        seen_keys.add(k)
+        deduped.append(c)
+        if len(deduped) >= 5:
+            break
+
+    primary = dict(deduped[0])
+    primary["candidates"] = deduped
+    return primary
 
 
 def test_acrcloud_connection(
@@ -797,7 +897,23 @@ def _fmt_sample_log(provider: str, sec: float, res: dict | None, err: str | None
         sc = f" · {res['score']}分" if res.get("score") is not None else ""
         rt = f" · {res['route']}" if (provider == "shazam" and res.get("route")) else ""
         ar_s = f" / {ar}" if ar else ""
-        return f"  · {tag} @ {sec:.1f}s → 命中「{t}」{ar_s}{sc}{rt}"
+        extra = ""
+        cands = res.get("candidates")
+        if provider == "acrcloud":
+            meta_tag = "" if res.get("has_official_meta") else (" [疑似搬运]" if res.get("is_ugc_spam") else " [无官方元数据]")
+        else:
+            meta_tag = ""
+        if provider == "acrcloud" and isinstance(cands, list) and len(cands) > 1:
+            other_parts = []
+            for c in cands[1:4]:
+                ct = c.get("title") or ""
+                cs = f"({c['score']}分)" if c.get("score") is not None else ""
+                other_parts.append(f"「{ct}」{cs}")
+            extra = f"（同段并列：{' / '.join(other_parts)}）"
+        return f"  · {tag} @ {sec:.1f}s → 命中「{t}」{ar_s}{sc}{rt}{meta_tag}{extra}"
+    if res and isinstance(res.get("filtered_low"), dict):
+        fl = res["filtered_low"]
+        return f"  · {tag} @ {sec:.1f}s → 未命中（已过滤低置信候选「{fl.get('title') or ''}」{fl.get('score')}分 < {ACR_MIN_SCORE}）"
     return f"  · {tag} @ {sec:.1f}s → 未命中"
 
 
@@ -825,20 +941,32 @@ def _merge_weighted_votes(
     route_prefix: str,
     emit: Callable[[str], None] | None = None,
 ) -> dict:
-    """多段/双引擎加权合并投票，输出纯歌名、独立歌手与清晰权重说明。"""
+    """多段/双引擎加权合并投票（支持 ACRCloud 同段多高分候选联合投票、时间轴线性一致性与正规元数据加权）。"""
     matched = [s for s in samples if s and s.get("matched") and clean_song_title(s.get("title") or "")]
-    votes_detail = [
-        {
+    votes_detail = []
+    for s in samples:
+        if not s:
+            continue
+        item = {
             "provider": s.get("provider", ""),
             "sample_sec": round(float(s.get("sample_sec") or 0.0), 1),
             "title": clean_song_title(s.get("title") or ""),
             "artist": str(s.get("artist") or "").strip(),
             "score": s.get("score"),
             "matched": bool(s.get("matched")),
-            **({"error": str(s["error"])} if s.get("error") else {}),
         }
-        for s in samples if s
-    ]
+        if s.get("error"):
+            item["error"] = str(s["error"])
+        elif isinstance(s.get("filtered_low"), dict):
+            fl = s["filtered_low"]
+            item["error"] = f"低置信过滤({fl.get('title') or ''} {fl.get('score')}分)"
+        if isinstance(s.get("candidates"), list) and len(s["candidates"]) > 1:
+            item["alt_in_seg"] = [
+                {"title": clean_song_title(c.get("title") or ""), "score": c.get("score")}
+                for c in s["candidates"][1:4]
+            ]
+        votes_detail.append(item)
+
     if not matched:
         if emit:
             emit(f"权重汇总（{route_prefix}）：0/{len(samples)} 段命中 → 未识别")
@@ -851,21 +979,36 @@ def _merge_weighted_votes(
             "decision": decision,
             "route": route_prefix,
             "votes_detail": votes_detail,
+            "alt_candidates": [],
         }
 
+    # 展开每个采样段的高分候选：同一采样段内已按 normalize_title_key 去重，确保每段对每首歌最多投 1 票
     buckets: dict[str, list[dict]] = {}
-    for s in matched:
-        k = normalize_title_key(s["title"])
-        if not k:
-            continue
-        buckets.setdefault(k, []).append(s)
+    for seg_idx, s in enumerate(matched):
+        cands = s.get("candidates") if (s.get("provider") == "acrcloud" and isinstance(s.get("candidates"), list) and s.get("candidates")) else [s]
+        seen_in_seg: set[str] = set()
+        for c in cands:
+            t_clean = clean_song_title(c.get("title") or "")
+            k = normalize_title_key(t_clean)
+            if not k or k in seen_in_seg:
+                continue
+            seen_in_seg.add(k)
+            entry = dict(c)
+            entry["_seg_idx"] = seg_idx
+            buckets.setdefault(k, []).append(entry)
 
-    scored: list[tuple[float, int, int, int | None, str, list[dict]]] = []
+    scored: list[tuple[float, int, int, int, str, int | None, str, list[dict], list[str], set[str]]] = []
     for k, grp in buckets.items():
         w = 0.0
-        provs = set()
+        provs: set[str] = set()
         max_rank_sc = 0
         max_real_sc: int | None = None
+        has_official = False
+        has_ugc_spam = False
+        earliest_rd = "9999-99-99"
+        acr_deltas: list[float] = []
+        notes: list[str] = []
+
         for s in grp:
             prov = str(s.get("provider") or "")
             provs.add(prov)
@@ -880,16 +1023,51 @@ def _merge_weighted_votes(
             if sc > max_rank_sc:
                 max_rank_sc = sc
             if prov == "acrcloud":
-                w += 1.0 + 0.6 * (max(0, min(100, sc)) / 100.0)
+                base_w = 1.0 + 0.6 * (max(0, min(100, sc)) / 100.0)
+                is_off = bool(s.get("has_official_meta") or s.get("label"))
+                is_spam = bool(s.get("is_ugc_spam"))
+                if is_off:
+                    has_official = True
+                    w += base_w
+                elif is_spam:
+                    has_ugc_spam = True
+                    w += base_w * 0.45
+                else:
+                    w += base_w * 0.65
+                rd_k = _release_date_sort_key(s.get("release_date") or "")
+                if rd_k < earliest_rd:
+                    earliest_rd = rd_k
+                po = s.get("play_offset_ms")
+                dm = s.get("duration_ms")
+                ssec = float(s.get("sample_sec") or 0.0)
+                # 排除顶到曲目结尾（如 120s 盗传截断）的伪偏移
+                if po is not None and (dm is None or dm <= 0 or po < dm - 1500):
+                    acr_deltas.append(po / 1000.0 - ssec)
             else:
-                w += 1.15
+                w += 1.35
+
+        only_unverified_acr = (provs == {"acrcloud"}) and (not has_official)
         if "shazam" in provs and "acrcloud" in provs:
             w += 1.5  # 跨引擎双共识高权重奖励
-        w += 0.45 * (len(grp) - 1)  # 多段一致奖励
-        scored.append((round(w, 2), len(grp), max_rank_sc, max_real_sc, k, grp))
+            notes.append("双引擎")
+        if len(grp) > 1:
+            w += (0.25 if only_unverified_acr else 0.45) * (len(grp) - 1)  # 多段一致奖励
+        if len(acr_deltas) >= 2 and (max(acr_deltas) - min(acr_deltas)) <= 3.0:
+            w += 0.20 if only_unverified_acr else 0.35  # 多段时间轴 1:1 线性对齐奖励
+            notes.append("时间轴对齐")
+        if has_official:
+            w += 0.25  # 正规厂牌/发行元数据奖励
+            notes.append("正规发行")
+        elif only_unverified_acr:
+            if earliest_rd != "9999-99-99" and not has_ugc_spam:
+                w += 0.10  # 野生曲内部优先保留有发行日期的条目
+            notes.append("疑似搬运" if has_ugc_spam else "无官方元数据")
 
-    scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
-    best_w, best_cnt, _, best_real_sc, _, win_grp = scored[0]
+        scored.append((round(w, 2), len(grp), max_rank_sc, 1 if (has_official or "shazam" in provs) else 0, earliest_rd, max_real_sc, k, grp, notes, provs))
+
+    # 排序：权重降序 → 命中段数降序 → 最高分降序 → 正规发行/Shazam 优先 → 发行日期更早优先
+    scored.sort(key=lambda x: (-x[0], -x[1], -x[2], -x[3], x[4]))
+    best_w, best_cnt, _, _, _, best_real_sc, _, win_grp, _, _ = scored[0]
 
     # 选出最干净的纯歌名（优先无括号/Remix 后缀、简洁的纯歌名）
     def _title_rank(item: dict) -> tuple[int, int, int]:
@@ -903,16 +1081,46 @@ def _merge_weighted_votes(
     best_artist = next((str(x.get("artist") or "").strip() for x in win_grp if str(x.get("artist") or "").strip()), "")
     best_album = next((str(x.get("album") or "").strip() for x in win_grp if str(x.get("album") or "").strip()), "")
     best_genre = next((str(x.get("genre") or "").strip() for x in win_grp if str(x.get("genre") or "").strip()), "")
+    best_label = next((str(x.get("label") or "").strip() for x in win_grp if str(x.get("label") or "").strip()), "")
+    best_release_date = next((str(x.get("release_date") or "").strip() for x in win_grp if str(x.get("release_date") or "").strip()), "")
     best_cover = next((str(x.get("cover_url") or "").strip() for x in win_grp if str(x.get("cover_url") or "").strip()), "")
     best_shazam_url = next((str(x.get("shazam_url") or "").strip() for x in win_grp if str(x.get("shazam_url") or "").strip()), "")
 
     total_votes = len(samples)
+    alt_rows = list(scored[1:4])
+    # 确保 Shazam 命中的正规候选不会被 3 条野生搬运曲挤出备选芯片
+    if not any("shazam" in r[9] for r in [scored[0], *alt_rows]):
+        sh_row = next((r for r in scored[4:] if "shazam" in r[9]), None)
+        if sh_row is not None:
+            if len(alt_rows) >= 3:
+                alt_rows[-1] = sh_row
+            else:
+                alt_rows.append(sh_row)
+    alt_candidates = []
+    for w, cnt, _, _, _, real_sc, _, g, _, _ in alt_rows:
+        ai = sorted(g, key=_title_rank)[0]
+        alt_candidates.append({
+            "title": clean_song_title(ai.get("title") or ""),
+            "artist": next((str(x.get("artist") or "").strip() for x in g if str(x.get("artist") or "").strip()), ""),
+            "album": next((str(x.get("album") or "").strip() for x in g if str(x.get("album") or "").strip()), ""),
+            "genre": next((str(x.get("genre") or "").strip() for x in g if str(x.get("genre") or "").strip()), ""),
+            "label": next((str(x.get("label") or "").strip() for x in g if str(x.get("label") or "").strip()), ""),
+            "release_date": next((str(x.get("release_date") or "").strip() for x in g if str(x.get("release_date") or "").strip()), ""),
+            "cover_url": next((str(x.get("cover_url") or "").strip() for x in g if str(x.get("cover_url") or "").strip()), ""),
+            "shazam_url": next((str(x.get("shazam_url") or "").strip() for x in g if str(x.get("shazam_url") or "").strip()), ""),
+            "weight": w,
+            "hits": cnt,
+            "total": total_votes,
+            "score": real_sc,
+        })
+
     if emit:
-        rank_str = "；".join(
-            f"{idx})「{clean_song_title(sorted(g, key=_title_rank)[0].get('title') or '')}」权重 {w:.1f} ({cnt}/{total_votes}段)"
-            for idx, (w, cnt, _, _, _, g) in enumerate(scored[:4], start=1)
-        )
-        emit(f"权重汇总（{route_prefix}）：{rank_str}")
+        rank_parts = []
+        for idx, (w, cnt, _, _, _, _, _, g, nts, _) in enumerate(scored[:4], start=1):
+            t0_name = clean_song_title(sorted(g, key=_title_rank)[0].get("title") or "")
+            nt_s = f"[{'/'.join(nts)}]" if nts else ""
+            rank_parts.append(f"{idx})「{t0_name}」权重 {w:.1f} ({cnt}/{total_votes}段){nt_s}")
+        emit(f"权重汇总（{route_prefix}）：{'；'.join(rank_parts)}")
         ar_s = f" ｜ 歌手「{best_artist}」" if best_artist else ""
         emit(f"✓ 最终采用纯歌名：「{best_title}」{ar_s}")
 
@@ -925,6 +1133,8 @@ def _merge_weighted_votes(
         "display_name": best_title,
         "album": best_album,
         "genre": best_genre,
+        "label": best_label,
+        "release_date": best_release_date,
         "score": best_real_sc,
         "cover_url": best_cover,
         "shazam_url": best_shazam_url,
@@ -933,6 +1143,7 @@ def _merge_weighted_votes(
         "weight": best_w,
         "route": route_txt,
         "votes_detail": votes_detail,
+        "alt_candidates": alt_candidates,
     }
 
 
@@ -994,11 +1205,14 @@ def _recognize_multi_weight(
     sh_ok = bool(sh0 and sh0.get("matched"))
     acr_ok = bool(acr0 and acr0.get("matched"))
 
-    # 分支 1：Shazam 与 ACRCloud 一致 -> 直接采用！
-    if sh_ok and acr_ok and titles_match(sh0["title"], acr0["title"]):
-        if emit:
-            emit(f"→ 命中分支 1（双引擎歌名一致：{normalize_title_key(sh0['title'])}），无需二次分段，总耗时 {time.monotonic() - t_begin:.2f}s")
-        return _merge_weighted_votes([sh0, acr0], decision="both_agree", route_prefix="双引擎一致", emit=emit)
+    # 分支 1：Shazam 与 ACRCloud（含同段并列高分候选）歌名一致 -> 直接采用！
+    if sh_ok and acr_ok:
+        acr_cands = acr0.get("candidates") if isinstance(acr0.get("candidates"), list) else [acr0]
+        matched_acr = next((c for c in acr_cands if titles_match(sh0["title"], c.get("title") or "")), None)
+        if matched_acr is not None:
+            if emit:
+                emit(f"→ 命中分支 1（双引擎歌名一致：{normalize_title_key(sh0['title'])}），无需二次分段，总耗时 {time.monotonic() - t_begin:.2f}s")
+            return _merge_weighted_votes([sh0, matched_acr], decision="both_agree", route_prefix="双引擎一致", emit=emit)
 
     # 准备分散 3 段（开头、中间、结尾，避开首段 t0 与片尾音效）
     tri_offsets = _dispersed_three_offsets(duration, avoid_sec=sec0)
@@ -1015,6 +1229,7 @@ def _recognize_multi_weight(
     # 分支 2：Shazam 和 ACRCloud 都命中但歌名不一致 -> 分散 3 段并发提交 ACRCloud 并合并投票
     if sh_ok and acr_ok:
         pool: list[dict] = [sh0, acr0]
+        acr_stage_hits: list[dict] = [acr0]
         if tri_snips and cfg.get("configured"):
             t_s2 = time.monotonic()
             with ThreadPoolExecutor(max_workers=len(tri_snips)) as ex:
@@ -1023,11 +1238,40 @@ def _recognize_multi_weight(
                     res_i, err_i = fut.result()
                     if emit:
                         emit(_fmt_sample_log("acrcloud", s, res_i, err_i))
+                    if res_i and res_i.get("matched"):
+                        acr_stage_hits.append(res_i)
                     pool.append(res_i if res_i else _err_sample("acrcloud", s, err_i))
             if emit:
-                emit(f"Stage 2 ACRCloud 3 段并发耗时 {time.monotonic() - t_s2:.2f}s（总耗时 {time.monotonic() - t_begin:.2f}s）")
+                emit(f"Stage 2 ACRCloud 3 段并发耗时 {time.monotonic() - t_s2:.2f}s")
         if cancel_check is not None:
             cancel_check()
+
+        # 若 ACRCloud 全 4 段没有任何一条含正规发行元数据（全是无厂牌/无外站 ID 的野生搬运曲），
+        # 补跑 Shazam 分散 3 段核验正规原曲，避免多段野生搬运曲靠数量压死正规歌曲
+        any_acr_official = any(
+            bool(c.get("has_official_meta") or c.get("label"))
+            for item in acr_stage_hits
+            for c in (item.get("candidates") if isinstance(item.get("candidates"), list) else [item])
+        )
+        if not any_acr_official and tri_snips:
+            if emit:
+                emit("→ ACRCloud 全段均无正规发行元数据（疑似野生搬运曲），补跑 Shazam 分散 3 段核验正规原曲…")
+            t_s2b = time.monotonic()
+            with ThreadPoolExecutor(max_workers=len(tri_snips)) as ex:
+                futs = [(s, ex.submit(_call_shazam_one, b, s, proxy, cancel_check)) for s, b in tri_snips]
+                for s, fut in futs:
+                    res_i, err_i = fut.result()
+                    if emit:
+                        emit(_fmt_sample_log("shazam", s, res_i, err_i))
+                    pool.append(res_i if res_i else _err_sample("shazam", s, err_i))
+            if emit:
+                emit(f"Stage 2b Shazam 3 段核验耗时 {time.monotonic() - t_s2b:.2f}s（总耗时 {time.monotonic() - t_begin:.2f}s）")
+            if cancel_check is not None:
+                cancel_check()
+            return _merge_weighted_votes(pool, decision="conflict_verified_shazam3", route_prefix="Shazam核验·过滤野生搬运", emit=emit)
+
+        if emit:
+            emit(f"总耗时 {time.monotonic() - t_begin:.2f}s")
         return _merge_weighted_votes(pool, decision="conflict_resolved_acr3", route_prefix="双引擎分歧·ACR3段仲裁", emit=emit)
 
     # 分支 3：Shazam 失败，同 ACRCloud 情况 -> 分散 3 段并发提交 ACRCloud 并合并投票
@@ -1175,6 +1419,22 @@ def recognize_video_bgm(
                     last_route = route_label
                 emit(_fmt_sample_log(prov, sec, parsed, None))
                 if parsed.get("matched"):
+                    if prov == "acrcloud" and isinstance(parsed.get("candidates"), list) and len(parsed["candidates"]) > 1:
+                        parsed["alt_candidates"] = [
+                            {
+                                "title": clean_song_title(c.get("title") or ""),
+                                "artist": str(c.get("artist") or "").strip(),
+                                "album": str(c.get("album") or "").strip(),
+                                "genre": str(c.get("genre") or "").strip(),
+                                "label": str(c.get("label") or "").strip(),
+                                "release_date": str(c.get("release_date") or "").strip(),
+                                "weight": None,
+                                "hits": 1,
+                                "total": 1,
+                                "score": c.get("score"),
+                            }
+                            for c in parsed["candidates"][1:4]
+                        ]
                     parsed["trace"] = trace
                     return parsed
         except Exception as exc:
@@ -1195,6 +1455,27 @@ def recognize_video_bgm(
         "route": last_route,
         "trace": trace,
     }
+
+
+def extract_music_info(res: dict | None, override_title: str | None = None) -> dict:
+    """从识曲结果中抽取可持久化绑定到音频分组的结构化音乐元数据。"""
+    if not isinstance(res, dict):
+        return {}
+    title = (override_title if override_title is not None else (res.get("title") or res.get("display_name") or "")).strip()
+    info = {
+        "title": title,
+        "artist": str(res.get("artist") or "").strip(),
+        "album": str(res.get("album") or "").strip(),
+        "genre": str(res.get("genre") or "").strip(),
+        "label": str(res.get("label") or "").strip(),
+        "release_date": str(res.get("release_date") or "").strip(),
+        "cover_url": str(res.get("cover_url") or "").strip(),
+        "shazam_url": str(res.get("shazam_url") or "").strip(),
+        "provider": str(res.get("provider") or "").strip(),
+        "route": str(res.get("route") or "").strip(),
+        "score": res.get("score"),
+    }
+    return {k: v for k, v in info.items() if v is not None and v != ""}
 
 
 def pick_group_representative(members: list[dict]) -> dict | None:
@@ -1279,7 +1560,12 @@ def recognize_music_group(
         ).fetchone()
         already_renamed = bool(cur["renamed"]) if cur is not None else False
         if force_rename or not already_renamed:
-            store.rename_group("music", gkey, res["display_name"])
+            store.rename_group(
+                "music",
+                gkey,
+                res["display_name"],
+                music_info=extract_music_info(res),
+            )
             res["renamed"] = True
 
     return res

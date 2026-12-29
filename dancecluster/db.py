@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS groups (
     group_key  INTEGER NOT NULL,
     name       TEXT,
     renamed    INTEGER DEFAULT 0,
+    music_info TEXT,
     UNIQUE(group_type, group_key)
 );
 
@@ -249,11 +250,13 @@ class Store:
                 self.conn.execute("ALTER TABLE video_features ADD COLUMN landmark_blob BLOB")
         except sqlite3.OperationalError:
             pass
-        # 迁移：groups 表补 renamed 列（手动改名的组不随重新分组被覆盖）
+        # 迁移：groups 表补 renamed / music_info 列（手动改名的组与绑定音乐信息不随重新分组被覆盖）
         try:
             gcols = {r[1] for r in self.conn.execute("PRAGMA table_info(groups)")}
             if "renamed" not in gcols:
                 self.conn.execute("ALTER TABLE groups ADD COLUMN renamed INTEGER DEFAULT 0")
+            if "music_info" not in gcols:
+                self.conn.execute("ALTER TABLE groups ADD COLUMN music_info TEXT")
         except sqlite3.OperationalError:
             pass
         # 迁移：tasks 表补 title / payload 列（支持任务标题与失败/取消重试）
@@ -907,14 +910,65 @@ class Store:
         ).fetchall()
         return {int(r["group_key"]): r["name"] for r in rows if r["name"]}
 
-    def rename_group(self, group_type: str, key: int, name: str) -> None:
+    @staticmethod
+    def _normalize_music_info(music_info: dict | None) -> str | None:
+        if not isinstance(music_info, dict):
+            return None
+        allowed = (
+            "title", "artist", "album", "genre", "label", "release_date",
+            "cover_url", "shazam_url", "provider", "route", "score",
+        )
+        cleaned: dict = {}
+        for k in allowed:
+            v = music_info.get(k)
+            if v is None:
+                continue
+            if k == "score":
+                try:
+                    cleaned[k] = int(v)
+                except (TypeError, ValueError):
+                    pass
+            else:
+                s = str(v).strip()
+                if s:
+                    cleaned[k] = s
+        if not cleaned:
+            return None
+        return json.dumps(cleaned, ensure_ascii=False)
+
+    def rename_group(self, group_type: str, key: int, name: str, music_info: dict | None = None) -> None:
         name = (name or "").strip()
+        mi_json = self._normalize_music_info(music_info) if music_info is not None else None
+        if mi_json is not None:
+            self.conn.execute(
+                "INSERT INTO groups (group_type, group_key, name, renamed, music_info) VALUES (?, ?, ?, 1, ?) "
+                "ON CONFLICT(group_type, group_key) DO UPDATE SET name = excluded.name, renamed = 1, music_info = excluded.music_info",
+                (group_type, int(key), name, mi_json),
+            )
+        else:
+            self.conn.execute(
+                "INSERT INTO groups (group_type, group_key, name, renamed) VALUES (?, ?, ?, 1) "
+                "ON CONFLICT(group_type, group_key) DO UPDATE SET name = excluded.name, renamed = 1",
+                (group_type, int(key), name),
+            )
+        self.conn.commit()
+
+    def set_group_music_info(self, group_type: str, key: int, music_info: dict | None) -> dict | None:
+        """单独更新或清空分组绑定的音乐元数据（不改动组名与 renamed 状态）。"""
+        gk = int(key)
+        mi_json = self._normalize_music_info(music_info) if music_info else None
+        row = self.conn.execute(
+            "SELECT id FROM groups WHERE group_type = ? AND group_key = ?",
+            (group_type, gk),
+        ).fetchone()
+        if row is None:
+            self.ensure_groups(group_type, [gk])
         self.conn.execute(
-            "INSERT INTO groups (group_type, group_key, name, renamed) VALUES (?, ?, ?, 1) "
-            "ON CONFLICT(group_type, group_key) DO UPDATE SET name = excluded.name, renamed = 1",
-            (group_type, int(key), name),
+            "UPDATE groups SET music_info = ? WHERE group_type = ? AND group_key = ?",
+            (mi_json, group_type, gk),
         )
         self.conn.commit()
+        return json.loads(mi_json) if mi_json else None
 
     def prune_groups(self, group_type: str) -> int:
         """删除该类型下没有成员的组名记录（重新分组后清理空组），返回删除数。"""
@@ -977,11 +1031,11 @@ class Store:
             raise ValueError(f"目标分组 #{dst_k} 不存在或为空")
 
         src_g = self.conn.execute(
-            "SELECT name, renamed FROM groups WHERE group_type = ? AND group_key = ?",
+            "SELECT name, renamed, music_info FROM groups WHERE group_type = ? AND group_key = ?",
             (group_type, src_k),
         ).fetchone()
         dst_g = self.conn.execute(
-            "SELECT name, renamed FROM groups WHERE group_type = ? AND group_key = ?",
+            "SELECT name, renamed, music_info FROM groups WHERE group_type = ? AND group_key = ?",
             (group_type, dst_k),
         ).fetchone()
 
@@ -989,12 +1043,18 @@ class Store:
             f"UPDATE videos SET {col} = ?, updated_at = ? WHERE {col} = ?",
             (dst_k, _now(), src_k),
         )
-        # 若目标组未手动命名而源组已命名，继承源组歌名
+        # 若目标组未手动命名而源组已命名，继承源组歌名（及绑定音乐信息）
         if (not dst_g or not dst_g["renamed"]) and src_g and src_g["renamed"] and src_g["name"]:
+            mi_keep = (dst_g["music_info"] if (dst_g and dst_g["music_info"]) else None) or src_g["music_info"]
             self.conn.execute(
-                "INSERT INTO groups (group_type, group_key, name, renamed) VALUES (?, ?, ?, 1) "
-                "ON CONFLICT(group_type, group_key) DO UPDATE SET name = excluded.name, renamed = 1",
-                (group_type, dst_k, src_g["name"]),
+                "INSERT INTO groups (group_type, group_key, name, renamed, music_info) VALUES (?, ?, ?, 1, ?) "
+                "ON CONFLICT(group_type, group_key) DO UPDATE SET name = excluded.name, renamed = 1, music_info = COALESCE(excluded.music_info, groups.music_info)",
+                (group_type, dst_k, src_g["name"], mi_keep),
+            )
+        elif dst_g and not dst_g["music_info"] and src_g and src_g["music_info"]:
+            self.conn.execute(
+                "UPDATE groups SET music_info = ? WHERE group_type = ? AND group_key = ?",
+                (src_g["music_info"], group_type, dst_k),
             )
         self.conn.execute(
             "DELETE FROM groups WHERE group_type = ? AND group_key = ?",
@@ -1203,27 +1263,28 @@ class Store:
             "moved_videos": total_moved_videos,
         }
 
-    def snapshot_renamed_video_groups(self, group_type: str) -> dict[int, tuple[int, str]]:
-        """记录重聚类前每个视频所属的「已命名分组」：{video_id: (old_group_key, old_name)}。"""
+    def snapshot_renamed_video_groups(self, group_type: str) -> dict[int, tuple[int, str, str | None]]:
+        """记录重聚类前每个视频所属的「已命名分组」：{video_id: (old_group_key, old_name, music_info_json)}。"""
         col = "music_group" if group_type == "music" else "dance_group"
         renamed = {
-            int(r["group_key"]): str(r["name"])
+            int(r["group_key"]): (str(r["name"]), r["music_info"])
             for r in self.conn.execute(
-                "SELECT group_key, name FROM groups WHERE group_type = ? AND renamed = 1 AND name IS NOT NULL AND name != ''",
+                "SELECT group_key, name, music_info FROM groups WHERE group_type = ? AND renamed = 1 AND name IS NOT NULL AND name != ''",
                 (group_type,),
             )
         }
         if not renamed:
             return {}
-        out: dict[int, tuple[int, str]] = {}
+        out: dict[int, tuple[int, str, str | None]] = {}
         for r in self.conn.execute(f"SELECT id, {col} AS gkey FROM videos WHERE {col} IS NOT NULL"):
             gk = int(r["gkey"])
             if gk in renamed:
-                out[int(r["id"])] = (gk, renamed[gk])
+                nm, mi = renamed[gk]
+                out[int(r["id"])] = (gk, nm, mi)
         return out
 
-    def restore_renamed_groups(self, group_type: str, old_map: dict[int, tuple[int, str]], new_assignments: list[tuple[int, int]]) -> int:
-        """重聚类落盘后，按新组内成员投票自动把旧的已命名歌名精准迁移到新组号，彻底杜绝串位。"""
+    def restore_renamed_groups(self, group_type: str, old_map: dict[int, tuple], new_assignments: list[tuple[int, int]]) -> int:
+        """重聚类落盘后，按新组内成员投票自动把旧的已命名歌名与绑定音乐信息精准迁移到新组号，彻底杜绝串位。"""
         self.conn.execute("DELETE FROM groups WHERE group_type = ?", (group_type,))
         by_new: dict[int, list[int]] = {}
         for vid, new_k in new_assignments:
@@ -1231,22 +1292,26 @@ class Store:
 
         migrated = 0
         for new_k, vids in by_new.items():
-            votes: dict[str, list[int]] = {}  # name -> [count, min_old_key]
+            votes: dict[str, list] = {}  # name -> [count, min_old_key, music_info_json]
             for vid in vids:
                 info = old_map.get(vid)
                 if not info:
                     continue
-                old_k, old_name = info
+                old_k = int(info[0])
+                old_name = str(info[1])
+                old_mi = info[2] if len(info) >= 3 else None
                 if old_name not in votes:
-                    votes[old_name] = [0, old_k]
+                    votes[old_name] = [0, old_k, old_mi]
                 votes[old_name][0] += 1
                 if old_k < votes[old_name][1]:
                     votes[old_name][1] = old_k
+                if not votes[old_name][2] and old_mi:
+                    votes[old_name][2] = old_mi
             if votes:
-                best_name = sorted(votes.items(), key=lambda kv: (-kv[1][0], kv[1][1]))[0][0]
+                best_name, best_meta = sorted(votes.items(), key=lambda kv: (-kv[1][0], kv[1][1]))[0]
                 self.conn.execute(
-                    "INSERT INTO groups (group_type, group_key, name, renamed) VALUES (?, ?, ?, 1)",
-                    (group_type, new_k, best_name),
+                    "INSERT INTO groups (group_type, group_key, name, renamed, music_info) VALUES (?, ?, ?, 1, ?)",
+                    (group_type, new_k, best_name, best_meta[2]),
                 )
                 migrated += 1
         self.conn.commit()
@@ -1255,7 +1320,7 @@ class Store:
         return migrated
 
     def groups_overview(self, group_type: str) -> list[dict]:
-        """返回 [{key, name, members:[{id,name,status}]}]，name 未命名时用默认。"""
+        """返回 [{key, name, renamed, music_info, members:[{id,name,status}]}]，name 未命名时用默认。"""
         col = "music_group" if group_type == "music" else "dance_group"
         rows = self.conn.execute(
             f"SELECT id, name, status, funscript_count, funscript_axes, "
@@ -1264,13 +1329,19 @@ class Store:
         ).fetchall()
         named: dict[int, str] = {}
         renamed_map: dict[int, bool] = {}
+        music_info_map: dict[int, dict | None] = {}
         for r in self.conn.execute(
-            "SELECT group_key, name, renamed FROM groups WHERE group_type = ?", (group_type,)
+            "SELECT group_key, name, renamed, music_info FROM groups WHERE group_type = ?", (group_type,)
         ):
             gk = int(r["group_key"])
             if r["name"]:
                 named[gk] = r["name"]
             renamed_map[gk] = bool(r["renamed"])
+            if r["music_info"]:
+                try:
+                    music_info_map[gk] = json.loads(r["music_info"])
+                except Exception:
+                    music_info_map[gk] = None
         grouped: dict[int, dict] = {}
         for r in rows:
             k = int(r["gkey"])
@@ -1290,6 +1361,7 @@ class Store:
                 "key": k,
                 "name": named.get(k) or Path(members[0]["name"]).stem,
                 "renamed": renamed_map.get(k, False),
+                "music_info": music_info_map.get(k),
                 "has_multi_bgm": any(m.get("is_multi_bgm") for m in members),
                 "members": members,
             })

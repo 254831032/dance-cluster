@@ -797,10 +797,16 @@ def _run_music_id_task(ctx: task_manager.TaskContext, payload: dict) -> None:
                         "artist": artist_txt,
                         "genre": res.get("genre") or "",
                         "album": res.get("album") or "",
+                        "label": res.get("label") or "",
+                        "release_date": res.get("release_date") or "",
+                        "cover_url": res.get("cover_url") or "",
+                        "shazam_url": res.get("shazam_url") or "",
+                        "music_info": music_id.extract_music_info(res),
                         "provider": res.get("provider") or "",
                         "route": res.get("route") or "",
                         "decision": res.get("decision") or "",
                         "votes_detail": res.get("votes_detail") or [],
+                        "alt_candidates": res.get("alt_candidates") or [],
                         "trace": res.get("trace") or [],
                         "score": res.get("score"),
                         "rep_video_id": int(res.get("rep_video_id") or 0),
@@ -2136,12 +2142,35 @@ def groups_rename():
     gtype = str(body.get("type", "music"))
     key = int(body.get("key", -1))
     name = str(body.get("name", "")).strip()
+    raw_mi = body.get("music_info")
+    music_info = raw_mi if isinstance(raw_mi, dict) else None
     if gtype not in ("music", "dance") or key < 0 or not name:
         return jsonify({"ok": False, "error": "参数不完整"}), 400
     store = _store()
     try:
-        store.rename_group(gtype, key, name)
+        store.rename_group(gtype, key, name, music_info=music_info)
         return jsonify({"ok": True})
+    finally:
+        store.close()
+
+
+@app.post("/api/groups/music_info")
+def groups_set_music_info():
+    """单独更新或清空分组绑定的结构化音乐元数据（歌手/专辑/流派/厂牌/发行日等）。"""
+    body = request.get_json(force=True, silent=True) or {}
+    gtype = str(body.get("type", "music"))
+    try:
+        key = int(body.get("key", -1))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "无效的分组 key"}), 400
+    if gtype not in ("music", "dance") or key < 0:
+        return jsonify({"ok": False, "error": "参数不完整"}), 400
+    raw_mi = body.get("music_info")
+    mi = raw_mi if isinstance(raw_mi, dict) else None
+    store = _store()
+    try:
+        saved = store.set_group_music_info(gtype, key, mi)
+        return jsonify({"ok": True, "music_info": saved})
     finally:
         store.close()
 
@@ -2354,7 +2383,7 @@ def music_recognize_batch():
 
 @app.post("/api/music/apply_renames")
 def music_apply_renames():
-    """批量确认写回音频分组名称。"""
+    """批量确认写回音频分组名称及绑定的音乐元数据。"""
     body = request.get_json(force=True, silent=True) or {}
     raw_items = body.get("items") or []
     if not isinstance(raw_items, list) or not raw_items:
@@ -2372,8 +2401,10 @@ def music_apply_renames():
             name = str(it.get("name") or "").strip()
             if not name:
                 continue
-            store.rename_group("music", gk, name)
-            applied.append({"group_key": gk, "name": name})
+            raw_mi = it.get("music_info")
+            mi = raw_mi if isinstance(raw_mi, dict) else None
+            store.rename_group("music", gk, name, music_info=mi)
+            applied.append({"group_key": gk, "name": name, "music_info": mi})
         return jsonify({"ok": True, "applied": len(applied), "items": applied})
     finally:
         store.close()
@@ -4792,10 +4823,26 @@ INDEX_HTML = r"""<!doctype html>
   .thumb-sm { width:64px; height:36px; object-fit:cover; border-radius:4px; vertical-align:middle; background:#0a0d12; }
   .group { border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-bottom:12px; background:var(--panel); content-visibility:auto; contain-intrinsic-size:600px 220px; }
   .group-head { display:flex; align-items:center; gap:10px; }
+  .hidden { display:none !important; }
   .group-head .tag { background:var(--accent); color:#fff; border-radius:6px; padding:2px 8px; font-size:12px; }
+  .group-head .group-name-text { flex:0 1 320px; font-size:14px; font-weight:600; color:var(--text); padding:5px 2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .group-head input[type=text] { flex:0 1 320px; }
   .group-head input[type=text].dirty { border-color:var(--warn); box-shadow:0 0 0 2px rgba(240,180,41,.18); }
-  .group-rename-ok, .group-rename-cancel { flex-shrink:0; }
+  .group-rename-edit, .group-rename-ok, .group-rename-cancel { flex-shrink:0; }
+  .group-music-meta { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:8px; padding:6px 10px; border-radius:8px; background:rgba(91,140,255,.07); border:1px solid rgba(91,140,255,.18); font-size:12px; color:var(--dim); }
+  .group-music-meta .gmm-cover { width:26px; height:26px; border-radius:5px; object-fit:cover; flex-shrink:0; background:#0a0d12; border:1px solid rgba(255,255,255,.08); }
+  .group-music-meta .gmm-item { display:inline-flex; align-items:center; gap:3px; color:#c8d5ea; }
+  .group-music-meta .gmm-item b { font-weight:500; color:var(--dim); }
+  .group-music-meta .gmm-tag { font-size:11px; padding:1px 6px; border-radius:999px; background:rgba(255,255,255,.06); color:#9fb4d4; }
+  .group-music-meta .gmm-link { font-size:11px; color:#7aa2ff; text-decoration:none; }
+  .group-music-meta .gmm-link:hover { text-decoration:underline; }
+  .group-music-meta .gmm-edit-btn { margin-left:auto; padding:2px 8px; font-size:11px; }
+  .group-music-editor { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:8px; padding:8px 10px; border-radius:8px; background:rgba(91,140,255,.09); border:1px solid rgba(91,140,255,.35); font-size:12px; }
+  .group-music-editor label { display:inline-flex; align-items:center; gap:4px; color:var(--dim); font-size:11px; }
+  .group-music-editor input[type=text] { width:126px; padding:3px 7px; font-size:12px; }
+  .group-music-editor input.gme-date { width:104px; }
+  .group-music-editor input.gme-genre { width:92px; }
+  .group-music-editor .gme-actions { display:inline-flex; align-items:center; gap:5px; margin-left:auto; }
   .members { flex:1; min-width:0; display:flex; flex-wrap:wrap; gap:12px; align-content:flex-start; }
   .member { width:120px; }
   .member img { width:100%; aspect-ratio:16/9; object-fit:cover; border-radius:6px; background:#0a0d12; }
@@ -4991,6 +5038,9 @@ INDEX_HTML = r"""<!doctype html>
   .group.split-mode .member.split-sel::after { content:"✓"; display:flex; align-items:center; justify-content:center; font-size:11px; font-weight:700; color:#1a1304; background:var(--warn); border-color:var(--warn); }
   .group-hit-badge { font-size:11px; padding:2px 7px; border-radius:999px; background:rgba(91,140,255,.18); color:#9bc0ff; border:1px solid rgba(91,140,255,.4); }
   .gic-log, .mir-log { flex-basis:100%; margin:6px 0 0; padding:8px 10px; border-radius:6px; background:#090c11; border:1px solid #1e2736; font:11px/1.55 monospace; color:#9eb0cc; white-space:pre-wrap; word-break:break-word; max-height:200px; overflow:auto; }
+  .gic-alts, .mir-alts { flex-basis:100%; display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:4px; font-size:11px; color:var(--muted); }
+  .gic-alt-chip, .mir-alt-chip { padding:2px 8px; border-radius:999px; border:1px solid rgba(110,168,254,.35); background:rgba(110,168,254,.1); color:#b8d4ff; font-size:11px; cursor:pointer; }
+  .gic-alt-chip:hover, .mir-alt-chip:hover { background:rgba(110,168,254,.24); border-color:rgba(110,168,254,.7); }
   .music-id-log-panel { margin:8px 0 12px; padding:10px 12px; border-radius:10px; background:#0b0f16; border:1px solid var(--line); }
   .music-id-log-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; font-size:12px; }
   .music-id-log-body { margin:0; padding:8px 10px; border-radius:6px; background:#070a0f; border:1px solid #1a2130; font:11px/1.55 monospace; color:#9eb0cc; white-space:pre-wrap; word-break:break-word; max-height:240px; overflow:auto; }
@@ -8726,7 +8776,7 @@ function groupOptions(freshMusic) {
   };
 }
 
-function _syncGroupNameLocally(type, gkey, newName) {
+function _syncGroupNameLocally(type, gkey, newName, musicInfo = undefined) {
   const key = Number(gkey);
   const name = String(newName || "").trim();
   if (!name || !Number.isFinite(key)) return;
@@ -8734,7 +8784,13 @@ function _syncGroupNameLocally(type, gkey, newName) {
   const cached = _groupStore[type];
   if (cached && cached.groups) {
     const target = cached.groups.find(g => g.key === key);
-    if (target) { target.name = name; target.renamed = true; }
+    if (target) {
+      target.name = name;
+      target.renamed = true;
+      if (musicInfo !== undefined && musicInfo !== null) {
+        target.music_info = musicInfo;
+      }
+    }
   }
   // 2. 立即同步内存中的 st.videos（原文件列表 / 筛选下拉 / 详情页移动分组 / 关联脚本弹窗均依赖它）
   const colKey = type === "music" ? "music_group" : "dance_group";
@@ -9225,29 +9281,127 @@ function _toggleGroupSplitMode(grp, type) {
   _updateGroupSplitBar(grp);
 }
 
+function _buildGroupMusicMetaEl(mi) {
+  if (!mi || typeof mi !== "object") return null;
+  const parts = [];
+  if (mi.artist) parts.push(`<span class="gmm-item"><b>歌手</b> ${esc(mi.artist)}</span>`);
+  if (mi.album) parts.push(`<span class="gmm-item"><b>专辑</b> ${esc(mi.album)}</span>`);
+  if (mi.genre) parts.push(`<span class="gmm-tag">${esc(mi.genre)}</span>`);
+  if (mi.label) parts.push(`<span class="gmm-tag">${esc(mi.label)}</span>`);
+  if (mi.release_date) parts.push(`<span class="gmm-tag">${esc(mi.release_date)}</span>`);
+  if (mi.route) parts.push(`<span class="gmm-tag" title="识曲依据">${esc(mi.route)}</span>`);
+  if (mi.shazam_url) parts.push(`<a class="gmm-link" href="${esc(mi.shazam_url)}" target="_blank" rel="noopener">Shazam ↗</a>`);
+  if (!parts.length && !mi.cover_url) return null;
+  const el = document.createElement("div");
+  el.className = "group-music-meta";
+  const cover = mi.cover_url
+    ? `<img class="gmm-cover" src="${esc(mi.cover_url)}" loading="lazy" onerror="this.remove()">`
+    : "";
+  el.innerHTML = cover + parts.join("") + `<button type="button" class="ghost small gmm-edit-btn" title="编辑歌手、专辑、流派、厂牌、发行日">✎ 编辑信息</button>`;
+  return el;
+}
+
+function _renderOrUpdateGroupMusicMeta(grp, mi) {
+  if (!grp) return;
+  const oldEd = grp.querySelector(".group-music-editor");
+  if (oldEd) oldEd.remove();
+  const old = grp.querySelector(".group-music-meta");
+  const next = _buildGroupMusicMetaEl(mi);
+  if (old) {
+    if (next) old.replaceWith(next);
+    else old.remove();
+  } else if (next) {
+    const head = grp.querySelector(".group-head");
+    if (head) head.insertAdjacentElement("afterend", next);
+  }
+}
+
+function _openGroupMusicMetaEditor(grp, gkey) {
+  if (!grp || !Number.isFinite(gkey)) return;
+  const existingEd = grp.querySelector(".group-music-editor");
+  if (existingEd) {
+    existingEd.querySelector("input")?.focus();
+    return;
+  }
+  const cached = (_groupStore.music && _groupStore.music.groups) ? _groupStore.music.groups.find(x => x.key === gkey) : null;
+  const curMi = (cached && cached.music_info && typeof cached.music_info === "object") ? { ...cached.music_info } : {};
+  const metaEl = grp.querySelector(".group-music-meta");
+  if (metaEl) metaEl.classList.add("hidden");
+
+  const ed = document.createElement("div");
+  ed.className = "group-music-editor";
+  ed.dataset.gkey = String(gkey);
+  ed._baseMi = curMi;
+  ed.innerHTML = `
+    <label>歌手 <input type="text" class="gme-artist" value="${esc(curMi.artist || "")}" placeholder="如 tamboss"></label>
+    <label>专辑 <input type="text" class="gme-album" value="${esc(curMi.album || "")}" placeholder="如 rosy"></label>
+    <label>流派 <input type="text" class="gme-genre" value="${esc(curMi.genre || "")}" placeholder="如 Dance"></label>
+    <label>厂牌 <input type="text" class="gme-label" value="${esc(curMi.label || "")}" placeholder="厂牌/发行方"></label>
+    <label>发行日 <input type="text" class="gme-date" value="${esc(curMi.release_date || "")}" placeholder="YYYY-MM-DD"></label>
+    <span class="gme-actions">
+      <button type="button" class="small gme-save">确定</button>
+      <button type="button" class="ghost small gme-cancel">取消</button>
+      ${Object.keys(curMi).length ? `<button type="button" class="ghost small gme-clear" style="color:var(--bad)" title="清空该组绑定的音乐信息">清空</button>` : ""}
+    </span>`;
+  const head = grp.querySelector(".group-head");
+  if (head) head.insertAdjacentElement("afterend", ed);
+  const firstInp = ed.querySelector(".gme-artist");
+  if (firstInp) { firstInp.focus(); firstInp.select(); }
+}
+
 ["music", "dance"].forEach(type => {
   const box = document.getElementById(type + "-groups");
   if (box) {
-    const _syncRenameDirty = (inp) => {
+    const _enterMusicRenameEdit = (head) => {
+      if (!head) return;
+      const textEl = head.querySelector(".group-name-text");
+      const inp = head.querySelector("input[data-gkey]");
+      const editBtn = head.querySelector(".group-rename-edit");
+      const okBtn = head.querySelector(".group-rename-ok");
+      const cancelBtn = head.querySelector(".group-rename-cancel");
+      const metaAddBtn = head.querySelector(".group-meta-add");
       if (!inp) return;
-      const head = inp.closest(".group-head");
-      const okBtn = head ? head.querySelector(".group-rename-ok") : null;
-      const cancelBtn = head ? head.querySelector(".group-rename-cancel") : null;
-      const orig = inp.dataset.origName ?? "";
-      const cur = (inp.value || "").trim();
-      const dirty = cur !== orig.trim();
-      inp.classList.toggle("dirty", dirty);
-      if (okBtn) {
-        okBtn.classList.toggle("hidden", !dirty);
-        okBtn.disabled = !cur;
+      inp.value = inp.dataset.origName ?? (textEl ? textEl.textContent : "") ?? "";
+      inp.classList.remove("hidden", "dirty");
+      if (textEl) textEl.classList.add("hidden");
+      if (editBtn) editBtn.classList.add("hidden");
+      if (okBtn) { okBtn.classList.remove("hidden"); okBtn.disabled = !inp.value.trim(); }
+      if (cancelBtn) cancelBtn.classList.remove("hidden");
+      if (metaAddBtn) metaAddBtn.classList.remove("hidden");
+      inp.focus();
+      inp.select();
+    };
+    const _exitMusicRenameEdit = (head, savedName = null) => {
+      if (!head) return;
+      const textEl = head.querySelector(".group-name-text");
+      const inp = head.querySelector("input[data-gkey]");
+      const editBtn = head.querySelector(".group-rename-edit");
+      const okBtn = head.querySelector(".group-rename-ok");
+      const cancelBtn = head.querySelector(".group-rename-cancel");
+      const metaAddBtn = head.querySelector(".group-meta-add");
+      if (savedName !== null) {
+        if (textEl) { textEl.textContent = savedName; textEl.title = savedName; }
+        if (inp) { inp.value = savedName; inp.dataset.origName = savedName; }
+      } else if (inp) {
+        inp.value = inp.dataset.origName ?? (textEl ? textEl.textContent : "") ?? "";
       }
-      if (cancelBtn) cancelBtn.classList.toggle("hidden", !dirty);
+      if (inp) { inp.classList.add("hidden"); inp.classList.remove("dirty"); }
+      if (okBtn) okBtn.classList.add("hidden");
+      if (cancelBtn) cancelBtn.classList.add("hidden");
+      if (metaAddBtn) metaAddBtn.classList.add("hidden");
+      if (textEl) textEl.classList.remove("hidden");
+      if (editBtn) editBtn.classList.remove("hidden");
     };
     if (type === "music") {
-      // 音乐分组改名不默认失焦提交：实时检测修改并显式展示「✓ 确认 / ✕ 取消」按钮
       box.addEventListener("input", e => {
         const inp = e.target.closest("input[data-gkey]");
-        if (inp) _syncRenameDirty(inp);
+        if (!inp) return;
+        const head = inp.closest(".group-head");
+        const okBtn = head ? head.querySelector(".group-rename-ok") : null;
+        const orig = (inp.dataset.origName ?? "").trim();
+        const cur = (inp.value || "").trim();
+        inp.classList.toggle("dirty", cur !== orig);
+        if (okBtn) okBtn.disabled = !cur;
       });
     } else {
       box.addEventListener("change", async e => {
@@ -9265,11 +9419,20 @@ function _toggleGroupSplitMode(grp, type) {
       });
     }
     box.addEventListener("keydown", e => {
-      if (e.key === "Escape" && e.target.matches("input[data-gkey]") && type === "music") {
+      if (e.key === "Enter" && e.target.matches("input[data-gkey]") && type === "music") {
         e.preventDefault();
-        e.target.value = e.target.dataset.origName ?? "";
-        _syncRenameDirty(e.target);
-        e.target.blur();
+        const head = e.target.closest(".group-head");
+        const okBtn = head ? head.querySelector(".group-rename-ok") : null;
+        if (okBtn && !okBtn.disabled) okBtn.click();
+      } else if (e.key === "Escape" && e.target.matches("input[data-gkey]") && type === "music") {
+        e.preventDefault();
+        _exitMusicRenameEdit(e.target.closest(".group-head"), null);
+      } else if (e.key === "Enter" && e.target.closest(".group-music-editor") && type === "music") {
+        e.preventDefault();
+        e.target.closest(".group-music-editor")?.querySelector(".gme-save")?.click();
+      } else if (e.key === "Escape" && e.target.closest(".group-music-editor") && type === "music") {
+        e.preventDefault();
+        e.target.closest(".group-music-editor")?.querySelector(".gme-cancel")?.click();
       } else if (e.key === "Enter" && e.target.classList.contains("gic-input")) {
         e.preventDefault();
         const bar = e.target.closest(".group-id-confirm");
@@ -9283,14 +9446,24 @@ function _toggleGroupSplitMode(grp, type) {
       }
     });
     box.addEventListener("click", async e => {
+      const renEdit = e.target.closest(".group-rename-edit");
+      if (renEdit && type === "music") {
+        _enterMusicRenameEdit(renEdit.closest(".group-head"));
+        return;
+      }
       const renOk = e.target.closest(".group-rename-ok");
       if (renOk && type === "music") {
         const head = renOk.closest(".group-head");
         const inp = head ? head.querySelector("input[data-gkey]") : null;
         if (!inp) return;
         const gkey = parseInt(inp.dataset.gkey, 10);
+        const origName = (inp.dataset.origName ?? "").trim();
         const newName = (inp.value || "").trim();
         if (!newName) { alert("分组名称不能为空"); return; }
+        if (newName === origName) {
+          _exitMusicRenameEdit(head, origName);
+          return;
+        }
         renOk.disabled = true;
         renOk.textContent = "保存中…";
         try {
@@ -9299,9 +9472,7 @@ function _toggleGroupSplitMode(grp, type) {
             alert((r && r.error) || "修改分组名称失败");
             return;
           }
-          inp.value = newName;
-          inp.dataset.origName = newName;
-          _syncRenameDirty(inp);
+          _exitMusicRenameEdit(head, newName);
           const playBtn = head.querySelector(".group-play-btn");
           if (playBtn) playBtn.dataset.gname = newName;
           if (!head.querySelector(".group-named-dot")) {
@@ -9319,17 +9490,94 @@ function _toggleGroupSplitMode(grp, type) {
           _syncGroupNameLocally("music", gkey, newName);
         } finally {
           renOk.disabled = false;
-          renOk.textContent = "✓ 确认";
+          renOk.textContent = "确定";
         }
         return;
       }
       const renCancel = e.target.closest(".group-rename-cancel");
       if (renCancel && type === "music") {
-        const head = renCancel.closest(".group-head");
-        const inp = head ? head.querySelector("input[data-gkey]") : null;
-        if (inp) {
-          inp.value = inp.dataset.origName ?? "";
-          _syncRenameDirty(inp);
+        _exitMusicRenameEdit(renCancel.closest(".group-head"), null);
+        return;
+      }
+      const metaAddBtn = e.target.closest(".group-meta-add");
+      if (metaAddBtn && type === "music") {
+        const grp = metaAddBtn.closest(".group");
+        const inp = grp ? grp.querySelector(".group-head input[data-gkey]") : null;
+        const gkey = inp ? parseInt(inp.dataset.gkey, 10) : NaN;
+        if (grp && Number.isFinite(gkey)) _openGroupMusicMetaEditor(grp, gkey);
+        return;
+      }
+      const gmmEditBtn = e.target.closest(".gmm-edit-btn");
+      if (gmmEditBtn && type === "music") {
+        const grp = gmmEditBtn.closest(".group");
+        const inp = grp ? grp.querySelector(".group-head input[data-gkey]") : null;
+        const gkey = inp ? parseInt(inp.dataset.gkey, 10) : NaN;
+        if (grp && Number.isFinite(gkey)) _openGroupMusicMetaEditor(grp, gkey);
+        return;
+      }
+      const gmeCancel = e.target.closest(".gme-cancel");
+      if (gmeCancel && type === "music") {
+        const ed = gmeCancel.closest(".group-music-editor");
+        const grp = ed ? ed.closest(".group") : null;
+        if (ed) ed.remove();
+        grp?.querySelector(".group-music-meta")?.classList.remove("hidden");
+        return;
+      }
+      const gmeSave = e.target.closest(".gme-save");
+      if (gmeSave && type === "music") {
+        const ed = gmeSave.closest(".group-music-editor");
+        const grp = ed ? ed.closest(".group") : null;
+        const gkey = ed ? parseInt(ed.dataset.gkey, 10) : NaN;
+        if (!ed || !grp || !Number.isFinite(gkey)) return;
+        const base = (ed._baseMi && typeof ed._baseMi === "object") ? ed._baseMi : {};
+        const head = grp.querySelector(".group-head");
+        const nameEl = head ? head.querySelector(".group-name-text") : null;
+        const nextMi = {
+          ...base,
+          title: (nameEl ? nameEl.textContent : base.title || "").trim(),
+          artist: (ed.querySelector(".gme-artist")?.value || "").trim(),
+          album: (ed.querySelector(".gme-album")?.value || "").trim(),
+          genre: (ed.querySelector(".gme-genre")?.value || "").trim(),
+          label: (ed.querySelector(".gme-label")?.value || "").trim(),
+          release_date: (ed.querySelector(".gme-date")?.value || "").trim(),
+        };
+        const hasAnyField = !!(nextMi.artist || nextMi.album || nextMi.genre || nextMi.label || nextMi.release_date || nextMi.cover_url || nextMi.shazam_url || nextMi.route);
+        gmeSave.disabled = true;
+        gmeSave.textContent = "保存中…";
+        try {
+          const r = await post("/api/groups/music_info", { type: "music", key: gkey, music_info: hasAnyField ? nextMi : null });
+          if (!r || !r.ok) { alert((r && r.error) || "保存音乐信息失败"); return; }
+          const saved = r.music_info || null;
+          if (_groupStore.music && _groupStore.music.groups) {
+            const target = _groupStore.music.groups.find(x => x.key === gkey);
+            if (target) target.music_info = saved;
+          }
+          _renderOrUpdateGroupMusicMeta(grp, saved);
+          const stSpan = head ? head.querySelector(".group-id-status") : null;
+          if (stSpan) { stSpan.className = "group-id-status ok"; stSpan.textContent = "✓ 已更新音乐信息"; }
+        } finally {
+          gmeSave.disabled = false;
+          gmeSave.textContent = "确定";
+        }
+        return;
+      }
+      const gmeClear = e.target.closest(".gme-clear");
+      if (gmeClear && type === "music") {
+        const ed = gmeClear.closest(".group-music-editor");
+        const grp = ed ? ed.closest(".group") : null;
+        const gkey = ed ? parseInt(ed.dataset.gkey, 10) : NaN;
+        if (!ed || !grp || !Number.isFinite(gkey)) return;
+        gmeClear.disabled = true;
+        try {
+          const r = await post("/api/groups/music_info", { type: "music", key: gkey, music_info: null });
+          if (!r || !r.ok) { alert((r && r.error) || "清空音乐信息失败"); return; }
+          if (_groupStore.music && _groupStore.music.groups) {
+            const target = _groupStore.music.groups.find(x => x.key === gkey);
+            if (target) target.music_info = null;
+          }
+          _renderOrUpdateGroupMusicMeta(grp, null);
+        } finally {
+          gmeClear.disabled = false;
         }
         return;
       }
@@ -9414,20 +9662,14 @@ function _toggleGroupSplitMode(grp, type) {
         if (!newName) { alert("组名不能为空"); return; }
         gicApply.disabled = true;
         gicApply.textContent = "写回中…";
+        const musicInfoPayload = bar._musicInfo ? { ...bar._musicInfo, title: newName } : null;
         try {
-          const wr = await post("/api/groups/rename", { type: "music", key: gkey, name: newName });
+          const wr = await post("/api/groups/rename", { type: "music", key: gkey, name: newName, music_info: musicInfoPayload });
           if (!wr.ok) { alert(wr.error || "写回组名失败"); gicApply.disabled = false; gicApply.textContent = "✓ 确认写回"; return; }
           const head = grp ? grp.querySelector(".group-head") : null;
-          const nameInp = head ? head.querySelector("input[data-gkey]") : null;
           const playBtn = head ? head.querySelector(".group-play-btn") : null;
           const stSpan = head ? head.querySelector(".group-id-status") : null;
-          if (nameInp) {
-            nameInp.value = newName;
-            nameInp.dataset.origName = newName;
-            nameInp.classList.remove("dirty");
-            head?.querySelector(".group-rename-ok")?.classList.add("hidden");
-            head?.querySelector(".group-rename-cancel")?.classList.add("hidden");
-          }
+          _exitMusicRenameEdit(head, newName);
           if (playBtn) playBtn.dataset.gname = newName;
           if (head && !head.querySelector(".group-named-dot")) {
             const dot = document.createElement("span");
@@ -9436,8 +9678,9 @@ function _toggleGroupSplitMode(grp, type) {
             head.insertBefore(dot, head.firstChild);
           }
           if (bar) bar.remove();
-          if (stSpan) { stSpan.className = "group-id-status ok"; stSpan.textContent = "✓ 已写回组名"; stSpan.title = newName; }
-          _syncGroupNameLocally("music", gkey, newName);
+          if (musicInfoPayload) _renderOrUpdateGroupMusicMeta(grp, musicInfoPayload);
+          if (stSpan) { stSpan.className = "group-id-status ok"; stSpan.textContent = "✓ 已写回并绑定音乐信息"; stSpan.title = newName; }
+          _syncGroupNameLocally("music", gkey, newName, musicInfoPayload);
         } catch (err) {
           alert("写回异常：" + err);
           gicApply.disabled = false;
@@ -9575,8 +9818,9 @@ function _toggleGroupSplitMode(grp, type) {
 
 function _matchGroupQuery(g, terms) {
   if (!terms.length) return { matched: true, nameHit: false, hitIds: null };
-  const gName = (g.name || "").toLowerCase();
-  const nameHit = terms.every(t => gName.includes(t));
+  const mi = g.music_info || {};
+  const gSearch = [g.name, mi.artist, mi.album, mi.genre, mi.label].filter(Boolean).join(" ").toLowerCase();
+  const nameHit = terms.every(t => gSearch.includes(t));
   const hitIds = new Set();
   for (const m of (g.members || [])) {
     const mName = (m.name || "").toLowerCase();
@@ -9584,11 +9828,11 @@ function _matchGroupQuery(g, terms) {
       hitIds.add(m.id);
     }
   }
-  // 也支持跨字段组合搜索（例如关键词1命中组名、关键词2命中组内文件名）
+  // 也支持跨字段组合搜索（例如关键词1命中组名/歌手、关键词2命中组内文件名）
   let crossHit = false;
   if (!nameHit && hitIds.size === 0 && terms.length > 1) {
     const allMemberNames = (g.members || []).map(m => (m.name || "").toLowerCase());
-    crossHit = terms.every(t => gName.includes(t) || allMemberNames.some(mn => mn.includes(t)));
+    crossHit = terms.every(t => gSearch.includes(t) || allMemberNames.some(mn => mn.includes(t)));
     if (crossHit) {
       for (const m of (g.members || [])) {
         const mn = (m.name || "").toLowerCase();
@@ -9672,6 +9916,27 @@ async function _runSingleGroupMusicId(grp, gkey, engVal) {
       const detailTip = Array.isArray(r.votes_detail) && r.votes_detail.length
         ? metaParts.join(" · ") + "\n分段详情：\n" + r.votes_detail.map(v => `  [${v.sample_sec}s] ${v.provider}: ${v.matched ? (v.title + (v.artist ? " / " + v.artist : "") + (v.score != null ? ` (${v.score}分)` : "")) : (v.error || "未命中")}`).join("\n")
         : metaParts.join(" · ");
+      bar._musicInfo = {
+        title: pureTitle,
+        artist: r.artist || "",
+        album: r.album || "",
+        genre: r.genre || "",
+        label: r.label || "",
+        release_date: r.release_date || "",
+        cover_url: r.cover_url || "",
+        shazam_url: r.shazam_url || "",
+        provider: r.provider || engVal,
+        route: r.route || "",
+        score: r.score ?? null,
+      };
+      const alts = Array.isArray(r.alt_candidates) ? r.alt_candidates.filter(a => a && a.title) : [];
+      const altsHtml = alts.length
+        ? `<div class="gic-alts"><span>其他高分候选（点击填入）：</span>${alts.map((a, idx) => {
+            const tag = a.weight != null ? `权重${Number(a.weight).toFixed(1)} · ${a.hits}/${a.total}段` : (a.score != null ? `${a.score}分` : "");
+            const tip = [a.artist ? ("歌手: " + a.artist) : "", tag].filter(Boolean).join(" · ");
+            return `<button type="button" class="gic-alt-chip" data-idx="${idx}" data-title="${esc(a.title)}" title="${esc(tip)}">${esc(a.title)}${tag ? ` <span class="muted">(${esc(tag)})</span>` : ""}</button>`;
+          }).join("")}</div>`
+        : "";
       bar.className = "group-id-confirm";
       bar.innerHTML = `<span class="gic-label">🎵 歌名</span>`
         + `<input type="text" class="gic-input" value="${esc(pureTitle)}" placeholder="纯歌名，可微调后确认写回分组名">`
@@ -9680,10 +9945,35 @@ async function _runSingleGroupMusicId(grp, gkey, engVal) {
         + `<span class="gic-switch-wrap">${otherBtns}</span>`
         + logBtnHtml
         + `<button type="button" class="ghost small gic-cancel">忽略</button>`
+        + altsHtml
         + logPreHtml;
       head.insertAdjacentElement("afterend", bar);
       const sugInp = bar.querySelector(".gic-input");
       if (sugInp) { sugInp.focus(); sugInp.select(); }
+      bar.querySelectorAll(".gic-alt-chip").forEach(chip => {
+        chip.addEventListener("click", () => {
+          const alt = alts[parseInt(chip.dataset.idx, 10)];
+          if (alt && bar._musicInfo) {
+            bar._musicInfo = {
+              ...bar._musicInfo,
+              title: alt.title || "",
+              artist: alt.artist || "",
+              album: alt.album || "",
+              genre: alt.genre || "",
+              label: alt.label || "",
+              release_date: alt.release_date || "",
+              cover_url: alt.cover_url || "",
+              shazam_url: alt.shazam_url || "",
+              score: alt.score ?? null,
+            };
+          }
+          if (sugInp) {
+            sugInp.value = chip.dataset.title || "";
+            sugInp.focus();
+            sugInp.select();
+          }
+        });
+      });
     } else {
       if (stSpan) { stSpan.className = "group-id-status warn"; stSpan.textContent = `${engInfo.label} 未命中`; stSpan.title = r.rep_video_name ? "已抽样：" + r.rep_video_name : ""; }
       bar.className = "group-id-confirm miss";
@@ -9759,6 +10049,13 @@ function _renderMusicIdReview() {
         const pureTitle = it.title || it.display_name || "";
         const meta = [it.artist ? ("歌手: " + it.artist) : "", it.route, it.genre, it.rep_video_name].filter(Boolean).join(" · ");
         const traceArr = Array.isArray(it.trace) ? it.trace : [];
+        const alts = Array.isArray(it.alt_candidates) ? it.alt_candidates.filter(a => a && a.title) : [];
+        const altsHtml = alts.length
+          ? `<div class="mir-alts"><span>备选：</span>${alts.map((a, idx) => {
+              const tag = a.weight != null ? `权重${Number(a.weight).toFixed(1)} · ${a.hits}/${a.total}段` : (a.score != null ? `${a.score}分` : "");
+              return `<button type="button" class="mir-alt-chip" data-idx="${idx}" data-title="${esc(a.title)}" title="${esc(a.artist || "")}">${esc(a.title)}${tag ? ` (${esc(tag)})` : ""}</button>`;
+            }).join("")}</div>`
+          : "";
         const vtip = Array.isArray(it.votes_detail) && it.votes_detail.length
           ? meta + "\n分段详情：\n" + it.votes_detail.map(v => `  [${v.sample_sec}s] ${v.provider}: ${v.matched ? (v.title + (v.artist ? " / " + v.artist : "") + (v.score != null ? ` (${v.score}分)` : "")) : (v.error || "未命中")}`).join("\n")
           : meta;
@@ -9772,6 +10069,7 @@ function _renderMusicIdReview() {
           ${_otherEngineButtonsHtml(it.provider || "multi_weight", it.group_key, "mir-retry-btn")}
           ${traceArr.length ? `<button type="button" class="ghost small mir-log-btn" title="展开/收起本组详细识曲日志">🪵 日志</button>` : ""}
           <button type="button" class="ghost small mir-one-skip" title="忽略此条">✕</button>
+          ${altsHtml}
           ${traceArr.length ? `<pre class="mir-log hidden">${esc(traceArr.join("\n"))}</pre>` : ""}
         </div>`;
       }).join("")}
@@ -9791,6 +10089,23 @@ function _renderMusicIdReview() {
       _renderMusicIdReview();
     });
   }
+  const _buildMirMusicInfo = (it, nameOverride) => {
+    if (!it) return null;
+    const base = (it.music_info && typeof it.music_info === "object") ? it.music_info : {
+      title: it.title || it.display_name || "",
+      artist: it.artist || "",
+      album: it.album || "",
+      genre: it.genre || "",
+      label: it.label || "",
+      release_date: it.release_date || "",
+      cover_url: it.cover_url || "",
+      shazam_url: it.shazam_url || "",
+      provider: it.provider || "",
+      route: it.route || "",
+      score: it.score ?? null,
+    };
+    return { ...base, title: nameOverride || base.title || "" };
+  };
   const applyBatchBtn = box.querySelector("#btn-mir-apply");
   if (applyBatchBtn) {
     applyBatchBtn.addEventListener("click", async () => {
@@ -9799,7 +10114,10 @@ function _renderMusicIdReview() {
         const ck = row.querySelector(".mir-ck");
         const inp = row.querySelector(".mir-name");
         if (ck && ck.checked && inp && inp.value.trim()) {
-          payload.push({ group_key: parseInt(row.dataset.gkey, 10), name: inp.value.trim() });
+          const gk = parseInt(row.dataset.gkey, 10);
+          const nm = inp.value.trim();
+          const it = _musicIdReview.items.find(x => x.group_key === gk);
+          payload.push({ group_key: gk, name: nm, music_info: _buildMirMusicInfo(it, nm) });
         }
       });
       if (!payload.length) { alert("请至少勾选一条待写回结果"); return; }
@@ -9808,16 +10126,17 @@ function _renderMusicIdReview() {
       try {
         const r = await post("/api/music/apply_renames", { items: payload });
         if (!r.ok) { alert(r.error || "批量写回失败"); return; }
-        const doneMap = new Map(payload.map(x => [x.group_key, x.name]));
+        const doneMap = new Map(payload.map(x => [x.group_key, x]));
         _musicIdReview.items.forEach(it => {
-          if (doneMap.has(it.group_key)) { it.applied = true; it.display_name = doneMap.get(it.group_key); }
+          const d = doneMap.get(it.group_key);
+          if (d) { it.applied = true; it.display_name = d.name; }
         });
-        payload.forEach(x => _syncGroupNameLocally("music", x.group_key, x.name));
+        payload.forEach(x => _syncGroupNameLocally("music", x.group_key, x.name, x.music_info));
         markDataDirty("library", "music");
         await loadGroups("music");
         _renderMusicIdReview();
         const hint = document.getElementById("music-id-hint");
-        if (hint) hint.textContent = `✓ 已确认写回 ${r.applied} 个音频分组名称`;
+        if (hint) hint.textContent = `✓ 已确认写回 ${r.applied} 个音频分组名称及音乐信息`;
       } finally {
         applyBatchBtn.disabled = false;
       }
@@ -9831,11 +10150,12 @@ function _renderMusicIdReview() {
       const name = (inp ? inp.value : "").trim();
       if (!name) { alert("组名不能为空"); return; }
       b.disabled = true;
-      const r = await post("/api/music/apply_renames", { items: [{ group_key: gkey, name }] });
-      if (!r.ok) { alert(r.error || "写回失败"); b.disabled = false; return; }
       const target = _musicIdReview.items.find(it => it.group_key === gkey);
+      const mi = _buildMirMusicInfo(target, name);
+      const r = await post("/api/music/apply_renames", { items: [{ group_key: gkey, name, music_info: mi }] });
+      if (!r.ok) { alert(r.error || "写回失败"); b.disabled = false; return; }
       if (target) target.applied = true;
-      _syncGroupNameLocally("music", gkey, name);
+      _syncGroupNameLocally("music", gkey, name, mi);
       markDataDirty("library", "music");
       await loadGroups("music");
       _renderMusicIdReview();
@@ -9866,11 +10186,31 @@ function _renderMusicIdReview() {
           target.title = r.title || r.display_name || target.title || target.display_name;
           target.display_name = target.title;
           target.artist = r.artist || "";
+          target.album = r.album || "";
+          target.genre = r.genre || "";
+          target.label = r.label || "";
+          target.release_date = r.release_date || "";
+          target.cover_url = r.cover_url || "";
+          target.shazam_url = r.shazam_url || "";
+          target.score = r.score ?? null;
           target.provider = r.provider || nextEng;
           target.route = r.route || nextEng;
+          target.music_info = {
+            title: target.title,
+            artist: target.artist,
+            album: target.album,
+            genre: target.genre,
+            label: target.label,
+            release_date: target.release_date,
+            cover_url: target.cover_url,
+            shazam_url: target.shazam_url,
+            provider: target.provider,
+            route: target.route,
+            score: target.score,
+          };
           target.votes_detail = r.votes_detail || [];
+          target.alt_candidates = r.alt_candidates || [];
           target.trace = r.trace || [];
-          target.genre = r.genre || "";
           if (Array.isArray(r.trace) && r.trace.length) _appendMusicIdLog(gkey, origTxt.replace(/^换\s*/, ""), r.trace);
           _renderMusicIdReview();
           return;
@@ -9880,6 +10220,33 @@ function _renderMusicIdReview() {
       } finally {
         b.disabled = false;
         b.textContent = origTxt;
+      }
+    });
+  });
+  box.querySelectorAll(".mir-alt-chip").forEach(chip => {
+    chip.addEventListener("click", () => {
+      const row = chip.closest(".mir-row");
+      const gkey = row ? parseInt(row.dataset.gkey, 10) : NaN;
+      const target = _musicIdReview.items.find(it => it.group_key === gkey);
+      const alt = target && Array.isArray(target.alt_candidates) ? target.alt_candidates[parseInt(chip.dataset.idx, 10)] : null;
+      if (target && alt) {
+        target.music_info = {
+          ...(target.music_info || {}),
+          title: alt.title || "",
+          artist: alt.artist || "",
+          album: alt.album || "",
+          genre: alt.genre || "",
+          label: alt.label || "",
+          release_date: alt.release_date || "",
+          cover_url: "",
+          shazam_url: "",
+          score: alt.score ?? null,
+        };
+      }
+      const inp = row ? row.querySelector(".mir-name") : null;
+      if (inp) {
+        inp.value = chip.dataset.title || "";
+        inp.focus();
       }
     });
   });
@@ -10218,21 +10585,51 @@ function renderGroups(type, restoreScroll) {
       dot.title = "已命名 / 已识别";
       head.appendChild(dot);
     }
-    const inp = document.createElement("input"); inp.type = "text"; inp.value = g.name; inp.dataset.gkey = String(g.key); inp.dataset.origName = g.name || "";
-    head.appendChild(inp);
     if (type === "music") {
+      const nameText = document.createElement("span");
+      nameText.className = "group-name-text";
+      nameText.textContent = g.name || "";
+      nameText.title = g.name || "";
+      head.appendChild(nameText);
+
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = "hidden";
+      inp.value = g.name || "";
+      inp.dataset.gkey = String(g.key);
+      inp.dataset.origName = g.name || "";
+      head.appendChild(inp);
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "ghost small group-rename-edit";
+      editBtn.textContent = "编辑";
+      editBtn.title = "编辑该音乐分组名称";
+      head.appendChild(editBtn);
+
       const okBtn = document.createElement("button");
       okBtn.type = "button";
       okBtn.className = "small group-rename-ok hidden";
-      okBtn.textContent = "✓ 确认";
-      okBtn.title = "确认修改该音乐分组名称";
+      okBtn.textContent = "确定";
+      okBtn.title = "确定修改该音乐分组名称";
       head.appendChild(okBtn);
+
       const cancelBtn = document.createElement("button");
       cancelBtn.type = "button";
       cancelBtn.className = "ghost small group-rename-cancel hidden";
-      cancelBtn.textContent = "✕";
-      cancelBtn.title = "取消修改并还原原组名";
+      cancelBtn.textContent = "取消";
+      cancelBtn.title = "取消编辑并还原原组名";
       head.appendChild(cancelBtn);
+
+      const metaAddBtn = document.createElement("button");
+      metaAddBtn.type = "button";
+      metaAddBtn.className = "ghost small group-meta-add hidden";
+      metaAddBtn.textContent = "✎ 音乐信息";
+      metaAddBtn.title = "编辑或补充该分组的歌手、专辑、发行日等音乐信息";
+      head.appendChild(metaAddBtn);
+    } else {
+      const inp = document.createElement("input"); inp.type = "text"; inp.value = g.name; inp.dataset.gkey = String(g.key); inp.dataset.origName = g.name || "";
+      head.appendChild(inp);
     }
     const cnt = document.createElement("span"); cnt.className = "muted"; cnt.textContent = `#${g.key} · ${g.members.length} 个`; head.appendChild(cnt);
     const dupFreq = nameFreq.get((g.name || "").trim()) || 0;
@@ -10307,6 +10704,10 @@ function renderGroups(type, restoreScroll) {
     actions.appendChild(playBtn);
     head.appendChild(actions);
     div.appendChild(head);
+    if (type === "music" && g.music_info) {
+      const metaEl = _buildGroupMusicMetaEl(g.music_info);
+      if (metaEl) div.appendChild(metaEl);
+    }
     const body = document.createElement("div"); body.className = "group-body";
     const rep = g.members[0];
     if (rep) {
