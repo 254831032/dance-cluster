@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import datetime
 import hashlib
 import hmac
 import json
@@ -30,7 +29,6 @@ import threading
 import time
 import urllib.request
 import uuid
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Callable
 
@@ -41,11 +39,8 @@ DEFAULT_ACR_HOST = "identify-cn-north-1.acrcloud.cn"
 VALID_ENGINES = (
     "shazam",
     "acrcloud",
-    "tencent",
     "shazam_then_acr",
     "acr_then_shazam",
-    "shazam_then_tencent",
-    "acr_then_tencent",
 )
 
 _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -575,392 +570,6 @@ def test_acrcloud_connection(
     return {"ok": False, "code": code, "error": f"ACRCloud 返回 code={code}：{msg}"}
 
 
-def load_tencent_config(override: dict | None = None) -> dict:
-    """从全局 settings 读取腾讯云 MPS 音乐识别凭据与 COS 临时桶配置。"""
-    s = dc_config.load_settings()
-    ov = override or {}
-    sid = str(ov.get("secret_id") if ov.get("secret_id") is not None else s.get("tc_secret_id", "")).strip()
-    skey = str(ov.get("secret_key") if ov.get("secret_key") is not None else s.get("tc_secret_key", "")).strip()
-    bucket = str(ov.get("cos_bucket") if ov.get("cos_bucket") is not None else s.get("tc_cos_bucket", "")).strip()
-    region = str(ov.get("cos_region") if ov.get("cos_region") is not None else s.get("tc_cos_region", "")).strip()
-    return {
-        "secret_id": sid,
-        "secret_key": skey,
-        "cos_bucket": bucket,
-        "cos_region": region,
-        "configured": bool(sid and skey),
-    }
-
-
-def _make_requests_proxies(proxy: str | None) -> dict[str, str | None]:
-    px = (proxy or "").strip()
-    if not px:
-        return {"http": None, "https": None}
-    if "://" not in px:
-        px = "http://" + px
-    return {"http": px, "https": px}
-
-
-def _tc3_post(
-    secret_id: str,
-    secret_key: str,
-    service: str,
-    host: str,
-    action: str,
-    version: str,
-    payload_dict: dict,
-    region: str = "",
-    proxy: str | None = None,
-    timeout_sec: float = 15.0,
-) -> dict:
-    """腾讯云 API 3.0（TC3-HMAC-SHA256）纯 Python 请求。"""
-    import requests
-
-    ts = int(time.time())
-    date = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d")
-    payload = json.dumps(payload_dict, separators=(",", ":"), ensure_ascii=False)
-    ct = "application/json; charset=utf-8"
-    canonical_headers = f"content-type:{ct}\nhost:{host}\nx-tc-action:{action.lower()}\n"
-    signed_headers = "content-type;host;x-tc-action"
-    hashed_payload = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    canonical_req = f"POST\n/\n\n{canonical_headers}\n{signed_headers}\n{hashed_payload}"
-    scope = f"{date}/{service}/tc3_request"
-    s2s = (
-        f"TC3-HMAC-SHA256\n{ts}\n{scope}\n"
-        f"{hashlib.sha256(canonical_req.encode('utf-8')).hexdigest()}"
-    )
-
-    def _hmac_sha256(k: bytes, m: str) -> bytes:
-        return hmac.new(k, m.encode("utf-8"), hashlib.sha256).digest()
-
-    k_date = _hmac_sha256(("TC3" + secret_key).encode("utf-8"), date)
-    k_svc = _hmac_sha256(k_date, service)
-    k_sig = _hmac_sha256(k_svc, "tc3_request")
-    sig = hmac.new(k_sig, s2s.encode("utf-8"), hashlib.sha256).hexdigest()
-    auth = f"TC3-HMAC-SHA256 Credential={secret_id}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
-
-    headers = {
-        "Authorization": auth,
-        "Content-Type": ct,
-        "Host": host,
-        "X-TC-Action": action,
-        "X-TC-Timestamp": str(ts),
-        "X-TC-Version": version,
-    }
-    if region:
-        headers["X-TC-Region"] = region
-
-    r = requests.post(
-        f"https://{host}/",
-        data=payload.encode("utf-8"),
-        headers=headers,
-        timeout=timeout_sec,
-        proxies=_make_requests_proxies(proxy),
-    )
-    data = json.loads(r.content.decode("utf-8", errors="replace"))
-    resp = data.get("Response") if isinstance(data, dict) else None
-    if not isinstance(resp, dict):
-        raise RuntimeError(f"腾讯云返回异常响应（HTTP {r.status_code}）")
-    if "Error" in resp and isinstance(resp["Error"], dict):
-        err = resp["Error"]
-        raise RuntimeError(f"腾讯云 API 错误（{err.get('Code', '')}）：{err.get('Message', '')}")
-    return resp
-
-
-def _tc_cos_auth(secret_id: str, secret_key: str, method: str, uri_path: str, host: str) -> str:
-    ts = int(time.time())
-    key_time = f"{ts - 60};{ts + 600}"
-    sign_key = hmac.new(secret_key.encode("utf-8"), key_time.encode("utf-8"), hashlib.sha1).hexdigest()
-    http_str = f"{method.lower()}\n{uri_path}\n\nhost={host.lower()}\n"
-    str_to_sign = f"sha1\n{key_time}\n{hashlib.sha1(http_str.encode('utf-8')).hexdigest()}\n"
-    sig = hmac.new(sign_key.encode("utf-8"), str_to_sign.encode("utf-8"), hashlib.sha1).hexdigest()
-    return (
-        f"q-sign-algorithm=sha1&q-ak={secret_id}&q-sign-time={key_time}&q-key-time={key_time}"
-        f"&q-header-list=host&q-url-param-list=&q-signature={sig}"
-    )
-
-
-def _tc_cos_list_buckets(secret_id: str, secret_key: str, proxy: str | None = None) -> list[tuple[str, str]]:
-    import requests
-
-    host = "service.cos.myqcloud.com"
-    auth = _tc_cos_auth(secret_id, secret_key, "GET", "/", host)
-    r = requests.get(
-        f"https://{host}/",
-        headers={"Host": host, "Authorization": auth},
-        timeout=10,
-        proxies=_make_requests_proxies(proxy),
-    )
-    if r.status_code != 200:
-        raise RuntimeError(f"查询 COS 存储桶失败（HTTP {r.status_code}）")
-    root = ET.fromstring(r.content)
-    out = []
-    for b in root.findall(".//Bucket"):
-        name = (b.findtext("Name") or "").strip()
-        loc = (b.findtext("Location") or "").strip()
-        if name and loc:
-            out.append((name, loc))
-    return out
-
-
-def _tc_cos_put_bytes(
-    secret_id: str,
-    secret_key: str,
-    bucket: str,
-    region: str,
-    obj_key: str,
-    raw: bytes,
-    proxy: str | None = None,
-) -> None:
-    import requests
-
-    key = obj_key if obj_key.startswith("/") else "/" + obj_key
-    host = f"{bucket}.cos.{region}.myqcloud.com"
-    auth = _tc_cos_auth(secret_id, secret_key, "PUT", key, host)
-    r = requests.put(
-        f"https://{host}{key}",
-        data=raw,
-        headers={"Host": host, "Authorization": auth, "Content-Type": "audio/mpeg"},
-        timeout=15,
-        proxies=_make_requests_proxies(proxy),
-    )
-    if r.status_code not in (200, 201, 204):
-        raise RuntimeError(f"上传临时音频到 COS 失败（HTTP {r.status_code}）：{r.text[:160]}")
-
-
-def _tc_cos_delete_object(
-    secret_id: str,
-    secret_key: str,
-    bucket: str,
-    region: str,
-    obj_key: str,
-    proxy: str | None = None,
-) -> None:
-    import requests
-
-    key = obj_key if obj_key.startswith("/") else "/" + obj_key
-    host = f"{bucket}.cos.{region}.myqcloud.com"
-    auth = _tc_cos_auth(secret_id, secret_key, "DELETE", key, host)
-    try:
-        requests.delete(
-            f"https://{host}{key}",
-            headers={"Host": host, "Authorization": auth},
-            timeout=10,
-            proxies=_make_requests_proxies(proxy),
-        )
-    except Exception:
-        pass
-
-
-def _parse_tencent_tag_item(item: dict, sample_sec: float) -> dict:
-    """解析腾讯云 MPS 模板 21（音乐识别）TagSet 条目。"""
-    tag_txt = str(item.get("Tag") or "").strip()
-    conf = item.get("Confidence")
-    spec_raw = str(item.get("SpecialInfo") or "").strip()
-
-    title = ""
-    artist = ""
-    album = ""
-    if spec_raw.startswith("{") or spec_raw.startswith("["):
-        try:
-            sp = json.loads(spec_raw)
-            if isinstance(sp, list) and sp and isinstance(sp[0], dict):
-                sp = sp[0]
-            if isinstance(sp, dict):
-                title = str(
-                    sp.get("song_name") or sp.get("SongName") or sp.get("title") or sp.get("name") or ""
-                ).strip()
-                ar = sp.get("singer_name") or sp.get("SingerName") or sp.get("singer") or sp.get("artist") or sp.get("artists") or ""
-                if isinstance(ar, list):
-                    artist = " / ".join(str(x.get("name") if isinstance(x, dict) else x).strip() for x in ar if x)
-                else:
-                    artist = str(ar).strip()
-                al = sp.get("album_name") or sp.get("AlbumName") or sp.get("album") or ""
-                album = str(al.get("name") if isinstance(al, dict) else al).strip()
-        except Exception:
-            pass
-
-    if not title:
-        title = tag_txt
-    if not artist and spec_raw and not (spec_raw.startswith("{") or spec_raw.startswith("[")):
-        artist = spec_raw
-
-    display = f"{title} - {artist}" if (title and artist and artist not in title) else (title or artist)
-    score = int(round(float(conf))) if conf is not None else None
-    return {
-        "matched": bool(display),
-        "provider": "tencent",
-        "title": title,
-        "artist": artist,
-        "display_name": display,
-        "album": album,
-        "genre": "",
-        "score": score,
-        "sample_sec": sample_sec,
-        "route": f"腾讯云MPS{f' ({score}分)' if score is not None else ''}",
-    }
-
-
-def _tencent_mps_recognize_bytes(
-    audio_bytes: bytes,
-    secret_id: str,
-    secret_key: str,
-    cos_bucket: str = "",
-    cos_region: str = "",
-    sample_sec: float = 0.0,
-    proxy: str | None = None,
-    cancel_check: Callable[[], None] | None = None,
-) -> dict:
-    """临时上传 12s MP3 到腾讯云 COS → 提交 MPS 模板 21 音乐识别 → 轮询结果 → 立刻删除 COS 临时文件。"""
-    import requests
-
-    if not secret_id or not secret_key:
-        raise RuntimeError("未配置腾讯云 SecretId / SecretKey，请先在「设置」中填写")
-
-    bucket = (cos_bucket or "").strip()
-    region = (cos_region or "").strip()
-    if not bucket or not region:
-        buckets = _tc_cos_list_buckets(secret_id, secret_key, proxy=proxy)
-        if not buckets:
-            raise RuntimeError(
-                "腾讯云 MPS 音乐识别需要一个 COS 存储桶用于临时中转 12 秒音频（用完即删）。"
-                "检测到你的账号下暂无 COS 桶，请先到腾讯云 COS 控制台新建一个私有桶，再点识别或填到「设置」中。"
-            )
-        bucket, region = buckets[0]
-
-    obj_key = f"/_dc_music_id_tmp/{uuid.uuid4().hex}.mp3"
-    _tc_cos_put_bytes(secret_id, secret_key, bucket, region, obj_key, audio_bytes, proxy=proxy)
-    try:
-        submit_payload = {
-            "InputInfo": {
-                "Type": "COS",
-                "CosInputInfo": {
-                    "Bucket": bucket,
-                    "Region": region,
-                    "Object": obj_key,
-                },
-            },
-            "AiAnalysisTask": {
-                "Definition": 21,
-                "ExtendedParameter": json.dumps({"tag": {"process_type": "1102"}}),
-            },
-        }
-        sub = _tc3_post(
-            secret_id, secret_key,
-            service="mps", host="mps.tencentcloudapi.com",
-            action="ProcessMedia", version="2019-06-12",
-            payload_dict=submit_payload, region=region, proxy=proxy,
-        )
-        task_id = str(sub.get("TaskId") or "").strip()
-        if not task_id:
-            raise RuntimeError("腾讯云 MPS 未返回 TaskId")
-
-        deadline = time.monotonic() + 50.0
-        detail_resp: dict = {}
-        while True:
-            _sleep_interruptible(1.5, cancel_check=cancel_check)
-            detail_resp = _tc3_post(
-                secret_id, secret_key,
-                service="mps", host="mps.tencentcloudapi.com",
-                action="DescribeTaskDetail", version="2019-06-12",
-                payload_dict={"TaskId": task_id}, region=region, proxy=proxy,
-            )
-            status = str(detail_resp.get("Status") or "").upper()
-            if status == "FINISH":
-                break
-            if time.monotonic() > deadline:
-                raise RuntimeError(f"腾讯云 MPS 任务超时（TaskId={task_id}）")
-
-        wf = detail_resp.get("WorkflowTask") if isinstance(detail_resp.get("WorkflowTask"), dict) else detail_resp
-        res_set = wf.get("AiAnalysisResultSet") or []
-        tag_items = []
-        for entry in res_set:
-            if not isinstance(entry, dict):
-                continue
-            tag_task = entry.get("TagTask") if isinstance(entry.get("TagTask"), dict) else None
-            if not tag_task:
-                continue
-            if str(tag_task.get("Status") or "").upper() == "FAIL":
-                raise RuntimeError(f"腾讯云 MPS 识曲失败：{tag_task.get('Message') or tag_task.get('ErrCodeExt') or ''}")
-            out = tag_task.get("Output") if isinstance(tag_task.get("Output"), dict) else {}
-            ts_list = out.get("TagSet") or []
-            if not ts_list and out.get("TagSetFileUrl"):
-                try:
-                    fr = requests.get(out["TagSetFileUrl"], timeout=10, proxies=_make_requests_proxies(proxy))
-                    fjson = json.loads(fr.content.decode("utf-8", errors="replace"))
-                    if isinstance(fjson, list):
-                        ts_list = fjson
-                    elif isinstance(fjson, dict):
-                        ts_list = fjson.get("TagSet") or []
-                except Exception:
-                    pass
-            tag_items.extend([x for x in ts_list if isinstance(x, dict)])
-
-        if not tag_items:
-            return {"matched": False, "provider": "tencent", "sample_sec": sample_sec, "route": "腾讯云MPS"}
-
-        tag_items.sort(key=lambda x: float(x.get("Confidence") or 0.0), reverse=True)
-        return _parse_tencent_tag_item(tag_items[0], sample_sec=sample_sec)
-    finally:
-        _tc_cos_delete_object(secret_id, secret_key, bucket, region, obj_key, proxy=proxy)
-
-
-def test_tencent_connection(
-    secret_id: str,
-    secret_key: str,
-    cos_bucket: str = "",
-    cos_region: str = "",
-    proxy: str | None = None,
-) -> dict:
-    """零费用校验腾讯云 MPS 模板 21 权限与 COS 存储桶状态。"""
-    sid = (secret_id or "").strip()
-    skey = (secret_key or "").strip()
-    if not sid or not skey:
-        return {"ok": False, "error": "SecretId 和 SecretKey 不能为空"}
-    try:
-        mps_resp = _tc3_post(
-            sid, skey,
-            service="mps", host="mps.tencentcloudapi.com",
-            action="DescribeAIAnalysisTemplates", version="2019-06-12",
-            payload_dict={"Definitions": [21]}, proxy=proxy,
-        )
-    except Exception as exc:
-        return {"ok": False, "error": f"MPS 鉴权失败：{exc}"}
-
-    tpls = mps_resp.get("AIAnalysisTemplateSet") or []
-    tpl_ok = bool(tpls)
-    try:
-        buckets = _tc_cos_list_buckets(sid, skey, proxy=proxy)
-    except Exception as exc:
-        return {"ok": False, "error": f"MPS 模板 21 可用，但查询 COS 存储桶失败：{exc}"}
-
-    b_in = (cos_bucket or "").strip()
-    r_in = (cos_region or "").strip()
-    if b_in and r_in:
-        return {
-            "ok": True,
-            "mps_ok": tpl_ok,
-            "buckets": [{"bucket": b, "region": r} for b, r in buckets],
-            "message": f"MPS 音乐识别模板 21 已就绪 · 使用桶 {b_in} ({r_in})",
-        }
-    if buckets:
-        b0, r0 = buckets[0]
-        return {
-            "ok": True,
-            "mps_ok": tpl_ok,
-            "buckets": [{"bucket": b, "region": r} for b, r in buckets],
-            "detected_bucket": b0,
-            "detected_region": r0,
-            "message": f"鉴权通过！已自动发现 COS 桶：{b0} ({r0})",
-        }
-    return {
-        "ok": False,
-        "mps_ok": tpl_ok,
-        "buckets": [],
-        "error": "MPS 鉴权已通过（模板 21 可用），但账号下暂无 COS 存储桶。请先在腾讯云 COS 控制台新建一个私有桶（中转 12 秒临时音频用完即删），建好后再点测试即可自动识别。",
-    }
-
-
 def _extract_snippets_for_video(
     video_path: str | Path,
     cache_dir: str | Path = "",
@@ -1011,33 +620,19 @@ def recognize_video_bgm(
     cancel_check: Callable[[], None] | None = None,
     engine: str | None = None,
     acr_cfg: dict | None = None,
-    tc_cfg: dict | None = None,
 ) -> dict:
-    """对单个视频抽取短片段并联网识别 BGM 歌名（支持 Shazam / ACRCloud / 腾讯云 MPS / 双引擎补漏）。"""
+    """对单个视频抽取短片段并联网识别 BGM 歌名（支持 Shazam / ACRCloud / 双引擎补漏）。"""
     cfg = load_acr_config(acr_cfg)
-    tcfg = load_tencent_config(tc_cfg)
     eff_engine = (engine or cfg["engine"] or "shazam").strip()
     if eff_engine not in VALID_ENGINES:
         eff_engine = "shazam"
 
     if eff_engine == "acrcloud":
         plan = ["acrcloud"]
-    elif eff_engine == "tencent":
-        plan = ["tencent"]
     elif eff_engine == "shazam_then_acr":
         plan = ["shazam", "acrcloud"] if cfg["configured"] else ["shazam"]
     elif eff_engine == "acr_then_shazam":
         plan = ["acrcloud", "shazam"] if cfg["configured"] else ["shazam"]
-    elif eff_engine == "shazam_then_tencent":
-        plan = ["shazam", "tencent"] if tcfg["configured"] else ["shazam"]
-    elif eff_engine == "acr_then_tencent":
-        plan = []
-        if cfg["configured"]:
-            plan.append("acrcloud")
-        if tcfg["configured"]:
-            plan.append("tencent")
-        if not plan:
-            plan = ["shazam"]
     else:
         plan = ["shazam"]
 
@@ -1066,18 +661,6 @@ def recognize_video_bgm(
                     )
                     parsed = _parse_acrcloud_track(raw, sample_sec=sec)
                     last_route = parsed.get("route") or "ACRCloud"
-                elif prov == "tencent":
-                    parsed = _tencent_mps_recognize_bytes(
-                        raw_mp3,
-                        secret_id=tcfg["secret_id"],
-                        secret_key=tcfg["secret_key"],
-                        cos_bucket=tcfg["cos_bucket"],
-                        cos_region=tcfg["cos_region"],
-                        sample_sec=sec,
-                        proxy=proxy,
-                        cancel_check=cancel_check,
-                    )
-                    last_route = parsed.get("route") or "腾讯云MPS"
                 else:
                     resp, route_label = _recognize_with_failover(
                         raw_mp3, proxy=proxy, cancel_check=cancel_check
