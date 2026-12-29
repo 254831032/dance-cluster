@@ -62,25 +62,37 @@ _NOISE_PAREN_RE = re.compile(
     r"remaster(?:ed)?[^)\]）】]*|audio|video|lyrics?)\b[^)\]）】]*[\)\]）】]",
     re.IGNORECASE,
 )
+# 用于跨引擎判等的版本/混音后缀（如 "(CASTLE. Remix)", "(Extended Mix)", "(Korean Ver.)", "(VIP)"）
+_VERSION_PAREN_RE = re.compile(
+    r"[\(\[（【][^)\]）】]*\b(?:remix|mix|edit|ver\.?|version|vip|bootleg|flip|"
+    r"rework|cover|slowed|sped\s*up|speed\s*up|nightcore|instrumental|acoustic|"
+    r"live|club|extended|dub|mashup|remake)\b[^)\]）】]*[\)\]）】]",
+    re.IGNORECASE,
+)
 _NON_WORD_RE = re.compile(r"[^\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", re.UNICODE)
 
 
 def clean_song_title(raw_title: str) -> str:
-    """规范化纯歌名：仅保留歌名本身（不拼接歌手），清理多余空白。"""
+    """规范化纯歌名：仅保留歌名本身（不拼接歌手），清理 feat./Explicit 等杂项与多余空白。"""
     t = re.sub(r"\s+", " ", str(raw_title or "")).strip()
-    return t
+    if not t:
+        return ""
+    stripped = re.sub(r"\s+", " ", _NOISE_PAREN_RE.sub(" ", t)).strip()
+    return stripped if len(stripped) >= 2 else t
 
 
 def normalize_title_key(title: str) -> str:
-    """生成用于跨引擎/跨分段判等的归一化歌名键（忽略大小写、重音、标点与 feat/Explicit 等杂项后缀）。"""
+    """生成用于跨引擎/跨分段判等的归一化歌名键（忽略大小写、重音、标点及 feat/Explicit/Remix 等版本后缀）。"""
     s = clean_song_title(title)
     if not s:
         return ""
     s = unicodedata.normalize("NFKD", s)
     s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    s = _NOISE_PAREN_RE.sub(" ", s)
-    s = _NON_WORD_RE.sub("", s).lower()
-    return s
+    s_no_ver = _VERSION_PAREN_RE.sub(" ", s)
+    core = _NON_WORD_RE.sub("", s_no_ver).lower()
+    if len(core) >= 2:
+        return core
+    return _NON_WORD_RE.sub("", s).lower()
 
 
 def titles_match(title_a: str, title_b: str) -> bool:
@@ -827,12 +839,12 @@ def _merge_weighted_votes(samples: list[dict], decision: str, route_prefix: str)
     scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
     best_w, best_cnt, best_sc, _, win_grp = scored[0]
 
-    # 选出最干净的纯歌名（优先无 Explicit/feat. 杂项、出现次数多且简洁的标题）
+    # 选出最干净的纯歌名（优先无括号/Remix 后缀、简洁的纯歌名）
     def _title_rank(item: dict) -> tuple[int, int, int]:
         t = clean_song_title(item.get("title") or "")
-        has_noise = 1 if _NOISE_PAREN_RE.search(t) else 0
+        has_ver = 1 if (_VERSION_PAREN_RE.search(t) or "(" in t or "（" in t or "[" in t) else 0
         is_acr = 0 if item.get("provider") == "acrcloud" else 1
-        return (has_noise, len(t), is_acr)
+        return (has_ver, len(t), is_acr)
 
     best_item = sorted(win_grp, key=_title_rank)[0]
     best_title = clean_song_title(best_item.get("title") or "")
