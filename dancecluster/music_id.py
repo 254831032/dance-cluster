@@ -787,7 +787,44 @@ def _call_acr_one(
         return None, str(exc)
 
 
-def _merge_weighted_votes(samples: list[dict], decision: str, route_prefix: str) -> dict:
+def _fmt_sample_log(provider: str, sec: float, res: dict | None, err: str | None) -> str:
+    tag = "ACRCloud" if provider == "acrcloud" else "Shazam"
+    if err:
+        return f"  · {tag} @ {sec:.1f}s → 失败：{err}"
+    if res and res.get("matched"):
+        t = res.get("title") or ""
+        ar = res.get("artist") or ""
+        sc = f" · {res['score']}分" if res.get("score") is not None else ""
+        rt = f" · {res['route']}" if (provider == "shazam" and res.get("route")) else ""
+        ar_s = f" / {ar}" if ar else ""
+        return f"  · {tag} @ {sec:.1f}s → 命中「{t}」{ar_s}{sc}{rt}"
+    return f"  · {tag} @ {sec:.1f}s → 未命中"
+
+
+def _make_tracer(on_log: Callable[[str], None] | None = None):
+    trace: list[str] = []
+    lock = threading.Lock()
+
+    def emit(msg: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        line = f"[{ts}] {msg}"
+        with lock:
+            trace.append(line)
+        if on_log is not None:
+            try:
+                on_log(msg)
+            except Exception:
+                pass
+
+    return trace, emit
+
+
+def _merge_weighted_votes(
+    samples: list[dict],
+    decision: str,
+    route_prefix: str,
+    emit: Callable[[str], None] | None = None,
+) -> dict:
     """多段/双引擎加权合并投票，输出纯歌名、独立歌手与清晰权重说明。"""
     matched = [s for s in samples if s and s.get("matched") and clean_song_title(s.get("title") or "")]
     votes_detail = [
@@ -803,6 +840,8 @@ def _merge_weighted_votes(samples: list[dict], decision: str, route_prefix: str)
         for s in samples if s
     ]
     if not matched:
+        if emit:
+            emit(f"权重汇总（{route_prefix}）：0/{len(samples)} 段命中 → 未识别")
         return {
             "matched": False,
             "provider": "multi_weight",
@@ -868,6 +907,15 @@ def _merge_weighted_votes(samples: list[dict], decision: str, route_prefix: str)
     best_shazam_url = next((str(x.get("shazam_url") or "").strip() for x in win_grp if str(x.get("shazam_url") or "").strip()), "")
 
     total_votes = len(samples)
+    if emit:
+        rank_str = "；".join(
+            f"{idx})「{clean_song_title(sorted(g, key=_title_rank)[0].get('title') or '')}」权重 {w:.1f} ({cnt}/{total_votes}段)"
+            for idx, (w, cnt, _, _, _, g) in enumerate(scored[:4], start=1)
+        )
+        emit(f"权重汇总（{route_prefix}）：{rank_str}")
+        ar_s = f" ｜ 歌手「{best_artist}」" if best_artist else ""
+        emit(f"✓ 最终采用纯歌名：「{best_title}」{ar_s}")
+
     route_txt = f"{route_prefix}（{best_cnt}/{total_votes}段 · 权重{best_w:.1f}）"
     return {
         "matched": True,
@@ -907,6 +955,7 @@ def _recognize_multi_weight(
     cfg: dict,
     proxy: str | None = None,
     cancel_check: Callable[[], None] | None = None,
+    emit: Callable[[str], None] | None = None,
 ) -> dict:
     """多权重并发识曲（严格按 4 分支执行）：
     Stage 1: 并发提交 Shazam + ACRCloud
@@ -915,13 +964,21 @@ def _recognize_multi_weight(
       3) Shazam 失败 -> 抽分散 3 段并发提交 ACRCloud，合并投票；
       4) ACRCloud 失败 -> 再取另外 3 段提交 Shazam，合并比较投票。
     """
+    t_begin = time.monotonic()
     t0 = _initial_sample_offset(duration)
+    if emit:
+        emit(f"启动多权重并发识曲（时长 {float(duration or 0):.1f}s，首段采样 @ {t0:.1f}s）")
     init_snips = _extract_snippets_at_offsets(video_path, cache_dir, [t0], cancel_check=cancel_check)
     if not init_snips:
+        if emit:
+            emit("✗ 首段音频抽取失败")
         return {"matched": False, "provider": "multi_weight", "title": "", "artist": "", "display_name": "", "route": "抽取音频失败"}
     sec0, raw0 = init_snips[0]
 
     # Stage 1: 并发提交给 Shazam 与 ACRCloud
+    t_s1 = time.monotonic()
+    if emit:
+        emit(f"Stage 1 并发请求 Shazam + ACRCloud（@ {sec0:.1f}s，12s MP3 {len(raw0)//1024}KB）…")
     with ThreadPoolExecutor(max_workers=2) as ex:
         f_sh = ex.submit(_call_shazam_one, raw0, sec0, proxy, cancel_check)
         f_acr = ex.submit(_call_acr_one, raw0, sec0, cfg, proxy, cancel_check)
@@ -929,73 +986,114 @@ def _recognize_multi_weight(
         acr0, acr_err = f_acr.result()
     if cancel_check is not None:
         cancel_check()
+    if emit:
+        emit(_fmt_sample_log("shazam", sec0, sh0, sh_err))
+        emit(_fmt_sample_log("acrcloud", sec0, acr0, acr_err))
+        emit(f"Stage 1 耗时 {time.monotonic() - t_s1:.2f}s")
 
     sh_ok = bool(sh0 and sh0.get("matched"))
     acr_ok = bool(acr0 and acr0.get("matched"))
 
     # 分支 1：Shazam 与 ACRCloud 一致 -> 直接采用！
     if sh_ok and acr_ok and titles_match(sh0["title"], acr0["title"]):
-        return _merge_weighted_votes([sh0, acr0], decision="both_agree", route_prefix="双引擎一致")
+        if emit:
+            emit(f"→ 命中分支 1（双引擎歌名一致：{normalize_title_key(sh0['title'])}），无需二次分段，总耗时 {time.monotonic() - t_begin:.2f}s")
+        return _merge_weighted_votes([sh0, acr0], decision="both_agree", route_prefix="双引擎一致", emit=emit)
 
     # 准备分散 3 段（开头、中间、结尾，避开首段 t0 与片尾音效）
     tri_offsets = _dispersed_three_offsets(duration, avoid_sec=sec0)
+    if emit:
+        off_str = ", ".join(f"{x:.1f}s" for x in tri_offsets)
+        if sh_ok and acr_ok:
+            emit(f"→ 命中分支 2（双引擎歌名分歧：「{sh0['title']}」≠「{acr0['title']}」），抽取分散 3 段 [{off_str}] 并发提交 ACRCloud…")
+        elif not sh_ok and cfg.get("configured"):
+            emit(f"→ 命中分支 3（Shazam 未命中/失败），抽取分散 3 段 [{off_str}] 并发提交 ACRCloud…")
+        else:
+            emit(f"→ 命中分支 4（ACRCloud 未命中/失败），抽取分散 3 段 [{off_str}] 提交 Shazam 比较…")
     tri_snips = _extract_snippets_at_offsets(video_path, cache_dir, tri_offsets, cancel_check=cancel_check)
 
     # 分支 2：Shazam 和 ACRCloud 都命中但歌名不一致 -> 分散 3 段并发提交 ACRCloud 并合并投票
     if sh_ok and acr_ok:
         pool: list[dict] = [sh0, acr0]
         if tri_snips and cfg.get("configured"):
+            t_s2 = time.monotonic()
             with ThreadPoolExecutor(max_workers=len(tri_snips)) as ex:
                 futs = [(s, ex.submit(_call_acr_one, b, s, cfg, proxy, cancel_check)) for s, b in tri_snips]
                 for s, fut in futs:
                     res_i, err_i = fut.result()
+                    if emit:
+                        emit(_fmt_sample_log("acrcloud", s, res_i, err_i))
                     pool.append(res_i if res_i else _err_sample("acrcloud", s, err_i))
+            if emit:
+                emit(f"Stage 2 ACRCloud 3 段并发耗时 {time.monotonic() - t_s2:.2f}s（总耗时 {time.monotonic() - t_begin:.2f}s）")
         if cancel_check is not None:
             cancel_check()
-        return _merge_weighted_votes(pool, decision="conflict_resolved_acr3", route_prefix="双引擎分歧·ACR3段仲裁")
+        return _merge_weighted_votes(pool, decision="conflict_resolved_acr3", route_prefix="双引擎分歧·ACR3段仲裁", emit=emit)
 
     # 分支 3：Shazam 失败，同 ACRCloud 情况 -> 分散 3 段并发提交 ACRCloud 并合并投票
     if not sh_ok and cfg.get("configured"):
         pool = [acr0 if acr0 else _err_sample("acrcloud", sec0, acr_err)]
         if tri_snips:
+            t_s2 = time.monotonic()
             with ThreadPoolExecutor(max_workers=len(tri_snips)) as ex:
                 futs = [(s, ex.submit(_call_acr_one, b, s, cfg, proxy, cancel_check)) for s, b in tri_snips]
                 for s, fut in futs:
                     res_i, err_i = fut.result()
+                    if emit:
+                        emit(_fmt_sample_log("acrcloud", s, res_i, err_i))
                     pool.append(res_i if res_i else _err_sample("acrcloud", s, err_i))
+            if emit:
+                emit(f"Stage 2 ACRCloud 3 段并发耗时 {time.monotonic() - t_s2:.2f}s")
         if cancel_check is not None:
             cancel_check()
-        res = _merge_weighted_votes(pool, decision="shazam_failed_acr3", route_prefix="ACR多段共识")
+        res = _merge_weighted_votes(pool, decision="shazam_failed_acr3", route_prefix="ACR多段共识", emit=emit)
         if res["matched"]:
+            if emit:
+                emit(f"总耗时 {time.monotonic() - t_begin:.2f}s")
             return res
         # 若首段双双未命中且 ACR 全 4 段也未命中、同时 Shazam 本身未报错（非 429），补试 Shazam 3 段提升召回
         if not acr_ok and not sh_err and tri_snips:
+            if emit:
+                emit("→ ACRCloud 全 4 段均未命中且 Shazam 通道健康，补试 Shazam 分散 3 段…")
             sh_pool: list[dict] = [sh0 if sh0 else _err_sample("shazam", sec0, sh_err)]
             with ThreadPoolExecutor(max_workers=len(tri_snips)) as ex:
                 futs = [(s, ex.submit(_call_shazam_one, b, s, proxy, cancel_check)) for s, b in tri_snips]
                 for s, fut in futs:
                     res_i, err_i = fut.result()
+                    if emit:
+                        emit(_fmt_sample_log("shazam", s, res_i, err_i))
                     sh_pool.append(res_i if res_i else _err_sample("shazam", s, err_i))
             if cancel_check is not None:
                 cancel_check()
-            res_sh = _merge_weighted_votes(sh_pool, decision="both_missed_shazam3", route_prefix="Shazam多段补救")
+            res_sh = _merge_weighted_votes(sh_pool, decision="both_missed_shazam3", route_prefix="Shazam多段补救", emit=emit)
             if res_sh["matched"]:
+                if emit:
+                    emit(f"总耗时 {time.monotonic() - t_begin:.2f}s")
                 return res_sh
         if not acr_ok and sh_err and acr_err:
             raise RuntimeError(f"Shazam 与 ACRCloud 均失败（Shazam: {sh_err}；ACR: {acr_err}）")
+        if emit:
+            emit(f"总耗时 {time.monotonic() - t_begin:.2f}s（未命中）")
         return res
 
     # 分支 4：ACRCloud 失败（未命中/报错/未配置）-> 再取另外 3 段提交 Shazam 并比较投票
     pool = [sh0 if sh0 else _err_sample("shazam", sec0, sh_err)]
     if tri_snips:
+        t_s2 = time.monotonic()
         with ThreadPoolExecutor(max_workers=len(tri_snips)) as ex:
             futs = [(s, ex.submit(_call_shazam_one, b, s, proxy, cancel_check)) for s, b in tri_snips]
             for s, fut in futs:
                 res_i, err_i = fut.result()
+                if emit:
+                    emit(_fmt_sample_log("shazam", s, res_i, err_i))
                 pool.append(res_i if res_i else _err_sample("shazam", s, err_i))
+        if emit:
+            emit(f"Stage 2 Shazam 3 段耗时 {time.monotonic() - t_s2:.2f}s")
     if cancel_check is not None:
         cancel_check()
-    res = _merge_weighted_votes(pool, decision="acr_failed_shazam3", route_prefix="Shazam多段共识")
+    res = _merge_weighted_votes(pool, decision="acr_failed_shazam3", route_prefix="Shazam多段共识", emit=emit)
+    if emit:
+        emit(f"总耗时 {time.monotonic() - t_begin:.2f}s")
     if res["matched"]:
         return res
     if sh_err and acr_err:
@@ -1011,6 +1109,7 @@ def recognize_video_bgm(
     cancel_check: Callable[[], None] | None = None,
     engine: str | None = None,
     acr_cfg: dict | None = None,
+    on_log: Callable[[str], None] | None = None,
 ) -> dict:
     """对单个视频抽取短片段并联网识别纯歌名（默认多权重并发融合：Shazam + ACRCloud + 3段仲裁）。"""
     cfg = load_acr_config(acr_cfg)
@@ -1018,11 +1117,19 @@ def recognize_video_bgm(
     if eff_engine not in VALID_ENGINES:
         eff_engine = "multi_weight"
 
+    trace, emit = _make_tracer(on_log)
     if eff_engine == "multi_weight":
-        return _recognize_multi_weight(
-            video_path, cache_dir=cache_dir, duration=duration,
-            cfg=cfg, proxy=proxy, cancel_check=cancel_check,
-        )
+        try:
+            res = _recognize_multi_weight(
+                video_path, cache_dir=cache_dir, duration=duration,
+                cfg=cfg, proxy=proxy, cancel_check=cancel_check, emit=emit,
+            )
+            res["trace"] = trace
+            return res
+        except Exception as exc:
+            emit(f"✗ 异常终止：{exc}")
+            setattr(exc, "music_id_trace", trace)
+            raise
 
     if eff_engine == "acrcloud":
         plan = ["acrcloud"]
@@ -1033,11 +1140,13 @@ def recognize_video_bgm(
     else:
         plan = ["shazam"]
 
+    emit(f"启动单引擎识曲（引擎={eff_engine}，时长 {float(duration or 0):.1f}s）")
     snippets, offsets = _extract_snippets_for_video(
         video_path, cache_dir=cache_dir, duration=duration, cancel_check=cancel_check
     )
     if not snippets:
-        return {"matched": False, "provider": plan[0], "tried_offsets": offsets, "route": ""}
+        emit("✗ 音频抽取失败")
+        return {"matched": False, "provider": plan[0], "tried_offsets": offsets, "route": "", "trace": trace}
 
     last_route = ""
     last_err: Exception | None = None
@@ -1064,21 +1173,27 @@ def recognize_video_bgm(
                     )
                     parsed = _parse_shazam_track(resp, sample_sec=sec, route_label=route_label)
                     last_route = route_label
+                emit(_fmt_sample_log(prov, sec, parsed, None))
                 if parsed.get("matched"):
+                    parsed["trace"] = trace
                     return parsed
         except Exception as exc:
+            emit(f"  · {prov} 异常：{exc}")
             last_err = exc
             if has_fallback:
                 continue
+            setattr(exc, "music_id_trace", trace)
             raise
 
     if last_err is not None and len(plan) == 1:
+        setattr(last_err, "music_id_trace", trace)
         raise last_err
     return {
         "matched": False,
         "provider": plan[-1],
         "tried_offsets": offsets,
         "route": last_route,
+        "trace": trace,
     }
 
 
@@ -1111,6 +1226,7 @@ def recognize_music_group(
     cancel_check: Callable[[], None] | None = None,
     engine: str | None = None,
     acr_cfg: dict | None = None,
+    on_log: Callable[[str], None] | None = None,
 ) -> dict:
     """对指定音频分组抽 1 个代表视频进行联网识曲，命中后按需更新分组名。"""
     gkey = int(group_key)
@@ -1126,15 +1242,31 @@ def recognize_music_group(
     if rep is None:
         raise FileNotFoundError(f"音频分组 #{gkey} 没有可用的有声视频或音频缓存")
 
-    res = recognize_video_bgm(
-        rep["path"],
-        cache_dir=rep.get("cache_dir") or "",
-        duration=float(rep.get("duration") or 0.0),
-        proxy=proxy,
-        cancel_check=cancel_check,
-        engine=engine,
-        acr_cfg=acr_cfg,
-    )
+    head_line = f"分组 #{gkey} 代表视频：{rep['name']}（时长 {float(rep.get('duration') or 0):.1f}s）"
+    if on_log is not None:
+        try:
+            on_log(head_line)
+        except Exception:
+            pass
+    ts_head = f"[{time.strftime('%H:%M:%S')}] {head_line}"
+
+    try:
+        res = recognize_video_bgm(
+            rep["path"],
+            cache_dir=rep.get("cache_dir") or "",
+            duration=float(rep.get("duration") or 0.0),
+            proxy=proxy,
+            cancel_check=cancel_check,
+            engine=engine,
+            acr_cfg=acr_cfg,
+            on_log=on_log,
+        )
+    except Exception as exc:
+        tr = list(getattr(exc, "music_id_trace", []) or [])
+        setattr(exc, "music_id_trace", [ts_head, *tr])
+        raise
+
+    res["trace"] = [ts_head, *(res.get("trace") or [])]
     res["group_key"] = gkey
     res["rep_video_id"] = int(rep["id"])
     res["rep_video_name"] = rep["name"]

@@ -774,6 +774,7 @@ def _run_music_id_task(ctx: task_manager.TaskContext, payload: dict) -> None:
                     proxy=proxy,
                     cancel_check=ctx.check_cancel,
                     engine=eff_engine,
+                    on_log=lambda m: ctx.log("  " + m),
                 )
                 if res.get("matched"):
                     matched_cnt += 1
@@ -800,6 +801,7 @@ def _run_music_id_task(ctx: task_manager.TaskContext, payload: dict) -> None:
                         "route": res.get("route") or "",
                         "decision": res.get("decision") or "",
                         "votes_detail": res.get("votes_detail") or [],
+                        "trace": res.get("trace") or [],
                         "score": res.get("score"),
                         "rep_video_id": int(res.get("rep_video_id") or 0),
                         "rep_video_name": res.get("rep_video_name") or "",
@@ -2286,7 +2288,7 @@ def music_recognize_group():
     except FileNotFoundError as e:
         return jsonify({"ok": False, "error": str(e)}), 404
     except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
+        return jsonify({"ok": False, "error": str(e), "trace": list(getattr(e, "music_id_trace", []) or [])}), 500
     finally:
         store.close()
 
@@ -4988,6 +4990,10 @@ INDEX_HTML = r"""<!doctype html>
   .group.split-mode .member.split-sel { border-color:var(--warn); background:rgba(240,180,41,.16); box-shadow:0 0 0 1px rgba(240,180,41,.5); }
   .group.split-mode .member.split-sel::after { content:"✓"; display:flex; align-items:center; justify-content:center; font-size:11px; font-weight:700; color:#1a1304; background:var(--warn); border-color:var(--warn); }
   .group-hit-badge { font-size:11px; padding:2px 7px; border-radius:999px; background:rgba(91,140,255,.18); color:#9bc0ff; border:1px solid rgba(91,140,255,.4); }
+  .gic-log, .mir-log { flex-basis:100%; margin:6px 0 0; padding:8px 10px; border-radius:6px; background:#090c11; border:1px solid #1e2736; font:11px/1.55 monospace; color:#9eb0cc; white-space:pre-wrap; word-break:break-word; max-height:200px; overflow:auto; }
+  .music-id-log-panel { margin:8px 0 12px; padding:10px 12px; border-radius:10px; background:#0b0f16; border:1px solid var(--line); }
+  .music-id-log-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; font-size:12px; }
+  .music-id-log-body { margin:0; padding:8px 10px; border-radius:6px; background:#070a0f; border:1px solid #1a2130; font:11px/1.55 monospace; color:#9eb0cc; white-space:pre-wrap; word-break:break-word; max-height:240px; overflow:auto; }
   .tasks-head h2 { margin:0; }
   .tasks-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
   .task-filter-group { display:inline-flex; gap:4px; margin-right:6px; }
@@ -5563,7 +5569,18 @@ INDEX_HTML = r"""<!doctype html>
         <input type="text" id="music-id-proxy" placeholder="代理（留空优先直连）" autocomplete="off" title="留空将优先使用本机直连（大幅减少 Shazam 429 限流），受限时自动切换系统代理；也可手动填代理如 http://127.0.0.1:17890">
         <button type="button" id="btn-open-acr-settings" class="ghost small" title="前往「设置」配置或测试 ACRCloud 商用识曲凭据">⚙ 商用识别设置</button>
         <button type="button" id="btn-music-id-review" class="ghost small hidden" title="展开/收起批量识曲待确认列表">📋 待确认</button>
+        <button type="button" id="btn-music-id-log" class="ghost small" title="展开/收起联网识曲详细过程日志">🪵 识曲日志</button>
         <span class="muted" id="music-id-hint">每组仅抽 1 个代表视频 12 秒联网识别，确认后再写回组名</span>
+      </div>
+      <div id="music-id-log-panel" class="music-id-log-panel hidden">
+        <div class="music-id-log-head">
+          <b>🪵 联网识曲详细日志（最近记录）</b>
+          <div class="row" style="gap:6px">
+            <button type="button" id="btn-music-id-log-clear" class="ghost small" style="padding:2px 8px;font-size:11px">清空</button>
+            <button type="button" id="btn-music-id-log-close" class="ghost small" style="padding:2px 8px;font-size:11px">收起</button>
+          </div>
+        </div>
+        <pre id="music-id-log-body" class="music-id-log-body">暂无单组识曲日志。点击任意分组的「🎵 识别歌名」后，这里会展示完整的并发采样、分支判定与权重汇总详情（批量识曲日志也可在「任务中心」实时查看）。</pre>
       </div>
       <div id="music-id-review" class="music-id-review hidden"></div>
       <div id="music-groups"></div>
@@ -9593,6 +9610,18 @@ function _otherEngineButtonsHtml(curEng, gkey, clsName) {
     .map(e => `<button type="button" class="ghost small ${clsName}" data-gkey="${gkey}" data-engine="${e.key}" title="改用 ${e.label} 重新识别本组">换 ${e.label}</button>`)
     .join("");
 }
+const _musicIdLogs = [];
+function _appendMusicIdLog(gkey, engLabel, lines) {
+  if (!Array.isArray(lines) || !lines.length) return;
+  const header = `━━━ 分组 #${gkey}（${engLabel}）━━━`;
+  _musicIdLogs.unshift(header + "\n" + lines.join("\n"));
+  if (_musicIdLogs.length > 30) _musicIdLogs.length = 30;
+  const body = document.getElementById("music-id-log-body");
+  if (body) body.textContent = _musicIdLogs.join("\n\n");
+  const btn = document.getElementById("btn-music-id-log");
+  if (btn) btn.textContent = `🪵 识曲日志 (${_musicIdLogs.length})`;
+}
+
 async function _runSingleGroupMusicId(grp, gkey, engVal) {
   const head = grp.querySelector(".group-head");
   const idBtn = head ? head.querySelector(".group-id-btn") : null;
@@ -9612,6 +9641,10 @@ async function _runSingleGroupMusicId(grp, gkey, engVal) {
       proxy: proxyVal,
       engine: engVal,
     });
+    const traceLines = Array.isArray(r.trace) ? r.trace : [];
+    if (traceLines.length) _appendMusicIdLog(gkey, engInfo.label, traceLines);
+    const logBtnHtml = traceLines.length ? `<button type="button" class="ghost small gic-log-btn" title="展开/收起本次识曲详细步骤日志">🪵 日志</button>` : "";
+    const logPreHtml = traceLines.length ? `<pre class="gic-log hidden">${esc(traceLines.join("\n"))}</pre>` : "";
     const oldBar = grp.querySelector(".group-id-confirm");
     if (oldBar) oldBar.remove();
     const otherBtns = _otherEngineButtonsHtml(engVal, gkey, "gic-retry-btn");
@@ -9624,7 +9657,9 @@ async function _runSingleGroupMusicId(grp, gkey, engVal) {
       bar.innerHTML = `<span class="gic-label">✗ ${esc(engInfo.label)} 失败</span>`
         + `<span class="gic-meta" style="max-width:360px;color:var(--text)" title="${esc(errTxt)}">${esc(errTxt)}</span>`
         + `<span class="gic-switch-wrap">${otherBtns}</span>`
-        + `<button type="button" class="ghost small gic-cancel">关闭</button>`;
+        + logBtnHtml
+        + `<button type="button" class="ghost small gic-cancel">关闭</button>`
+        + logPreHtml;
       head.insertAdjacentElement("afterend", bar);
     } else if (r.matched) {
       const pureTitle = r.title || r.display_name || "";
@@ -9635,7 +9670,7 @@ async function _runSingleGroupMusicId(grp, gkey, engVal) {
       if (r.genre) metaParts.push(r.genre);
       if (r.rep_video_name) metaParts.push("抽样: " + r.rep_video_name);
       const detailTip = Array.isArray(r.votes_detail) && r.votes_detail.length
-        ? metaParts.join(" · ") + "\n分段详情：\n" + r.votes_detail.map(v => `  [${v.sample_sec}s] ${v.provider}: ${v.matched ? (v.title + (v.artist ? " / " + v.artist : "") + (v.score != null ? ` (${v.score}分)` : "")) : "未命中"}`).join("\n")
+        ? metaParts.join(" · ") + "\n分段详情：\n" + r.votes_detail.map(v => `  [${v.sample_sec}s] ${v.provider}: ${v.matched ? (v.title + (v.artist ? " / " + v.artist : "") + (v.score != null ? ` (${v.score}分)` : "")) : (v.error || "未命中")}`).join("\n")
         : metaParts.join(" · ");
       bar.className = "group-id-confirm";
       bar.innerHTML = `<span class="gic-label">🎵 歌名</span>`
@@ -9643,7 +9678,9 @@ async function _runSingleGroupMusicId(grp, gkey, engVal) {
         + (metaParts.length ? `<span class="gic-meta" title="${esc(detailTip)}">${esc(metaParts.join(" · "))}</span>` : "")
         + `<button type="button" class="small gic-apply">✓ 确认写回</button>`
         + `<span class="gic-switch-wrap">${otherBtns}</span>`
-        + `<button type="button" class="ghost small gic-cancel">忽略</button>`;
+        + logBtnHtml
+        + `<button type="button" class="ghost small gic-cancel">忽略</button>`
+        + logPreHtml;
       head.insertAdjacentElement("afterend", bar);
       const sugInp = bar.querySelector(".gic-input");
       if (sugInp) { sugInp.focus(); sugInp.select(); }
@@ -9653,8 +9690,18 @@ async function _runSingleGroupMusicId(grp, gkey, engVal) {
       bar.innerHTML = `<span class="gic-label">○ ${esc(engInfo.label)} 未识别到曲目</span>`
         + (r.rep_video_name ? `<span class="gic-meta" title="${esc(r.rep_video_name)}">已抽样：${esc(r.rep_video_name)}</span>` : "")
         + `<span class="gic-switch-wrap">${otherBtns}</span>`
-        + `<button type="button" class="ghost small gic-cancel">关闭</button>`;
+        + logBtnHtml
+        + `<button type="button" class="ghost small gic-cancel">关闭</button>`
+        + logPreHtml;
       head.insertAdjacentElement("afterend", bar);
+    }
+    const logBtn = bar.querySelector(".gic-log-btn");
+    const logPre = bar.querySelector(".gic-log");
+    if (logBtn && logPre) {
+      logBtn.addEventListener("click", () => {
+        logPre.classList.toggle("hidden");
+        logBtn.textContent = logPre.classList.contains("hidden") ? "🪵 日志" : "收起日志";
+      });
     }
   } catch (err) {
     if (stSpan) { stSpan.className = "group-id-status bad"; stSpan.textContent = "请求异常"; stSpan.title = String(err); }
@@ -9711,10 +9758,11 @@ function _renderMusicIdReview() {
       ${pending.map(it => {
         const pureTitle = it.title || it.display_name || "";
         const meta = [it.artist ? ("歌手: " + it.artist) : "", it.route, it.genre, it.rep_video_name].filter(Boolean).join(" · ");
+        const traceArr = Array.isArray(it.trace) ? it.trace : [];
         const vtip = Array.isArray(it.votes_detail) && it.votes_detail.length
-          ? meta + "\n分段详情：\n" + it.votes_detail.map(v => `  [${v.sample_sec}s] ${v.provider}: ${v.matched ? (v.title + (v.artist ? " / " + v.artist : "") + (v.score != null ? ` (${v.score}分)` : "")) : "未命中"}`).join("\n")
+          ? meta + "\n分段详情：\n" + it.votes_detail.map(v => `  [${v.sample_sec}s] ${v.provider}: ${v.matched ? (v.title + (v.artist ? " / " + v.artist : "") + (v.score != null ? ` (${v.score}分)` : "")) : (v.error || "未命中")}`).join("\n")
           : meta;
-        return `<div class="mir-row" data-gkey="${it.group_key}">
+        return `<div class="mir-row" data-gkey="${it.group_key}" style="flex-wrap:wrap">
           <input type="checkbox" class="mir-ck" checked>
           <span class="mir-orig" title="当前组名：${esc(it.current_name)}">${esc(it.current_name)}</span>
           <span class="mir-arrow">→</span>
@@ -9722,7 +9770,9 @@ function _renderMusicIdReview() {
           ${meta ? `<span class="mir-meta" title="${esc(vtip)}">${esc(meta)}</span>` : ""}
           <button type="button" class="small mir-apply-btn mir-one-apply">写回</button>
           ${_otherEngineButtonsHtml(it.provider || "multi_weight", it.group_key, "mir-retry-btn")}
+          ${traceArr.length ? `<button type="button" class="ghost small mir-log-btn" title="展开/收起本组详细识曲日志">🪵 日志</button>` : ""}
           <button type="button" class="ghost small mir-one-skip" title="忽略此条">✕</button>
+          ${traceArr.length ? `<pre class="mir-log hidden">${esc(traceArr.join("\n"))}</pre>` : ""}
         </div>`;
       }).join("")}
     </div>`;
@@ -9819,7 +9869,9 @@ function _renderMusicIdReview() {
           target.provider = r.provider || nextEng;
           target.route = r.route || nextEng;
           target.votes_detail = r.votes_detail || [];
+          target.trace = r.trace || [];
           target.genre = r.genre || "";
+          if (Array.isArray(r.trace) && r.trace.length) _appendMusicIdLog(gkey, origTxt.replace(/^换\s*/, ""), r.trace);
           _renderMusicIdReview();
           return;
         } else {
@@ -9829,6 +9881,15 @@ function _renderMusicIdReview() {
         b.disabled = false;
         b.textContent = origTxt;
       }
+    });
+  });
+  box.querySelectorAll(".mir-log-btn").forEach(b => {
+    b.addEventListener("click", () => {
+      const row = b.closest(".mir-row");
+      const pre = row ? row.querySelector(".mir-log") : null;
+      if (!pre) return;
+      pre.classList.toggle("hidden");
+      b.textContent = pre.classList.contains("hidden") ? "🪵 日志" : "收起日志";
     });
   });
   box.querySelectorAll(".mir-one-skip").forEach(b => {
@@ -9879,6 +9940,20 @@ async function loadMusicIdCandidates(autoOpenIfNew = false) {
       _renderMusicIdReview();
     });
   }
+  const logBtn = document.getElementById("btn-music-id-log");
+  const logPanel = document.getElementById("music-id-log-panel");
+  if (logBtn && logPanel) {
+    logBtn.addEventListener("click", () => logPanel.classList.toggle("hidden"));
+  }
+  document.getElementById("btn-music-id-log-close")?.addEventListener("click", () => {
+    document.getElementById("music-id-log-panel")?.classList.add("hidden");
+  });
+  document.getElementById("btn-music-id-log-clear")?.addEventListener("click", () => {
+    _musicIdLogs.length = 0;
+    const body = document.getElementById("music-id-log-body");
+    if (body) body.textContent = "已清空识曲日志。";
+    if (logBtn) logBtn.textContent = "🪵 识曲日志";
+  });
   const onlyMultiCk = document.getElementById("music-only-multi");
   if (onlyMultiCk) {
     onlyMultiCk.addEventListener("change", () => renderGroups("music", false));
