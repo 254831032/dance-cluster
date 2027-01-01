@@ -269,11 +269,13 @@ def run_gvhmr_on_video(
                     if ctx:
                         ctx.log(line)
                         if "[1/4]" in line:
-                            ctx.progress(15, 100, "GVHMR [1/4] YOLOv8x 主目标追踪", "extracting")
+                            ctx.progress(12, 100, "GVHMR [1/4] YOLOv8x 主目标追踪与场景预判", "extracting")
+                        elif "[1.5/4]" in line:
+                            ctx.progress(28, 100, "GVHMR [1.5/4] SAM 2.1 像素级抠人追踪", "extracting")
                         elif "[2/4]" in line:
-                            ctx.progress(40, 100, "GVHMR [2/4] ViTPose-H 关键点", "extracting")
+                            ctx.progress(48, 100, "GVHMR [2/4] HMR2.0 3D 视觉特征", "extracting")
                         elif "[3/4]" in line:
-                            ctx.progress(70, 100, "GVHMR [3/4] HMR2.0 3D 特征", "extracting")
+                            ctx.progress(72, 100, "GVHMR [3/4] ViTPose-H 关键点", "extracting")
                         elif "[4/4]" in line:
                             ctx.progress(90, 100, "GVHMR [4/4] SMPL 全局骨盆解算", "extracting")
                 elif "%|" not in line:

@@ -428,6 +428,239 @@ def _sliding_orth_and_corr(
     return orth_out, corr_out
 
 
+def _merge_pseudo_cuts(
+    shot_bounds: np.ndarray,
+    pelvis_xy: np.ndarray,
+    torso_h: np.ndarray,
+    facing_sign: np.ndarray | None = None,
+) -> np.ndarray:
+    """合并同一机位下因 VAM 瞬间换装/闪光特效被 TransNetV2 误切的伪切镜边界。
+
+    判据：切镜前后两侧均非纯静止片头/片尾卡，且边界附近骨盆 2D 锚点 (px, py)、
+    躯干表观尺度 torso_h 与朝向符号均连续无突变 -> 合并为连续长镜头，避免每 2 秒强制回中与打碎相位窗。
+    """
+    if len(shot_bounds) <= 1:
+        return shot_bounds
+    merged: list[list[int]] = [[int(shot_bounds[0, 0]), int(shot_bounds[0, 1])]]
+    for idx in range(1, len(shot_bounds)):
+        s_prev, e_prev = merged[-1]
+        s_cur, e_cur = int(shot_bounds[idx, 0]), int(shot_bounds[idx, 1])
+        len_prev = e_prev - s_prev + 1
+        len_cur = e_cur - s_cur + 1
+        if s_cur != e_prev + 1 or len_prev < 6 or len_cur < 6:
+            merged.append([s_cur, e_cur])
+            continue
+
+        # 片头/片尾纯静止黑屏/标题卡（垂直振幅极小）保持独立隔离，绝不并入正片
+        py_ptp_prev = float(np.ptp(pelvis_xy[s_prev:e_prev + 1, 1]))
+        py_ptp_cur = float(np.ptp(pelvis_xy[s_cur:e_cur + 1, 1]))
+        if py_ptp_prev < 0.015 or py_ptp_cur < 0.015:
+            merged.append([s_cur, e_cur])
+            continue
+
+        w_prev = min(15, len_prev)
+        w_cur = min(15, len_cur)
+        tail_xy = pelvis_xy[e_prev - w_prev + 1:e_prev + 1]
+        head_xy = pelvis_xy[s_cur:s_cur + w_cur]
+        dx = abs(float(np.median(head_xy[:, 0])) - float(np.median(tail_xy[:, 0])))
+        dy = abs(float(np.median(head_xy[:, 1])) - float(np.median(tail_xy[:, 1])))
+
+        th_prev = float(np.median(torso_h[s_prev:e_prev + 1]))
+        th_cur = float(np.median(torso_h[s_cur:e_cur + 1]))
+        rel_dth = abs(th_cur - th_prev) / max(0.06, 0.5 * (th_prev + th_cur))
+
+        dface = 0.0
+        if facing_sign is not None and len(facing_sign) > e_cur:
+            f_prev = float(np.median(facing_sign[e_prev - w_prev + 1:e_prev + 1]))
+            f_cur = float(np.median(facing_sign[s_cur:s_cur + w_cur]))
+            dface = abs(f_cur - f_prev)
+
+        if dx < 0.065 and dy < 0.16 and rel_dth < 0.24 and dface < 0.45:
+            merged[-1][1] = e_cur
+        else:
+            merged.append([s_cur, e_cur])
+    return np.asarray(merged, dtype=np.int32)
+
+
+def _sanitize_hip_drops(
+    pelvis_xy: np.ndarray,
+    torso_h: np.ndarray,
+    skel_2d: np.ndarray,
+    skel_valid: np.ndarray | None,
+    pose_conf: np.ndarray,
+    shot_bounds: np.ndarray,
+    aspect_wh: float,
+    fps: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """检测并修复多人物重叠下 ViTPose 髋点瞬时下跳到身下伴侣骨盆导致的锚点突降尖刺。
+
+    物理不变量：正常下蹲/坐落时肩部与髋部同向下降，躯干长度 torso_h 稳定或因前倾略缩；
+    只有髋点误跳到下方伴侣骨盆时，才会出现「肩部维持高位甚至上抬，但髋部突降导致 torso_h 骤拉长 15%~50% 且置信度骤降」。
+    修复策略：以可靠的肩部高度 sh_mid_y 叠加邻近有效帧插值的真实躯干纵差 d_y 重建髋点，
+    既彻底消除锚点下跳尖刺，又完整保留波峰真实起伏而不削平动作！
+    """
+    n = len(pelvis_xy)
+    pxy = np.asarray(pelvis_xy, dtype=np.float32).copy()
+    th = np.asarray(torso_h, dtype=np.float32).copy()
+    sk = np.asarray(skel_2d, dtype=np.float32).copy()
+    if sk.ndim != 3 or sk.shape[1] < 4 or n < 15:
+        return pxy, th, sk
+
+    sv = np.asarray(skel_valid, dtype=np.uint8) if skel_valid is not None else np.ones(sk.shape[:2], dtype=np.uint8)
+    pc = np.asarray(pose_conf, dtype=np.float32)
+    win_base = max(61, int(round(fps * 8.0)) | 1)
+    max_gap = max(18, int(round(fps * 1.5)))
+
+    for s, e in shot_bounds:
+        s_i, e_i = int(s), int(e)
+        seg_len = e_i - s_i + 1
+        if seg_len < 20:
+            continue
+        seg_pxy = pxy[s_i:e_i + 1]
+        seg_th = th[s_i:e_i + 1]
+        seg_sk = sk[s_i:e_i + 1]
+        seg_sv = sv[s_i:e_i + 1]
+        seg_pc = pc[s_i:e_i + 1]
+
+        win = min(win_base, max(21, (seg_len // 3) | 1))
+        loc_th = np.maximum(0.06, ndimage.median_filter(seg_th, size=win, mode="nearest"))
+        sh_ok = (seg_sv[:, 0] > 0) & (seg_sv[:, 1] > 0) & (seg_sk[:, 0, 1] > 0.01) & (seg_sk[:, 1, 1] > 0.01)
+        sh_x = 0.5 * (seg_sk[:, 0, 0] + seg_sk[:, 1, 0])
+        sh_y = 0.5 * (seg_sk[:, 0, 1] + seg_sk[:, 1, 1])
+
+        # 判据：躯干瞬时异常拉长 + 髋点显著低于「肩高 + 局部稳态躯干高」
+        ratio = seg_th / loc_th
+        dy_excess = seg_pxy[:, 1] - (sh_y + loc_th)
+        bad = sh_ok & (dy_excess > 0.10 * loc_th) & (
+            (ratio > 1.22) | ((ratio > 1.12) & (seg_pc < 0.74))
+        )
+        if not np.any(bad):
+            continue
+
+        # 顺带吸收相邻 1 帧 15->30fps 重采样过渡半跳帧
+        bad_ext = bad.copy()
+        if seg_len >= 3:
+            nbr = np.zeros(seg_len, dtype=bool)
+            nbr[1:] |= bad[:-1]
+            nbr[:-1] |= bad[1:]
+            bad_ext |= nbr & sh_ok & (ratio > 1.08) & (dy_excess > 0.06 * loc_th) & (seg_pc < 0.78)
+
+        good = (~bad_ext) & sh_ok
+        if int(good.sum()) < 6:
+            continue
+        gx = np.flatnonzero(good)
+        bx = np.flatnonzero(bad_ext)
+        pos = np.searchsorted(gx, bx)
+        dl = np.where(pos > 0, np.abs(bx - gx[np.clip(pos - 1, 0, len(gx) - 1)]), 99999)
+        dr = np.where(pos < len(gx), np.abs(gx[np.clip(pos, 0, len(gx) - 1)] - bx), 99999)
+        fix_i = bx[np.minimum(dl, dr) <= max_gap]
+        if len(fix_i) == 0:
+            continue
+
+        # 肩部引导重建：插值有效帧的 (hip - shoulder) 相对向量，叠加到当前帧可靠肩部位置
+        dx_g = seg_pxy[gx, 0] - sh_x[gx]
+        dy_g = seg_pxy[gx, 1] - sh_y[gx]
+        new_x = np.clip(sh_x[fix_i] + np.interp(fix_i, gx, dx_g), 0.0, 1.0)
+        new_y = np.clip(sh_y[fix_i] + np.interp(fix_i, gx, dy_g), 0.0, 1.0)
+        shift_x = new_x - seg_pxy[fix_i, 0]
+        shift_y = new_y - seg_pxy[fix_i, 1]
+
+        seg_pxy[fix_i, 0] = new_x
+        seg_pxy[fix_i, 1] = new_y
+        # 同步修正左右髋骨骼点 (2, 3) 与躯干高 torso_h
+        seg_sk[fix_i, 2, 0] = np.clip(seg_sk[fix_i, 2, 0] + shift_x, 0.0, 1.0)
+        seg_sk[fix_i, 2, 1] = np.clip(seg_sk[fix_i, 2, 1] + shift_y, 0.0, 1.0)
+        seg_sk[fix_i, 3, 0] = np.clip(seg_sk[fix_i, 3, 0] + shift_x, 0.0, 1.0)
+        seg_sk[fix_i, 3, 1] = np.clip(seg_sk[fix_i, 3, 1] + shift_y, 0.0, 1.0)
+        seg_th[fix_i] = np.maximum(
+            0.06,
+            np.hypot((new_x - sh_x[fix_i]) * aspect_wh, new_y - sh_y[fix_i]).astype(np.float32),
+        )
+
+    return pxy, th, sk
+
+
+def _sanitize_skel_2d(
+    skel_2d: np.ndarray,
+    skel_valid: np.ndarray | None,
+    ref_h_arr: np.ndarray,
+    shot_bounds: np.ndarray,
+    aspect_wh: float,
+    fps: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """按镜头对 2D 骨骼做单腿/双腿跳人检测与倒肩修复（兼容已有旧缓存，并同步净化解算与前端预览骨骼）。
+
+    skel_2d 索引：0:ls, 1:rs, 2:lh, 3:rh, 4:lk, 5:rk, 6:la, 7:ra。
+    返回 (clean_skel_2d, limb_jump_mask[N])，其中 limb_jump_mask 标记双膝是否发生过跳腿插值。
+    """
+    n = len(skel_2d)
+    clean = np.asarray(skel_2d, dtype=np.float32).copy()
+    knee_jumped = np.zeros(n, dtype=bool)
+    if clean.ndim != 3 or clean.shape[1] < 6 or n < 15:
+        return clean, knee_jumped
+
+    sv = np.asarray(skel_valid, dtype=np.uint8) if skel_valid is not None else np.ones(clean.shape[:2], dtype=np.uint8)
+    win_base = max(91, int(round(fps * 10.0)) | 1)
+    max_gap = max(30, int(round(fps * 4.0)))
+
+    for s, e in shot_bounds:
+        s_i, e_i = int(s), int(e)
+        seg_len = e_i - s_i + 1
+        if seg_len < 20:
+            continue
+        seg = clean[s_i:e_i + 1]
+        sv_seg = sv[s_i:e_i + 1]
+        ref_h = max(0.06, float(np.median(ref_h_arr[s_i:e_i + 1])))
+        win = min(win_base, max(31, (seg_len // 3) | 1))
+
+        def _fix_joint(j_idx: int, bad_m: np.ndarray) -> None:
+            if not np.any(bad_m):
+                return
+            good_m = (~bad_m) & (sv_seg[:, j_idx] > 0) & (seg[:, j_idx, 1] > 0.01)
+            if int(good_m.sum()) < 6:
+                return
+            gx = np.flatnonzero(good_m)
+            bx = np.flatnonzero(bad_m)
+            pos = np.searchsorted(gx, bx)
+            dl = np.where(pos > 0, np.abs(bx - gx[np.clip(pos - 1, 0, len(gx) - 1)]), 99999)
+            dr = np.where(pos < len(gx), np.abs(gx[np.clip(pos, 0, len(gx) - 1)] - bx), 99999)
+            fix_i = bx[np.minimum(dl, dr) <= max_gap]
+            if len(fix_i) == 0:
+                return
+            seg[fix_i, j_idx, 0] = np.interp(fix_i, gx, seg[gx, j_idx, 0])
+            seg[fix_i, j_idx, 1] = np.interp(fix_i, gx, seg[gx, j_idx, 1])
+
+        # 1) 左右膝 (4,5) 与左右踝 (6,7) 独立相对同侧髋 (2,3) 横纵偏离中值检测
+        leg_specs = [(4, 2, 0.30), (5, 3, 0.30)]
+        if clean.shape[1] >= 8:
+            leg_specs += [(6, 2, 0.36), (7, 3, 0.36)]
+        for j_idx, h_idx, thr_x in leg_specs:
+            v = (sv_seg[:, j_idx] > 0) & (sv_seg[:, h_idx] > 0) & (seg[:, j_idx, 1] > 0.01) & (seg[:, h_idx, 1] > 0.01)
+            if int(v.sum()) < 15:
+                continue
+            v_idx = np.flatnonzero(v)
+            rx = ((seg[:, j_idx, 0] - seg[:, h_idx, 0]) * aspect_wh) / ref_h
+            ry = (seg[:, j_idx, 1] - seg[:, h_idx, 1]) / ref_h
+            rx_f = np.interp(np.arange(seg_len), v_idx, rx[v_idx])
+            ry_f = np.interp(np.arange(seg_len), v_idx, ry[v_idx])
+            loc_rx = ndimage.median_filter(rx_f, size=win, mode="nearest")
+            loc_ry = ndimage.median_filter(ry_f, size=win, mode="nearest")
+            bad = v & ((np.abs(rx - loc_rx) > thr_x) | (np.abs(ry - loc_ry) > 0.45))
+            if j_idx in (4, 5):
+                knee_jumped[s_i:e_i + 1] |= bad
+            _fix_joint(j_idx, bad)
+
+        # 2) 左右肩 (0,1) 跌落到髋部附近的异常帧修复
+        for s_idx, h_idx in ((0, 2), (1, 3)):
+            v = (sv_seg[:, s_idx] > 0) & (sv_seg[:, h_idx] > 0) & (seg[:, s_idx, 1] > 0.01) & (seg[:, h_idx, 1] > 0.01)
+            if int(v.sum()) < 15:
+                continue
+            bad_sh = v & ((seg[:, h_idx, 1] - seg[:, s_idx, 1]) < 0.12 * ref_h)
+            _fix_joint(s_idx, bad_sh)
+
+    return clean, knee_jumped
+
+
 def solve_pelvis_6dof(
     data: dict,
     params: PelvisSolveParams | None = None,
@@ -440,7 +673,7 @@ def solve_pelvis_6dof(
     t0 = time.perf_counter()
     times_ms = np.asarray(data["frame_times_ms"], dtype=np.float64)
     fps = float(np.atleast_1d(data.get("fps", 30.0))[0])
-    shot_bounds = np.asarray(data["shot_bounds"], dtype=np.int32)
+    raw_shot_bounds = np.asarray(data["shot_bounds"], dtype=np.int32)
     n = len(times_ms)
     if n < 2:
         return {"pos_30hz": {}, "tracks": {}, "bake_ms": 0.0}
@@ -451,8 +684,20 @@ def solve_pelvis_6dof(
     # 将水平归一化位移统一换算至 16:9 等尺度基准，彻底消除竖屏(9:16) 3.2x 尺度畸变且兼容旧缓存
     x_aspect_scale = aspect_wh / (16.0 / 9.0)
 
-    raw_pelvis_xy = _clamp_shot_edge_outliers(np.asarray(data["pelvis_xy"], dtype=np.float32), shot_bounds, 3)
-    torso_h = np.maximum(0.06, _clamp_shot_edge_outliers(np.asarray(data["torso_h"], dtype=np.float32), shot_bounds, 3))
+    raw_pelvis_xy = _clamp_shot_edge_outliers(np.asarray(data["pelvis_xy"], dtype=np.float32), raw_shot_bounds, 3)
+    torso_h = np.maximum(0.06, _clamp_shot_edge_outliers(np.asarray(data["torso_h"], dtype=np.float32), raw_shot_bounds, 3))
+    raw_facing = np.asarray(data["facing_sign"], dtype=np.float32) if "facing_sign" in data else None
+    shot_bounds = _merge_pseudo_cuts(raw_shot_bounds, raw_pelvis_xy, torso_h, raw_facing)
+    pose_conf = np.clip(np.asarray(data.get("pose3d_conf", np.ones(n)), dtype=np.float32), 0.0, 1.0)
+    flow_conf = np.clip(np.asarray(data.get("flow_conf", np.zeros(n)), dtype=np.float32), 0.0, 1.0)
+    raw_skel_2d = np.asarray(data.get("skel_2d", np.zeros((n, 8, 2))), dtype=np.float32)
+    raw_skel_valid = np.asarray(data["skel_valid"]) if "skel_valid" in data else None
+
+    # 修复多人物重叠下 ViTPose 髋点瞬时下跳到身下伴侣骨盆导致的锚点突降尖刺（如 75(1) 00:47/00:49）
+    raw_pelvis_xy, torso_h, raw_skel_2d = _sanitize_hip_drops(
+        raw_pelvis_xy, torso_h, raw_skel_2d, raw_skel_valid, pose_conf, shot_bounds, aspect_wh, fps
+    )
+
     pelvis_axes_2d = np.asarray(data["pelvis_axes_2d"], dtype=np.float32)
     # 按 anchor_offset 沿稳态躯干方向 (-ey_smooth) 与镜头稳态躯干高 (ref_h_arr) 向下偏移至骨盆底/会阴附近：
     # 避免使用瞬时 torso_h，彻底隔离人物抬手扶脖/耸肩等上身动作对骨盆 L0 高度的串扰！
@@ -470,29 +715,36 @@ def solve_pelvis_6dof(
     x_div = aspect_wh if has_aspect else 1.0
     pelvis_xy[:, 0] = np.clip(raw_pelvis_xy[:, 0] - (ao * ref_h_arr * ey_smooth[:, 0]) / x_div, 0.0, 1.0)
     pelvis_xy[:, 1] = np.clip(raw_pelvis_xy[:, 1] - (ao * ref_h_arr * ey_smooth[:, 1]), 0.0, 1.0)
-    pose_conf = np.clip(np.asarray(data.get("pose3d_conf", np.ones(n)), dtype=np.float32), 0.0, 1.0)
-    flow_conf = np.clip(np.asarray(data.get("flow_conf", np.zeros(n)), dtype=np.float32), 0.0, 1.0)
 
     # 1) SMPL 重力对齐全局 3D 骨盆平移 (y_3d 上下, surge_3d 前后, sway_3d 左右) + 2D 关键点特征
     y_3d = _clamp_shot_edge_outliers(np.asarray(data.get("y_3d", np.zeros(n)), dtype=np.float32), shot_bounds, 2)
     surge_3d = _clamp_shot_edge_outliers(np.asarray(data.get("surge_3d", np.zeros(n)), dtype=np.float32), shot_bounds, 2)
     sway_3d = _clamp_shot_edge_outliers(np.asarray(data.get("sway_3d", np.zeros(n)), dtype=np.float32), shot_bounds, 2)
-    skel_2d = np.asarray(data.get("skel_2d", np.zeros((n, 8, 2))), dtype=np.float32)
+    skel_2d, knee_jumped = _sanitize_skel_2d(raw_skel_2d, raw_skel_valid, ref_h_arr, shot_bounds, aspect_wh, fps)
 
     if skel_2d.ndim == 3 and skel_2d.shape[1] >= 6:
         kd_x = (skel_2d[:, 4, 0] - skel_2d[:, 5, 0]) * x_aspect_scale
         kd_y = skel_2d[:, 4, 1] - skel_2d[:, 5, 1]
         knee_w = np.hypot(kd_x, kd_y).astype(np.float32)
-        if "skel_valid" in data:
-            sv = np.asarray(data["skel_valid"])
-            base_kv = (sv[:, 4] > 0) & (sv[:, 5] > 0) & (skel_2d[:, 4, 1] < 0.992) & (skel_2d[:, 5, 1] < 0.992)
+        # 收紧画框边缘裁切阈值 (y < 0.945)，避免双膝贴底边被截断产生反相膝宽变化（如视频A 2~7s）
+        in_frame_k = (
+            (skel_2d[:, 4, 0] > 0.03) & (skel_2d[:, 4, 0] < 0.97)
+            & (skel_2d[:, 5, 0] > 0.03) & (skel_2d[:, 5, 0] < 0.97)
+            & (skel_2d[:, 4, 1] > 0.05) & (skel_2d[:, 4, 1] < 0.945)
+            & (skel_2d[:, 5, 1] > 0.05) & (skel_2d[:, 5, 1] < 0.945)
+        )
+        if raw_skel_valid is not None:
+            sv = raw_skel_valid
+            base_kv = (sv[:, 4] > 0) & (sv[:, 5] > 0) & in_frame_k & (~knee_jumped)
+            # 剔除 ViTPose 膝关键点滑脱到长筒靴脚踝处的伪帧（||knee - ankle|| 坍缩，如视频B 01:14）
+            if skel_2d.shape[1] >= 8 and sv.shape[1] >= 8:
+                ka_l = np.hypot((skel_2d[:, 4, 0] - skel_2d[:, 6, 0]) * x_aspect_scale, skel_2d[:, 4, 1] - skel_2d[:, 6, 1])
+                ka_r = np.hypot((skel_2d[:, 5, 0] - skel_2d[:, 7, 0]) * x_aspect_scale, skel_2d[:, 5, 1] - skel_2d[:, 7, 1])
+                slip_l = (sv[:, 6] > 0) & (ka_l < 0.18 * ref_h_arr)
+                slip_r = (sv[:, 7] > 0) & (ka_r < 0.18 * ref_h_arr)
+                base_kv = base_kv & (~slip_l) & (~slip_r)
         else:
-            # 兼容旧缓存：剔除缺失点(0,0)插值出的边缘/半路伪帧
-            base_kv = (
-                (skel_2d[:, 4, 0] > 0.01) & (skel_2d[:, 5, 0] > 0.01)
-                & (skel_2d[:, 4, 1] > 0.05) & (skel_2d[:, 5, 1] > 0.05)
-                & (skel_2d[:, 4, 1] < 0.992) & (skel_2d[:, 5, 1] < 0.992)
-            )
+            base_kv = in_frame_k & (~knee_jumped)
         # 剔除单帧缺失插值产生的 >45% 瞬时膝宽尖刺
         kv_clean = base_kv.copy()
         for s, e in shot_bounds:
@@ -507,6 +759,20 @@ def solve_pelvis_6dof(
         knee_w = np.zeros(n, dtype=np.float32)
         knee_valid = np.zeros(n, dtype=np.float32)
 
+    # 抗单侧耸肩/抬手干扰的稳健躯干高 torso_h_eff：人物单手抚胸/撩发时未抬手侧肩髋长保持稳定
+    torso_h_eff = torso_h.copy()
+    if skel_2d.ndim == 3 and skel_2d.shape[1] >= 4:
+        if "skel_valid" in data:
+            sv4 = np.asarray(data["skel_valid"])
+            sh_hip_v = (sv4[:, 0] > 0) & (sv4[:, 1] > 0) & (sv4[:, 2] > 0) & (sv4[:, 3] > 0)
+        else:
+            sh_hip_v = (skel_2d[:, 0, 1] > 0.01) & (skel_2d[:, 1, 1] > 0.01) & (skel_2d[:, 2, 1] > 0.01) & (skel_2d[:, 3, 1] > 0.01)
+        side_l = np.hypot((skel_2d[:, 0, 0] - skel_2d[:, 2, 0]) * aspect_wh, skel_2d[:, 0, 1] - skel_2d[:, 2, 1])
+        side_r = np.hypot((skel_2d[:, 1, 0] - skel_2d[:, 3, 0]) * aspect_wh, skel_2d[:, 1, 1] - skel_2d[:, 3, 1])
+        min_side = np.minimum(side_l, side_r)
+        valid_side = sh_hip_v & (min_side > 0.04)
+        torso_h_eff = np.where(valid_side, 0.55 * torso_h + 0.45 * min_side, torso_h).astype(np.float32)
+
     raw_dy_2d = np.zeros(n, dtype=np.float32)
     raw_dx_2d = np.zeros(n, dtype=np.float32)
     y_3d_rel = np.zeros(n, dtype=np.float32)
@@ -517,12 +783,13 @@ def solve_pelvis_6dof(
     for s, e in shot_bounds:
         s_i, e_i = int(s), int(e)
         ref_h = max(0.06, float(np.median(torso_h[s_i:e_i + 1])))
+        ref_he = max(0.06, float(np.median(torso_h_eff[s_i:e_i + 1])))
         raw_dx_2d[s_i:e_i + 1] = ((pelvis_xy[s_i:e_i + 1, 0] - float(np.median(pelvis_xy[s_i:e_i + 1, 0]))) * x_aspect_scale) / ref_h
         raw_dy_2d[s_i:e_i + 1] = -(pelvis_xy[s_i:e_i + 1, 1] - float(np.median(pelvis_xy[s_i:e_i + 1, 1]))) / ref_h
         y_3d_rel[s_i:e_i + 1] = y_3d[s_i:e_i + 1] - float(np.median(y_3d[s_i:e_i + 1]))
         surge_rel[s_i:e_i + 1] = surge_3d[s_i:e_i + 1] - float(np.median(surge_3d[s_i:e_i + 1]))
         sway_rel[s_i:e_i + 1] = sway_3d[s_i:e_i + 1] - float(np.median(sway_3d[s_i:e_i + 1]))
-        th_rel[s_i:e_i + 1] = (torso_h[s_i:e_i + 1] - ref_h) / ref_h
+        th_rel[s_i:e_i + 1] = (torso_h_eff[s_i:e_i + 1] - ref_he) / ref_he
         kw_seg = knee_w[s_i:e_i + 1]
         kv_mask = knee_valid[s_i:e_i + 1] > 0.5
         if int(kv_mask.sum()) > 10:
@@ -598,13 +865,53 @@ def solve_pelvis_6dof(
 
     th_hp = _gauss_smooth_per_shot(_highpass_per_shot(th_rel, shot_bounds, fps, 0.35), shot_bounds, 5)
     kw_hp = _gauss_smooth_per_shot(_highpass_per_shot(kw_rel, shot_bounds, fps, 0.35), shot_bounds, 5)
+    pitch_3d_raw = _clamp_shot_edge_outliers(np.asarray(data.get("pitch_3d", np.zeros(n)), dtype=np.float32), shot_bounds, 2)
+    pi3_hp = _gauss_smooth_per_shot(_highpass_per_shot(pitch_3d_raw, shot_bounds, fps, 0.35), shot_bounds, 5)
 
     win_f = max(90, int(round(fps * 8.0)))
     _, c_th = _sliding_orth_and_corr(th_hp, up_hp, up_vel, shot_bounds, win_f)
     kw_orth, c_kw = _sliding_orth_and_corr(-kw_hp, up_hp, up_vel, shot_bounds, win_f)
+    _, c_pi3 = _sliding_orth_and_corr(pi3_hp, up_hp, up_vel, shot_bounds, win_f)
+
+    # 相干度优先圆周相位融合（杜绝双膝边缘裁切/膝点滑脱/直立微颤噪声产生的反向 c_kw 把清晰的躯干俯仰相位 c_th 抵消归零）：
     kv_sm = _gauss_smooth_per_shot(knee_valid, shot_bounds, max(15, int(fps * 2.0)))
-    w_kw = np.clip((kv_sm - 0.55) / 0.30, 0.0, 1.0) * 0.78
-    c_phase = _gauss_smooth_per_shot(w_kw * c_kw + (1.0 - w_kw) * c_th, shot_bounds, max(15, int(fps * 2.0)))
+    kw_env = _gauss_smooth_per_shot(np.abs(kw_orth) * kv_sm, shot_bounds, max(9, int(fps * 0.5)))
+    kw_amp_gate = np.clip((kw_env - 0.014) / 0.018, 0.0, 1.0)
+    w_th_c = 0.65 * (0.18 + np.abs(c_th))
+    w_kw_base = np.clip((kv_sm - 0.55) / 0.30, 0.0, 1.0) * kw_amp_gate * 0.35
+    # 当躯干俯仰相位显著 (|c_th|>0.22) 而膝宽相位反向冲突时，抑制膝宽噪声干扰
+    conflict_kw = (c_kw * c_th < 0.0) & (np.abs(c_th) > 0.22)
+    w_kw_c = np.where(conflict_kw, w_kw_base * 0.12, w_kw_base) * (0.18 + np.abs(c_kw))
+    w_pi_c = 0.22 * (0.15 + np.abs(c_pi3))
+    c_raw = (w_th_c * c_th + w_kw_c * c_kw + w_pi_c * c_pi3) / np.maximum(w_th_c + w_kw_c + w_pi_c, 1e-4)
+
+    # 局部滑窗圆周惯性保持（±10s 局部邻域）：
+    # 若前后 ~16s 邻域存在稳定一致的画圈方向，仅短暂数秒因单手撩发/膝点滑脱导致 c_raw 塌陷，则平滑托底维持圆周；
+    # 若舞者真实切换为持续纯上下起伏（超过 ~15s 无画圈），局部邻域共识自然回落至 0，绝不跨全镜头强行捏造圆周！
+    loc_sigma = max(18.0, fps * 8.0)
+    for s, e in shot_bounds:
+        s_i, e_i = int(s), int(e)
+        if e_i - s_i + 1 < int(fps * 4.0):
+            continue
+        seg_c = c_raw[s_i:e_i + 1].astype(np.float64)
+        seg_act = l0_active[s_i:e_i + 1].astype(np.float64)
+        if float(seg_act.sum()) < fps * 3.0:
+            continue
+        w_num = ndimage.gaussian_filter1d(seg_c * seg_act, loc_sigma, mode="nearest")
+        w_den = np.maximum(ndimage.gaussian_filter1d(seg_act, loc_sigma, mode="nearest"), 1e-4)
+        loc_c = w_num / w_den
+        loc_sgn = np.where(loc_c >= 0.0, 1.0, -1.0)
+        same_num = ndimage.gaussian_filter1d(((seg_c * loc_sgn) > 0.0).astype(np.float64) * seg_act, loc_sigma, mode="nearest")
+        loc_same = same_num / w_den
+        # 仅当局部邻域画圈共识明确 (|loc_c|>=0.20 且同向占比>=0.62) 时才托底，并随局部共识强度平滑渐入
+        cons_w = np.clip((np.abs(loc_c) - 0.18) / 0.14, 0.0, 1.0) * np.clip((loc_same - 0.58) / 0.14, 0.0, 1.0)
+        floor_mag = np.minimum(0.52, 0.80 * np.abs(loc_c))
+        # 若出现明确反向磨蹭换向 (seg_c * loc_sgn <= -0.16)，不干预
+        hold_w = seg_act * cons_w * np.clip((seg_c * loc_sgn + 0.16) / 0.22, 0.0, 1.0)
+        boosted = loc_sgn * np.maximum(seg_c * loc_sgn, floor_mag)
+        c_raw[s_i:e_i + 1] = ((1.0 - 0.88 * hold_w) * seg_c + (0.88 * hold_w) * boosted).astype(np.float32)
+
+    c_phase = _gauss_smooth_per_shot(c_raw, shot_bounds, max(15, int(fps * 2.0)))
     phase_coef = np.tanh(_soft_deadzone(c_phase, 0.08) * 5.2) * l0_active
 
     up_vel_n = np.zeros(n, dtype=np.float32)
@@ -633,10 +940,10 @@ def solve_pelvis_6dof(
         + 0.18 * (_soft_deadzone(surge_hp, 0.020) / 0.14) * surge_gate
     )
 
-    # R0 / R1 / R2 旋转轴（按真实人体骨盆生理行程标尺直映，并修正 R2 极性与高频补全）：
+    # R0 / R1 / R2 旋转轴（按真实人体骨盆生理行程标尺直映，剥离上身胸腔摆姿对骨盆 R0 的虚假串扰）：
     yaw_3d = np.unwrap(np.asarray(data.get("yaw_3d", np.zeros(n)), dtype=np.float64)).astype(np.float32)
     roll_3d = _clamp_shot_edge_outliers(np.asarray(data.get("roll_3d", np.zeros(n)), dtype=np.float32), shot_bounds, 2)
-    pitch_3d = _clamp_shot_edge_outliers(np.asarray(data.get("pitch_3d", np.zeros(n)), dtype=np.float32), shot_bounds, 2)
+    pitch_3d = pitch_3d_raw
 
     # 人物相对镜头朝向镜像符号（正身 mirror_sign≈+1，背身≈-1，侧身平滑归 0）：
     # 保证 2D 画面横移 (raw_dx_2d) 与 3D 身体局部系 (sway_3d / roll_3d) 在正身/背身下始终同向叠加、绝不反号抵消！
@@ -647,16 +954,24 @@ def solve_pelvis_6dof(
         mirror_sign = _gauss_smooth_per_shot((-np.cos(yaw_3d)).astype(np.float32), shot_bounds, max(9, int(fps * 0.5)))
     dx_body_2d = raw_dx_2d * mirror_sign
 
-    # R0 扭转：优先使用 SMPL-X 脊柱链相对胸腔扭转 Q = R_chest^T @ R_pelvis（彻底对人物转身/绕圈免疫）；
-    # 兼容旧缓存（无 twist_spine_3d 时平滑退回 0.25Hz 高通 yaw_3d）
-    yaw_rel = _highpass_per_shot(yaw_3d, shot_bounds, fps, 0.25)
-    has_spine_twist = ("twist_spine_3d" in data) and (float(np.std(data["twist_spine_3d"])) > 1e-4)
-    twist_rel = np.zeros(n, dtype=np.float32)
-    if has_spine_twist:
-        ts_raw = _clamp_shot_edge_outliers(np.asarray(data["twist_spine_3d"], dtype=np.float32), shot_bounds, 2)
-        for s, e in shot_bounds:
-            s_i, e_i = int(s), int(e)
-            twist_rel[s_i:e_i + 1] = ts_raw[s_i:e_i + 1] - float(np.median(ts_raw[s_i:e_i + 1]))
+    # R0 扭转（安全限幅辅助轴）：
+    # 1) 严格使用骨盆刚体自身水平偏航 yaw_3d（剥离上身胸腔摆姿对骨盆 R0 的虚假串扰）；
+    # 2) 采用 0.14Hz 缓高通（或用户更高的 drift_hz）：滤除 GVHMR 慢漂移并让持续背身/连续转圈自然缓回中，同时完整保留 1~3s 真实扭胯与侧身；
+    # 3) 物理角度直映 + 渐进软压缩安全上限（按 TCode R0 0..100 ↔ -90°..+90° 标尺）：
+    #    - 0°~4.5° 死区滤噪，无扭胯时稳停 50；
+    #    - 15°~45° 中小幅扭胯近 1:1 高保真还原；
+    #    - 90° 侧身压缩至 ~59° (pos≈17..83)，任意 120°~180°+ 大转身严格封顶 ≤ 66° (pos∈[13.3, 86.7])，
+    #      且 rot_gain 置于 tanh 内部，哪怕调高增益也绝不突破机械安全边界！
+    r0_hp_hz = max(float(params.drift_hz), 0.14)
+    yaw_rel_deg = np.degrees(_highpass_per_shot(yaw_3d, shot_bounds, fps, r0_hp_hz)).astype(np.float32)
+    yaw_eff_deg = _soft_deadzone(yaw_rel_deg, 4.5)
+    r0_max_deg = 66.0
+    r0_scale_deg = 62.0
+    r0_gain = max(0.0, float(params.rot_gain))
+    r0_out_deg = np.sign(yaw_eff_deg) * r0_max_deg * np.tanh((np.abs(yaw_eff_deg) * r0_gain) / r0_scale_deg)
+    r0_hf_deg = (3.5 * min(1.0, r0_gain)) * w_flow * _gated_hf(hf_r0, 0.030)
+    r0_max_norm = r0_max_deg / 90.0
+
     roll_rel = np.zeros(n, dtype=np.float32)
     pitch_rel = np.zeros(n, dtype=np.float32)
     for s, e in shot_bounds:
@@ -666,16 +981,8 @@ def solve_pelvis_6dof(
 
     # R1 (侧倾 Roll)：SMPL-X 3D 骨盆侧倾 + 朝向对齐后的 2D 横向位移轻微切向耦合
     r1_sig = (_soft_deadzone(roll_rel, 0.015) / 0.24) - 0.28 * (_soft_deadzone(dx_body_2d, 0.014) / 0.14)
-    # R0 (扭转 Twist)：优先骨盆相对胸腔扭转（彻底隔绝快速转身串轴），并辅以轻度侧倾/光流协同
-    if has_spine_twist:
-        r0_sig = (
-            0.85 * (_soft_deadzone(twist_rel, 0.018) / 0.28)
-            + 0.22 * (_soft_deadzone(yaw_rel, 0.025) / 0.35)
-            + 0.16 * r1_sig
-            + 0.10 * w_flow * _gated_hf(hf_r0, 0.025)
-        )
-    else:
-        r0_sig = (_soft_deadzone(yaw_rel, 0.020) / 0.35) + 0.18 * r1_sig + 0.12 * w_flow * _gated_hf(hf_r0, 0.025)
+    # R0 (扭转 Twist)：归一化到 [-r0_max_norm, +r0_max_norm]（1.0 ↔ ±90°，硬封顶 ±66°）
+    r0_sig = np.clip((r0_out_deg + r0_hf_deg) / 90.0, -r0_max_norm, r0_max_norm).astype(np.float32)
     # R2 (俯仰 Pitch)：
     # - 修正极性为 -pitch_rel（低频前趴/后仰姿态保持，且压住 2.2° 以下静止微颤）；
     # - 叠加高频躯干仰俯 -th_n 与虚拟根部支点反向耦合 (-0.85 * L1)：
@@ -695,19 +1002,20 @@ def solve_pelvis_6dof(
         + 0.15 * w_flow * _gated_hf(hf_l2, 0.020)
     )
 
-    # 4) 极低频防漂移（可选）+ 时序高斯平滑
+    # 4) 极低频防漂移（可选）+ 时序高斯平滑（R0 已在饱和前完成 ≥0.14Hz 高通，跳过二次高通以防基线偏移破坏 ±66° 硬上限）
     raw_map = {"L0": l0_sig, "L1": l1_sig, "L2": l2_sig, "R0": r0_sig, "R1": r1_sig, "R2": r2_sig}
     for ax in STD_AXES:
         s_arr = raw_map[ax]
-        if params.drift_hz > 1e-4:
+        if ax != "R0" and params.drift_hz > 1e-4:
             s_arr = _highpass_per_shot(s_arr, shot_bounds, fps, params.drift_hz)
         s_arr = _gauss_smooth_per_shot(s_arr, shot_bounds, params.smooth_win)
         raw_map[ax] = s_arr
 
     # 5) 映射到 0..100 位置曲线：
     # - L0 保持温和自适应（但 min_scale=0.65 防止静止镜头拉满噪声）；
-    # - L1/L2/R0/R1/R2 严格按真实物理尺度直映（不做每镜头强行拉满），人物不动时稳停在 50！
-    def _map_physical(sig: np.ndarray, gain: float, max_span: float) -> np.ndarray:
+    # - L1/L2/R1/R2 严格按真实物理尺度直映（不做每镜头强行拉满），人物不动时稳停在 50；
+    # - R0 已完成含 rot_gain 的渐进软压缩与 ±66° 封顶，按 50.0 ± 50.0*r0_sig 直映（严格锁在安全区间 [13.3, 86.7]）！
+    def _map_physical(sig: np.ndarray, gain: float, max_span: float, clip_span: float = 46.0) -> np.ndarray:
         out = np.full(n, 50.0, dtype=np.float32)
         for s, e in shot_bounds:
             s_i, e_i = int(s), int(e)
@@ -718,15 +1026,15 @@ def solve_pelvis_6dof(
                 w = (k + 1) / float(m + 1)
                 taper[k] *= w
                 taper[-(k + 1)] *= w
-            mapped = 50.0 + np.clip(seg * max_span * float(gain), -46.0, 46.0) * taper
-            out[s_i:e_i + 1] = np.clip(mapped, 4.0, 96.0)
+            mapped = 50.0 + np.clip(seg * max_span * float(gain), -clip_span, clip_span) * taper
+            out[s_i:e_i + 1] = np.clip(mapped, 50.0 - clip_span, 50.0 + clip_span)
         return out
 
     pos_30hz: dict[str, np.ndarray] = {
         "L0": _normalize_per_shot_absolute(raw_map["L0"], shot_bounds, gain=params.position_gain, min_scale=0.65, max_span=45.0),
         "L1": _map_physical(raw_map["L1"], gain=params.trans_gain, max_span=42.0),
         "L2": _map_physical(raw_map["L2"], gain=params.trans_gain, max_span=42.0),
-        "R0": _map_physical(raw_map["R0"], gain=params.rot_gain, max_span=42.0),
+        "R0": _map_physical(raw_map["R0"], gain=1.0, max_span=50.0, clip_span=50.0 * r0_max_norm),
         "R1": _map_physical(raw_map["R1"], gain=params.rot_gain, max_span=42.0),
         "R2": _map_physical(raw_map["R2"], gain=params.rot_gain, max_span=42.0),
     }
@@ -752,13 +1060,13 @@ def solve_pelvis_6dof(
         "fps": round(fps, 2),
         "n_frames": n,
         "shot_bounds": shot_bounds.tolist(),
-        "shot_cuts_ms": [int(x) for x in np.asarray(data.get("shot_cuts_ms", [])).tolist()],
+        "shot_cuts_ms": [int(round(float(times_ms[int(s)]))) for s, _ in shot_bounds[1:] if 0 <= int(s) < n],
         "backend": str(np.atleast_1d(data.get("backend", "GVHMR + SMPL (CUDA)"))[0]),
         "pelvis_xy": np.round(pelvis_xy, 4).tolist(),
     }
     if include_static:
         preview["pelvis_axes_2d"] = np.round(np.asarray(data["pelvis_axes_2d"], dtype=np.float32), 3).tolist()
-        preview["skel_2d"] = np.round(np.asarray(data["skel_2d"], dtype=np.float32), 4).tolist()
+        preview["skel_2d"] = np.round(skel_2d, 4).tolist()
         preview["pose_conf"] = np.round(pose_conf, 2).tolist()
         preview["flow_conf"] = np.round(flow_conf, 2).tolist()
 
