@@ -355,7 +355,12 @@ def _normalize_per_shot_absolute(
     min_scale: float = 0.05,
     max_span: float = 45.0,
 ) -> np.ndarray:
-    """按镜头鲁棒归一化绝对位置/姿态曲线：保留低频下蹲/悬停/倾斜姿态，极限波峰采用软膝压缩。"""
+    """按镜头上下界非对称包络 (p05↔p95) 归一化绝对位置曲线：
+
+    - 彻底消除骑乘/蹲起动作「底短顶长」时以 median 对称归一化导致真实到底波谷悬在 14~24 的问题；
+    - 保留真实低频高低层次（不盲目拉低高位轻弹），并将底部软膝起点推迟至 knee=42（pos=8）以保证真实坐底干脆触底至 2~6；
+    - 静止/微动镜头（half_span < min_scale）平滑回退至 median 中心并由 min_scale 兜底，绝不放大噪声。
+    """
     n = len(sig)
     out = np.full(n, 50.0, dtype=np.float32)
     for s, e in shot_bounds:
@@ -364,9 +369,18 @@ def _normalize_per_shot_absolute(
         if len(seg) < 2:
             continue
         med = float(np.median(seg))
-        centered = seg - med
-        p92 = float(np.percentile(np.abs(centered), 92))
-        scale = max(p92, min_scale)
+        lo_ref = float(np.percentile(seg, 5))
+        hi_ref = float(np.percentile(seg, 95))
+        c_mid = 0.5 * (lo_ref + hi_ref)
+        half_span = 0.5 * (hi_ref - lo_ref)
+        if half_span < min_scale:
+            act_blend = half_span / max(min_scale, 1e-6)
+            center = (1.0 - act_blend) * med + act_blend * c_mid
+            scale = min_scale
+        else:
+            center = c_mid
+            scale = half_span
+        centered = seg - center
         m = min(3, len(seg) // 3)
         taper = np.ones(len(seg), dtype=np.float32)
         for k in range(m):
@@ -374,7 +388,7 @@ def _normalize_per_shot_absolute(
             taper[k] *= w
             taper[-(k + 1)] *= w
         raw_delta = (centered / scale) * max_span * float(gain)
-        mapped = 50.0 + _soft_knee(raw_delta, knee=36.0, limit=48.0) * taper
+        mapped = 50.0 + _soft_knee(raw_delta, knee=42.0, limit=48.0) * taper
         out[s_i:e_i + 1] = np.clip(mapped, 2.0, 98.0)
     return out
 
@@ -867,27 +881,46 @@ def solve_pelvis_6dof(
     kw_hp = _gauss_smooth_per_shot(_highpass_per_shot(kw_rel, shot_bounds, fps, 0.35), shot_bounds, 5)
     pitch_3d_raw = _clamp_shot_edge_outliers(np.asarray(data.get("pitch_3d", np.zeros(n)), dtype=np.float32), shot_bounds, 2)
     pi3_hp = _gauss_smooth_per_shot(_highpass_per_shot(pitch_3d_raw, shot_bounds, fps, 0.35), shot_bounds, 5)
+    div_pos = _bandpass_flow_pos(np.asarray(data.get("flow_div", np.zeros(n)), dtype=np.float32), shot_bounds, fps, 0.45, 4.5)
 
-    win_f = max(90, int(round(fps * 8.0)))
+    # 使用 4.5s 相位滑窗（兼顾 6~8 拍稳态性与 7~15s 短时正/反向画圈换向响应）
+    win_f = max(75, int(round(fps * 4.5)))
     _, c_th = _sliding_orth_and_corr(th_hp, up_hp, up_vel, shot_bounds, win_f)
     kw_orth, c_kw = _sliding_orth_and_corr(-kw_hp, up_hp, up_vel, shot_bounds, win_f)
     _, c_pi3 = _sliding_orth_and_corr(pi3_hp, up_hp, up_vel, shot_bounds, win_f)
+    _, c_div_raw = _sliding_orth_and_corr(div_pos, up_hp, up_vel, shot_bounds, win_f)
+    c_div = -c_div_raw  # 与 c_th / c_kw 同号约定：正向 a 动作 (上抬前推) > 0，反向 b 动作 (下坐前推) < 0
 
-    # 相干度优先圆周相位融合（杜绝双膝边缘裁切/膝点滑脱/直立微颤噪声产生的反向 c_kw 把清晰的躯干俯仰相位 c_th 抵消归零）：
+    # 相干度优先圆周相位融合：
+    # 1) 杜绝双膝边缘裁切/滑脱/直立微颤噪声产生的反向 c_kw 抵消 c_th；
+    # 2) 接入骨盆自身径向光流散度 c_div（不依赖双膝且不受上身俯仰干扰），并加严格防误伤门槛：
+    #    - 同向时互相加固；
+    #    - 反向冲突时，若 c_th 本身强且清晰 (|c_th|>=0.45 或 |c_th|>=|c_div|，如裙摆甩动) 彻底忽略反向光流，零误伤；
+    #    - 仅当 c_th 明显被上身俯仰抵消变弱 (|c_th|<0.45) 且骨盆光流高置信且显著更强 (|c_div|>|c_th|+0.12, flow_conf>=0.80) 时，
+    #      允许 c_div 接管判向并解除正向托底，精准识别近景无腿 b 动作换向！
     kv_sm = _gauss_smooth_per_shot(knee_valid, shot_bounds, max(15, int(fps * 2.0)))
     kw_env = _gauss_smooth_per_shot(np.abs(kw_orth) * kv_sm, shot_bounds, max(9, int(fps * 0.5)))
     kw_amp_gate = np.clip((kw_env - 0.014) / 0.018, 0.0, 1.0)
-    w_th_c = 0.65 * (0.18 + np.abs(c_th))
+    fc_sm = _gauss_smooth_per_shot(flow_conf, shot_bounds, max(15, int(fps * 1.5)))
+    div_conf_w = np.clip((fc_sm - 0.65) / 0.20, 0.0, 1.0)
+
+    div_conflict = (c_div * c_th) < 0.0
+    div_override = div_conflict & (fc_sm >= 0.80) & (np.abs(c_th) < 0.45) & (np.abs(c_div) >= 0.32) & (np.abs(c_div) > np.abs(c_th) + 0.05)
+    # 平滑接管包络，避免边界帧硬跳变
+    div_ov_w = _gauss_smooth_per_shot(div_override.astype(np.float32), shot_bounds, max(9, int(fps * 0.6)))
+
+    w_th_c = 0.65 * (1.0 - 0.85 * div_ov_w) * (0.18 + np.abs(c_th))
     w_kw_base = np.clip((kv_sm - 0.55) / 0.30, 0.0, 1.0) * kw_amp_gate * 0.35
-    # 当躯干俯仰相位显著 (|c_th|>0.22) 而膝宽相位反向冲突时，抑制膝宽噪声干扰
     conflict_kw = (c_kw * c_th < 0.0) & (np.abs(c_th) > 0.22)
-    w_kw_c = np.where(conflict_kw, w_kw_base * 0.12, w_kw_base) * (0.18 + np.abs(c_kw))
-    w_pi_c = 0.22 * (0.15 + np.abs(c_pi3))
-    c_raw = (w_th_c * c_th + w_kw_c * c_kw + w_pi_c * c_pi3) / np.maximum(w_th_c + w_kw_c + w_pi_c, 1e-4)
+    w_kw_c = np.where(conflict_kw, w_kw_base * 0.12, w_kw_base) * (1.0 - 0.80 * div_ov_w) * (0.18 + np.abs(c_kw))
+    w_pi_c = 0.22 * (1.0 - 0.50 * div_ov_w) * (0.15 + np.abs(c_pi3))
+    w_div_agree = np.where(div_conflict, 0.0, 0.42 * div_conf_w)
+    w_div_c = (w_div_agree + 0.85 * div_ov_w * div_conf_w) * (0.18 + np.abs(c_div))
+    c_raw = (w_th_c * c_th + w_kw_c * c_kw + w_pi_c * c_pi3 + w_div_c * c_div) / np.maximum(w_th_c + w_kw_c + w_pi_c + w_div_c, 1e-4)
 
     # 局部滑窗圆周惯性保持（±10s 局部邻域）：
     # 若前后 ~16s 邻域存在稳定一致的画圈方向，仅短暂数秒因单手撩发/膝点滑脱导致 c_raw 塌陷，则平滑托底维持圆周；
-    # 若舞者真实切换为持续纯上下起伏（超过 ~15s 无画圈），局部邻域共识自然回落至 0，绝不跨全镜头强行捏造圆周！
+    # 若舞者真实切换为反向画圈（div_ov_w > 0 或 seg_c*loc_sgn <= -0.16）或持续纯上下起伏，不强行拉回原方向！
     loc_sigma = max(18.0, fps * 8.0)
     for s, e in shot_bounds:
         s_i, e_i = int(s), int(e)
@@ -895,6 +928,7 @@ def solve_pelvis_6dof(
             continue
         seg_c = c_raw[s_i:e_i + 1].astype(np.float64)
         seg_act = l0_active[s_i:e_i + 1].astype(np.float64)
+        seg_ov = div_ov_w[s_i:e_i + 1].astype(np.float64)
         if float(seg_act.sum()) < fps * 3.0:
             continue
         w_num = ndimage.gaussian_filter1d(seg_c * seg_act, loc_sigma, mode="nearest")
@@ -906,12 +940,12 @@ def solve_pelvis_6dof(
         # 仅当局部邻域画圈共识明确 (|loc_c|>=0.20 且同向占比>=0.62) 时才托底，并随局部共识强度平滑渐入
         cons_w = np.clip((np.abs(loc_c) - 0.18) / 0.14, 0.0, 1.0) * np.clip((loc_same - 0.58) / 0.14, 0.0, 1.0)
         floor_mag = np.minimum(0.52, 0.80 * np.abs(loc_c))
-        # 若出现明确反向磨蹭换向 (seg_c * loc_sgn <= -0.16)，不干预
-        hold_w = seg_act * cons_w * np.clip((seg_c * loc_sgn + 0.16) / 0.22, 0.0, 1.0)
+        # 若出现明确反向磨蹭换向 (seg_c * loc_sgn <= -0.16) 或骨盆光流确认反向接管 (seg_ov > 0)，解除托底
+        hold_w = seg_act * cons_w * (1.0 - np.clip(seg_ov * 1.4, 0.0, 1.0)) * np.clip((seg_c * loc_sgn + 0.16) / 0.22, 0.0, 1.0)
         boosted = loc_sgn * np.maximum(seg_c * loc_sgn, floor_mag)
         c_raw[s_i:e_i + 1] = ((1.0 - 0.88 * hold_w) * seg_c + (0.88 * hold_w) * boosted).astype(np.float32)
 
-    c_phase = _gauss_smooth_per_shot(c_raw, shot_bounds, max(15, int(fps * 2.0)))
+    c_phase = _gauss_smooth_per_shot(c_raw, shot_bounds, max(15, int(fps * 1.2)))
     phase_coef = np.tanh(_soft_deadzone(c_phase, 0.08) * 5.2) * l0_active
 
     up_vel_n = np.zeros(n, dtype=np.float32)
@@ -933,11 +967,15 @@ def solve_pelvis_6dof(
     surge_gate = np.clip(np.maximum((th_env - 0.020) / 0.05, (kw_env - 0.016) / 0.05), 0.15, 1.0)
 
     # L1 (前后推进)：自适应正/反向圆周相位分量 + 躯干透视与正交膝宽观测 + 门控 3D 纵深
+    # 当动作不是纯 90° 正交画圈而是「同相斜向前推/后拉」（|phase_coef| 较小但 th_hp / surge_hp 活跃，如 147.mp4 00:15-00:22）时，
+    # 按 non_circ_w 平滑释放直接前推观测权重，避免斜推段落的 L1 被正交化压扁，同时对静止段与纯直上直下保持零放大！
+    non_circ_w = (1.0 - 0.72 * np.abs(phase_coef)) * l0_active
+    th_l1_w = (0.38 + 0.44 * non_circ_w) * (1.0 - 0.75 * div_ov_w)
     l1_sig = (
         0.92 * phase_coef * up_vel_n
-        + 0.38 * th_n
+        + th_l1_w * th_n
         + 0.25 * kw_orth_n
-        + 0.18 * (_soft_deadzone(surge_hp, 0.020) / 0.14) * surge_gate
+        + (0.18 + 0.26 * non_circ_w) * (_soft_deadzone(surge_hp, 0.018) / 0.11) * surge_gate
     )
 
     # R0 / R1 / R2 旋转轴（按真实人体骨盆生理行程标尺直映，剥离上身胸腔摆姿对骨盆 R0 的虚假串扰）：
@@ -1031,7 +1069,7 @@ def solve_pelvis_6dof(
         return out
 
     pos_30hz: dict[str, np.ndarray] = {
-        "L0": _normalize_per_shot_absolute(raw_map["L0"], shot_bounds, gain=params.position_gain, min_scale=0.65, max_span=45.0),
+        "L0": _normalize_per_shot_absolute(raw_map["L0"], shot_bounds, gain=params.position_gain, min_scale=0.48, max_span=45.0),
         "L1": _map_physical(raw_map["L1"], gain=params.trans_gain, max_span=42.0),
         "L2": _map_physical(raw_map["L2"], gain=params.trans_gain, max_span=42.0),
         "R0": _map_physical(raw_map["R0"], gain=1.0, max_span=50.0, clip_span=50.0 * r0_max_norm),
